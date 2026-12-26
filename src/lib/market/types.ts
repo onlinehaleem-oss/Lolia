@@ -1,3 +1,5 @@
+import type { HtfBiasSnapshot } from '@/lib/strategy/types';
+
 export type SymbolId = 'XAUUSD' | 'BTCUSDT';
 export type Timeframe = '1m' | '5m' | '15m' | '1h' | '4h';
 
@@ -17,6 +19,7 @@ export interface MarketFeedResponse {
   feedLabel: string;
   wsUrl: string | null;
   candles: Candle[];
+  htfBias?: HtfBiasSnapshot | null;
   lastPrice: number;
   changePercent: number;
   updatedAt: number;

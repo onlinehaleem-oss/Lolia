@@ -1,11 +1,13 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getMarketCandles } from '@/lib/market/providers';
+import { computeHtfBias } from '@/lib/strategy/goldPlaybook';
 
 const querySchema = z.object({
   symbol: z.enum(['XAUUSD', 'BTCUSDT']).default('XAUUSD'),
   timeframe: z.enum(['1m', '5m', '15m', '1h', '4h']).default('5m'),
-  limit: z.coerce.number().int().min(30).max(200).default(90),
+  limit: z.coerce.number().int().min(30).max(250).default(180),
+  includeHtf: z.enum(['0', '1']).optional(),
 });
 
 export async function GET(request: Request) {
@@ -14,6 +16,7 @@ export async function GET(request: Request) {
     symbol: searchParams.get('symbol') ?? undefined,
     timeframe: searchParams.get('timeframe') ?? undefined,
     limit: searchParams.get('limit') ?? undefined,
+    includeHtf: searchParams.get('includeHtf') ?? undefined,
   });
 
   if (!parsed.success) {
@@ -29,6 +32,20 @@ export async function GET(request: Request) {
       parsed.data.timeframe,
       parsed.data.limit,
     );
+
+    if (parsed.data.includeHtf === '1') {
+      const htfTf: '1h' | '4h' =
+        parsed.data.timeframe === '1h' || parsed.data.timeframe === '4h'
+          ? '4h'
+          : '1h';
+      try {
+        const htfFeed = await getMarketCandles(parsed.data.symbol, htfTf, 80);
+        data.htfBias = computeHtfBias(htfFeed.candles, htfTf);
+      } catch {
+        data.htfBias = null;
+      }
+    }
+
     return NextResponse.json(data, {
       headers: {
         'Cache-Control': 'no-store',

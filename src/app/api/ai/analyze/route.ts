@@ -4,6 +4,7 @@ import { runGeminiAnalyst } from '@/lib/ai/geminiAnalyst';
 import { getMarketCandles } from '@/lib/market/providers';
 import type { Candle } from '@/lib/market/types';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
+import { computeHtfBias } from '@/lib/strategy/goldPlaybook';
 import { createAdminSupabaseClient } from '@/lib/supabase/server';
 
 const candleSchema = z.object({
@@ -27,11 +28,34 @@ const activePositionSchema = z.object({
   openedAt: z.number(),
 });
 
+const htfBiasSchema = z.object({
+  timeframe: z.enum(['1h', '4h']),
+  bias: z.enum(['BULLISH', 'BEARISH', 'RANGING']),
+  ema20: z.number(),
+  ema50: z.number(),
+  lastClose: z.number(),
+});
+
+const customStrategySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  titleAr: z.string(),
+  sourceType: z.enum(['skill', 'book', 'video', 'custom']),
+  sourceRef: z.string(),
+  assetScope: z.enum(['XAUUSD', 'BTCUSDT', 'ALL']),
+  regimeScope: z.enum(['TRENDING', 'RANGING', 'VOLATILITY_SHOCK', 'ALL']),
+  rules: z.string(),
+  enabled: z.boolean(),
+  priority: z.number().min(1).max(100),
+});
+
 const bodySchema = z.object({
   symbol: z.enum(['XAUUSD', 'BTCUSDT']).default('XAUUSD'),
   timeframe: z.enum(['1m', '5m', '15m', '1h', '4h']).default('5m'),
   candles: z.array(candleSchema).min(10).max(250).optional(),
   activePosition: activePositionSchema.nullable().optional(),
+  htfBias: htfBiasSchema.nullable().optional(),
+  customStrategies: z.array(customStrategySchema).max(20).optional(),
   forceRefresh: z.boolean().optional(),
 });
 
@@ -54,22 +78,40 @@ export async function POST(request: Request) {
       const feed = await getMarketCandles(
         parsed.data.symbol,
         parsed.data.timeframe,
-        90,
+        180,
       );
       candles = feed.candles;
     }
 
-    const smc = analyzeMarketSmc(candles, parsed.data.activePosition ?? null);
+    let htfBias = parsed.data.htfBias ?? null;
+    if (!htfBias) {
+      const htfTf: '1h' | '4h' =
+        parsed.data.timeframe === '1h' || parsed.data.timeframe === '4h'
+          ? '4h'
+          : '1h';
+      try {
+        const htfFeed = await getMarketCandles(parsed.data.symbol, htfTf, 80);
+        htfBias = computeHtfBias(htfFeed.candles, htfTf);
+      } catch {
+        htfBias = null;
+      }
+    }
+
+    const smc = analyzeMarketSmc(candles, parsed.data.activePosition ?? null, {
+      symbol: parsed.data.symbol,
+      htfBias,
+    });
+
     const response = await runGeminiAnalyst({
       symbol: parsed.data.symbol,
       timeframe: parsed.data.timeframe,
       candles,
       smc,
       activePosition: parsed.data.activePosition ?? null,
+      customStrategies: parsed.data.customStrategies,
       forceRefresh: parsed.data.forceRefresh,
     });
 
-    // Optional fire-and-forget snapshot log to Supabase when admin key is configured
     const admin = createAdminSupabaseClient();
     if (admin) {
       void admin.from('signal_snapshots').insert({
@@ -86,10 +128,11 @@ export async function POST(request: Request) {
         headline_en: response.analysis.headlineEn,
         payload: {
           source: response.source,
-          actionTitleAr: response.analysis.actionTitleAr,
-          instructionAr: response.analysis.instructionAr,
-          completedChecks: response.analysis.completedChecks,
-          missingChecks: response.analysis.missingChecks,
+          regime: response.analysis.regime.regime,
+          adx: response.analysis.regime.adx,
+          session: response.analysis.session.activeSession,
+          gateScore: response.analysis.disciplineGate.score,
+          citedStrategies: response.analysis.citedStrategies,
         },
       });
     }

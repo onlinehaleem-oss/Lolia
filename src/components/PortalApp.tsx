@@ -2,16 +2,23 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BRAND, type Lang } from '@/config/brand';
+import { BUILTIN_STRATEGIES } from '@/lib/knowledge/builtinStrategies';
+import type { StrategyModule } from '@/lib/knowledge/types';
 import { REPLAY_PRESET_CANDLES, REPLAY_STEP_REVEAL } from '@/lib/market/replayPreset';
 import type { Candle, MarketFeedResponse, SymbolId, Timeframe } from '@/lib/market/types';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
-import { DecisionCard } from './DecisionCard';
+import type { HtfBiasSnapshot } from '@/lib/strategy/types';
+import { DecisionRail } from './DecisionRail';
 import { HeaderBar, type AssetTicker } from './HeaderBar';
+import { InteractiveChart } from './InteractiveChart';
+import { MarketIntelStrip } from './MarketIntelStrip';
 import { OnlineStatusDrawer } from './OnlineStatusDrawer';
-import { SmcChart } from './SmcChart';
+import { StrategyBrainDrawer } from './StrategyBrainDrawer';
 
 const STORAGE_POS_KEY = 'trading-os:active-positions:v1';
+const STORAGE_CUSTOM_STRAT_KEY = 'lolia:custom-strategies:v1';
+const STORAGE_DISABLED_BUILTIN_KEY = 'lolia:disabled-builtins:v1';
 
 function loadSavedPositions(): Partial<Record<SymbolId, ActivePosition>> {
   if (typeof window === 'undefined') return {};
@@ -30,9 +37,11 @@ export function PortalApp() {
   const [mode, setMode] = useState<'live' | 'replay'>('live');
   const [activeStep, setActiveStep] = useState<number>(6);
   const [statusOpen, setStatusOpen] = useState(false);
+  const [brainOpen, setBrainOpen] = useState(false);
 
   // Market data state
   const [candles, setCandles] = useState<Candle[]>(REPLAY_PRESET_CANDLES);
+  const [htfBias, setHtfBias] = useState<HtfBiasSnapshot | null>(null);
   const [feedLabel, setFeedLabel] = useState('XAUUSD · PAXG LIVE 24/7');
   const [wsUrl, setWsUrl] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
@@ -46,6 +55,11 @@ export function PortalApp() {
   const [isPlaying, setIsPlaying] = useState(false);
   const [speed, setSpeed] = useState<1 | 2>(1);
 
+  // Strategy Knowledge Brain state
+  const [dbKnowledgeReady, setDbKnowledgeReady] = useState(false);
+  const [customStrategies, setCustomStrategies] = useState<StrategyModule[]>([]);
+  const [disabledBuiltins, setDisabledBuiltins] = useState<string[]>([]);
+
   // Active tracked positions per symbol
   const [positions, setPositions] = useState<Partial<Record<SymbolId, ActivePosition>>>({});
   const activePosition = positions[symbol] ?? null;
@@ -58,7 +72,7 @@ export function PortalApp() {
   const [aiLoading, setAiLoading] = useState(false);
   const lastAnalyzedCandleRef = useRef<number>(0);
 
-  // Sync <html lang dir> and document title with language toggle
+  // Sync <html lang dir> and document title
   useEffect(() => {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
@@ -68,20 +82,20 @@ export function PortalApp() {
         : 'LOLIA — Live AI Gold & Bitcoin SMC Radar';
   }, [lang]);
 
-  // Persist positions locally whenever changed
+  // Persist positions locally
   const persistPositions = useCallback(
     (next: Partial<Record<SymbolId, ActivePosition>>) => {
       setPositions(next);
       try {
         window.localStorage.setItem(STORAGE_POS_KEY, JSON.stringify(next));
       } catch {
-        // Ignore storage quota errors
+        // Ignore quota errors
       }
     },
     [],
   );
 
-  // Load saved positions locally first, then hydrate open rows from Supabase if present
+  // Load saved positions + hydrate Supabase open positions
   useEffect(() => {
     const local = loadSavedPositions();
     setPositions(local);
@@ -128,7 +142,121 @@ export function PortalApp() {
       .catch(() => {});
   }, [persistPositions]);
 
-  // Fetch initial candles for active symbol + secondary ticker price
+  // Load Strategy Knowledge Brain from API (Supabase if migrated) + localStorage fallback
+  useEffect(() => {
+    try {
+      const savedCustom = window.localStorage.getItem(STORAGE_CUSTOM_STRAT_KEY);
+      if (savedCustom) {
+        setCustomStrategies(JSON.parse(savedCustom) as StrategyModule[]);
+      }
+      const savedDis = window.localStorage.getItem(STORAGE_DISABLED_BUILTIN_KEY);
+      if (savedDis) {
+        setDisabledBuiltins(JSON.parse(savedDis) as string[]);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+
+    void fetch('/api/knowledge')
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          body: {
+            dbReady?: boolean;
+            custom?: StrategyModule[];
+          } | null,
+        ) => {
+          if (!body) return;
+          setDbKnowledgeReady(Boolean(body.dbReady));
+          if (body.dbReady && body.custom) {
+            setCustomStrategies(body.custom);
+          }
+        },
+      )
+      .catch(() => {});
+  }, []);
+
+  const allStrategies = useMemo<StrategyModule[]>(() => {
+    const builtins = BUILTIN_STRATEGIES.map((b) => ({
+      ...b,
+      enabled: !disabledBuiltins.includes(b.id),
+    }));
+    return [...customStrategies, ...builtins];
+  }, [customStrategies, disabledBuiltins]);
+
+  const persistCustomStrategies = (next: StrategyModule[]) => {
+    setCustomStrategies(next);
+    try {
+      window.localStorage.setItem(STORAGE_CUSTOM_STRAT_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore quota errors
+    }
+  };
+
+  const handleToggleStrategy = (id: string, enabled: boolean) => {
+    const isBuiltin = BUILTIN_STRATEGIES.some((b) => b.id === id);
+    if (isBuiltin) {
+      const next = enabled
+        ? disabledBuiltins.filter((x) => x !== id)
+        : [...disabledBuiltins, id];
+      setDisabledBuiltins(next);
+      try {
+        window.localStorage.setItem(STORAGE_DISABLED_BUILTIN_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
+    const next = customStrategies.map((c) => (c.id === id ? { ...c, enabled } : c));
+    persistCustomStrategies(next);
+    void fetch('/api/knowledge', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, enabled }),
+    }).catch(() => {});
+  };
+
+  const handleAddStrategy = (
+    item: Omit<StrategyModule, 'id' | 'enabled' | 'builtin'>,
+  ) => {
+    const localItem: StrategyModule = {
+      ...item,
+      id: `custom-${Date.now()}`,
+      enabled: true,
+      builtin: false,
+      createdAt: new Date().toISOString(),
+    };
+    persistCustomStrategies([localItem, ...customStrategies]);
+
+    void fetch('/api/knowledge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(item),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body: { dbReady?: boolean; item?: StrategyModule } | null) => {
+        if (body?.dbReady && body.item) {
+          setDbKnowledgeReady(true);
+          persistCustomStrategies([
+            body.item,
+            ...customStrategies.filter((c) => c.id !== localItem.id),
+          ]);
+        }
+      })
+      .catch(() => {});
+
+    lastAnalyzedCandleRef.current = 0;
+  };
+
+  const handleDeleteStrategy = (id: string) => {
+    persistCustomStrategies(customStrategies.filter((c) => c.id !== id));
+    void fetch(`/api/knowledge?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }).catch(() => {});
+  };
+
+  // Fetch initial 180 candles + H1 HTF bias + secondary ticker
   useEffect(() => {
     let cancelled = false;
     setFeedLabel(
@@ -138,7 +266,9 @@ export function PortalApp() {
     const load = async () => {
       try {
         const [activeRes, otherRes] = await Promise.all([
-          fetch(`/api/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=90`),
+          fetch(
+            `/api/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=180&includeHtf=1`,
+          ),
           fetch(
             `/api/market/candles?symbol=${
               symbol === 'XAUUSD' ? 'BTCUSDT' : 'XAUUSD'
@@ -149,6 +279,7 @@ export function PortalApp() {
         if (activeRes.ok && !cancelled) {
           const data = (await activeRes.json()) as MarketFeedResponse;
           setCandles(data.candles);
+          setHtfBias(data.htfBias ?? null);
           setFeedLabel(data.feedLabel);
           setWsUrl(data.wsUrl);
           setAiOverride(null);
@@ -175,7 +306,7 @@ export function PortalApp() {
           }));
         }
       } catch {
-        // Keep previous candles on transient network failure
+        // Keep previous candles on transient failure
       }
     };
 
@@ -185,7 +316,7 @@ export function PortalApp() {
     };
   }, [symbol, timeframe]);
 
-  // Live Binance Vision WebSocket subscription for real-time candle updates
+  // Live WebSocket stream updating forming candle smoothly
   useEffect(() => {
     if (!wsUrl || mode !== 'live') {
       setWsConnected(false);
@@ -223,7 +354,7 @@ export function PortalApp() {
               return copy;
             }
             if (incoming.time > last.time) {
-              return [...prev.slice(-119), incoming];
+              return [...prev.slice(-219), incoming];
             }
             return prev;
           });
@@ -253,7 +384,7 @@ export function PortalApp() {
     };
   }, [wsUrl, mode, symbol, feedLabel]);
 
-  // Replay timer
+  // Replay playback timer
   useEffect(() => {
     if (mode !== 'replay' || !isPlaying) return;
     const ms = speed === 2 ? 1700 : 3200;
@@ -269,7 +400,9 @@ export function PortalApp() {
     return () => window.clearInterval(id);
   }, [mode, isPlaying, speed]);
 
-  // Choose active candles for chart & SMC math
+  const displaySymbol: SymbolId =
+    mode === 'replay' && replaySource === 'preset' ? 'XAUUSD' : symbol;
+
   const displayCandles = useMemo(() => {
     if (mode === 'replay') {
       const base = replaySource === 'preset' ? REPLAY_PRESET_CANDLES : candles;
@@ -283,13 +416,15 @@ export function PortalApp() {
     return candles;
   }, [mode, replaySource, candles, activeStep]);
 
-  // Deterministic SMC analysis (runs instantaneously on every live tick)
   const deterministicAnalysis = useMemo(
-    () => analyzeMarketSmc(displayCandles, mode === 'live' ? activePosition : null),
-    [displayCandles, activePosition, mode],
+    () =>
+      analyzeMarketSmc(displayCandles, mode === 'live' ? activePosition : null, {
+        symbol: displaySymbol,
+        htfBias: mode === 'live' ? htfBias : null,
+      }),
+    [displayCandles, activePosition, mode, displaySymbol, htfBias],
   );
 
-  // Merge AI commentary only when candle/verdict stays valid (live mode)
   const effectiveAnalysis =
     mode === 'live' && aiOverride && aiOverride.verdict === deterministicAnalysis.verdict
       ? {
@@ -305,6 +440,7 @@ export function PortalApp() {
           invalidationAr: aiOverride.invalidationAr,
           invalidationEn: aiOverride.invalidationEn,
           confidence: aiOverride.confidence,
+          citedStrategies: aiOverride.citedStrategies,
           steps: aiOverride.steps,
           recap: aiOverride.recap,
         }
@@ -321,8 +457,10 @@ export function PortalApp() {
           body: JSON.stringify({
             symbol,
             timeframe,
-            candles: candles.slice(-80),
+            candles: candles.slice(-120),
             activePosition,
+            htfBias,
+            customStrategies: customStrategies.filter((s) => s.enabled),
             forceRefresh,
           }),
         });
@@ -340,10 +478,9 @@ export function PortalApp() {
         setAiLoading(false);
       }
     },
-    [symbol, timeframe, candles, activePosition],
+    [symbol, timeframe, candles, activePosition, htfBias, customStrategies],
   );
 
-  // Trigger AI enrichment on load and on each new closed candle
   useEffect(() => {
     if (mode !== 'live' || candles.length < 10) return;
     const latestTime = candles[candles.length - 1]?.time ?? 0;
@@ -388,7 +525,6 @@ export function PortalApp() {
     persistPositions(next);
     setAiOverride(null);
 
-    // Optional Supabase persistence (no-op gracefully when unconfigured)
     void fetch('/api/positions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -440,42 +576,6 @@ export function PortalApp() {
     window.location.assign('/login');
   };
 
-  const displaySymbol: SymbolId =
-    mode === 'replay' && replaySource === 'preset' ? 'XAUUSD' : symbol;
-
-  const eyebrow =
-    mode === 'replay' && activeStep >= 1 && activeStep <= 6
-      ? lang === 'ar'
-        ? effectiveAnalysis.steps[activeStep - 1]?.eyebrowAr ?? ''
-        : effectiveAnalysis.steps[activeStep - 1]?.eyebrowEn ?? ''
-      : mode === 'replay' && activeStep === 7
-        ? 'RECAP · THE MODEL'
-        : `${BRAND.name} · ${displaySymbol} ${timeframe.toUpperCase()} · ${BRAND.modelTag}`;
-
-  const headline =
-    mode === 'replay' && activeStep >= 1 && activeStep <= 6
-      ? lang === 'ar'
-        ? effectiveAnalysis.steps[activeStep - 1]?.titleAr ?? ''
-        : effectiveAnalysis.steps[activeStep - 1]?.titleEn ?? ''
-      : mode === 'replay' && activeStep === 7
-        ? lang === 'ar'
-          ? 'تلات إشارات قبل ما تدخل'
-          : 'Three signals before you enter'
-        : lang === 'ar'
-          ? effectiveAnalysis.headlineAr
-          : effectiveAnalysis.headlineEn;
-
-  const headlineHighlight =
-    mode === 'replay' && activeStep === 7
-      ? lang === 'ar'
-        ? 'قبل ما تدخل'
-        : 'before you enter'
-      : mode === 'live'
-        ? lang === 'ar'
-          ? effectiveAnalysis.headlineHighlightAr
-          : effectiveAnalysis.headlineHighlightEn
-        : '';
-
   return (
     <div className="min-h-screen bg-[#060606] flex flex-col">
       <HeaderBar
@@ -486,89 +586,120 @@ export function PortalApp() {
           setSymbol(s);
           setMode('live');
         }}
-        timeframe={timeframe}
-        onSelectTimeframe={setTimeframe}
-        mode={mode}
-        onSelectMode={(m) => {
-          setMode(m);
-          if (m === 'replay') {
-            setActiveStep(0);
-            setIsPlaying(true);
-          } else {
-            setIsPlaying(false);
-            setActiveStep(6);
-          }
-        }}
-        activeStep={activeStep}
-        eyebrow={eyebrow}
-        headline={headline}
-        headlineHighlight={headlineHighlight}
         tickers={tickers}
+        session={effectiveAnalysis.session}
         wsConnected={wsConnected}
+        activeStrategyCount={allStrategies.filter((s) => s.enabled).length}
+        onOpenBrain={() => setBrainOpen(true)}
         onOpenStatus={() => setStatusOpen(true)}
         onLogout={() => void handleLogout()}
       />
 
-      <main
-        className={`mx-auto w-full flex-1 px-3 sm:px-5 pb-6 transition-all ${
-          mode === 'replay' ? 'max-w-[600px]' : 'max-w-6xl'
-        }`}
-      >
-        <div className="space-y-3.5">
-          <SmcChart
-            lang={lang}
-            symbol={displaySymbol}
-            timeframe={timeframe}
-            feedLabel={
-              mode === 'replay' && replaySource === 'preset'
-                ? 'DB × FVG · PLAYBOOK PRESET'
-                : feedLabel
-            }
-            candles={displayCandles}
-            analysis={effectiveAnalysis}
-            activePosition={mode === 'live' ? activePosition : null}
-            mode={mode}
-            wsConnected={wsConnected}
-            isPlaying={isPlaying}
-            onTogglePlay={() => setIsPlaying((v) => !v)}
-            onStepPrev={() => setActiveStep((s) => Math.max(0, s - 1))}
-            onStepNext={() => setActiveStep((s) => Math.min(7, s + 1))}
-            onResetReplay={() => {
-              setIsPlaying(false);
-              setActiveStep(0);
-            }}
-            replaySource={replaySource}
-            onSwitchReplaySource={(src) => {
-              setReplaySource(src);
-              setActiveStep(0);
-              setIsPlaying(true);
-            }}
-            speed={speed}
-            onToggleSpeed={() => setSpeed((s) => (s === 1 ? 2 : 1))}
-            compact916={mode === 'replay'}
-          />
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 sm:px-5">
+        {mode === 'replay' ? (
+          <div className="mx-auto max-w-[580px] space-y-3.5">
+            <InteractiveChart
+              lang={lang}
+              symbol={displaySymbol}
+              timeframe={timeframe}
+              feedLabel={
+                replaySource === 'preset' ? 'DB × FVG · PLAYBOOK PRESET' : feedLabel
+              }
+              candles={displayCandles}
+              analysis={effectiveAnalysis}
+              activePosition={null}
+              mode="replay"
+              wsConnected={false}
+              onSelectTimeframe={setTimeframe}
+              onSelectMode={(m) => {
+                setMode(m);
+                setIsPlaying(false);
+              }}
+              isPlaying={isPlaying}
+              onTogglePlay={() => setIsPlaying((v) => !v)}
+              onStepPrev={() => setActiveStep((s) => Math.max(0, s - 1))}
+              onStepNext={() => setActiveStep((s) => Math.min(7, s + 1))}
+              onResetReplay={() => {
+                setIsPlaying(false);
+                setActiveStep(0);
+              }}
+              replaySource={replaySource}
+              onSwitchReplaySource={(src) => {
+                setReplaySource(src);
+                setActiveStep(0);
+                setIsPlaying(true);
+              }}
+              speed={speed}
+              onToggleSpeed={() => setSpeed((s) => (s === 1 ? 2 : 1))}
+            />
+            <DecisionRail
+              lang={lang}
+              symbol={displaySymbol}
+              analysis={effectiveAnalysis}
+              aiSource={aiSource}
+              aiLoading={aiLoading}
+              onRefreshAi={() => void runAiRefresh(true)}
+              activeStep={activeStep}
+              onSelectStep={(s) => {
+                setActiveStep(s);
+                setIsPlaying(false);
+              }}
+              activePosition={null}
+              onTrackTrade={handleTrackTrade}
+              onCloseTrade={handleCloseTrade}
+              strategies={allStrategies}
+              onOpenBrain={() => setBrainOpen(true)}
+            />
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
+            {/* Main Interactive Chart + Market Intel Strip */}
+            <div className="space-y-3 lg:col-span-8">
+              <InteractiveChart
+                lang={lang}
+                symbol={displaySymbol}
+                timeframe={timeframe}
+                feedLabel={feedLabel}
+                candles={displayCandles}
+                analysis={effectiveAnalysis}
+                activePosition={activePosition}
+                mode="live"
+                wsConnected={wsConnected}
+                onSelectTimeframe={setTimeframe}
+                onSelectMode={(m) => {
+                  setMode(m);
+                  if (m === 'replay') {
+                    setActiveStep(0);
+                    setIsPlaying(true);
+                  }
+                }}
+              />
+              <MarketIntelStrip lang={lang} analysis={effectiveAnalysis} />
+            </div>
 
-          <DecisionCard
-            lang={lang}
-            symbol={displaySymbol}
-            analysis={effectiveAnalysis}
-            aiSource={aiSource}
-            aiLoading={aiLoading}
-            onRefreshAi={() => void runAiRefresh(true)}
-            activeStep={activeStep}
-            onSelectStep={(s) => {
-              setActiveStep(s);
-              setIsPlaying(false);
-            }}
-            activePosition={mode === 'live' ? activePosition : null}
-            onTrackTrade={handleTrackTrade}
-            onCloseTrade={handleCloseTrade}
-          />
-        </div>
+            {/* Sticky Decision Cockpit Rail */}
+            <div className="lg:col-span-4">
+              <DecisionRail
+                lang={lang}
+                symbol={displaySymbol}
+                analysis={effectiveAnalysis}
+                aiSource={aiSource}
+                aiLoading={aiLoading}
+                onRefreshAi={() => void runAiRefresh(true)}
+                activeStep={activeStep}
+                onSelectStep={setActiveStep}
+                activePosition={activePosition}
+                onTrackTrade={handleTrackTrade}
+                onCloseTrade={handleCloseTrade}
+                strategies={allStrategies}
+                onOpenBrain={() => setBrainOpen(true)}
+              />
+            </div>
+          </div>
+        )}
       </main>
 
-      {/* Footer matching video bottom bar */}
-      <footer className="mx-auto w-full max-w-6xl border-t border-[#16161a] px-4 py-4">
+      <footer className="mx-auto w-full max-w-[1440px] border-t border-[#16161a] px-4 py-3.5 sm:px-5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <span className="font-mono font-semibold tracking-wider text-[#71717a]">
             {BRAND.name} · WIN WIN SITUATION
@@ -583,6 +714,16 @@ export function PortalApp() {
         open={statusOpen}
         onClose={() => setStatusOpen(false)}
         lang={lang}
+      />
+      <StrategyBrainDrawer
+        open={brainOpen}
+        onClose={() => setBrainOpen(false)}
+        lang={lang}
+        dbReady={dbKnowledgeReady}
+        strategies={allStrategies}
+        onToggleStrategy={handleToggleStrategy}
+        onAddStrategy={handleAddStrategy}
+        onDeleteStrategy={handleDeleteStrategy}
       />
     </div>
   );

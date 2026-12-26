@@ -166,9 +166,9 @@ export async function fetchTwelveDataGoldCandles(
 export async function getMarketCandles(
   symbol: SymbolId,
   timeframe: Timeframe,
-  limit = 100,
+  limit = 180,
 ): Promise<MarketFeedResponse> {
-  const safeLimit = Math.min(Math.max(limit, 30), 200);
+  const safeLimit = Math.min(Math.max(limit, 30), 250);
   const cacheKey = `${symbol}:${timeframe}:${safeLimit}`;
   const cached = getCached(cacheKey);
   if (cached) return cached;

@@ -1,5 +1,11 @@
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
+import { BUILTIN_STRATEGIES } from '@/lib/knowledge/builtinStrategies';
+import {
+  formatStrategiesForPrompt,
+  selectActiveStrategies,
+} from '@/lib/knowledge/retriever';
+import type { StrategyModule } from '@/lib/knowledge/types';
 import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 
@@ -45,6 +51,7 @@ const aiPayloadSchema = z.object({
   instructionEn: z.string(),
   invalidationAr: z.string(),
   invalidationEn: z.string(),
+  citedStrategies: z.array(z.string()).max(6).optional(),
   steps: z.array(aiStepSchema).length(6).optional(),
   recap: z.array(aiRecapSchema).length(4).optional(),
 });
@@ -74,6 +81,7 @@ const AI_JSON_SCHEMA = {
     instructionEn: { type: 'string' },
     invalidationAr: { type: 'string' },
     invalidationEn: { type: 'string' },
+    citedStrategies: { type: 'array', items: { type: 'string' } },
     steps: {
       type: 'array',
       items: {
@@ -130,8 +138,9 @@ function buildPrompt(params: {
   candles: Candle[];
   smc: SmcAnalysisResult;
   activePosition?: ActivePosition | null;
+  activeStrategies: StrategyModule[];
 }): string {
-  const recent = params.candles.slice(-15).map((c) => ({
+  const recent = params.candles.slice(-18).map((c) => ({
     t: c.time,
     o: c.open,
     h: c.high,
@@ -145,6 +154,11 @@ function buildPrompt(params: {
     lastPrice: params.smc.lastPrice,
     deterministicVerdict: params.smc.verdict,
     confidence: params.smc.confidence,
+    activeStrategy: params.smc.activeStrategyEn,
+    regime: params.smc.regime,
+    session: params.smc.session,
+    htfBias: params.smc.htfBias,
+    disciplineGate: params.smc.disciplineGate,
     bias: params.smc.structure.bias,
     doublePattern: params.smc.structure.doublePattern,
     trendlineBroken: Boolean(
@@ -158,17 +172,20 @@ function buildPrompt(params: {
     tradeSetup: params.smc.setup,
     activePosition: params.activePosition ?? null,
     positionMetrics: params.smc.positionMetrics,
+    exitGuidance: params.smc.exitGuidance,
     recentCandles: recent,
   };
 
   return [
-    'You are an institutional Smart Money Concepts (SMC) trading analyst.',
-    'Analyze ONLY the verified deterministic numbers below — NEVER invent prices outside the provided setup/candles.',
-    'Write crisp, direct Arabic (natural Egyptian/neutral trading Arabic like "لسه بدري على الشرا", "ادخل عند الفجوة FVG", "اخرج فوراً") AND concise English.',
-    'If activePosition is null, keep verdict aligned strictly with entry readiness (ENTER_BUY / ENTER_SELL / WAIT).',
-    'If activePosition is present, focus on EXIT_PROFIT / EXIT_INVALIDATED / HOLD_POSITION instructions.',
-    'Return ONLY valid JSON matching the required schema. Include 6 concise steps (stepNumber 1..6) and 4 recap items ("01".."04").',
-    `DATA:\n${JSON.stringify(context)}`,
+    'You are an institutional Gold (XAUUSD) & Bitcoin (BTCUSDT) Smart Money Concepts (SMC) analyst operating inside LOLIA.',
+    'STRICT RULE 1: Analyze ONLY the verified numbers in MARKET_DATA below. NEVER invent prices outside the provided setup/candles/levels.',
+    'STRICT RULE 2: Follow the ACTIVE_STRATEGY_PLAYBOOK strictly. Cite the strategy IDs you applied in `citedStrategies`.',
+    'STRICT RULE 3: Respect the 6-point Pre-Trade Discipline Gate and CRITICAL_SHOCK volatility circuit breaker. If volatility is CRITICAL_SHOCK and no position is open, verdict MUST be WAIT.',
+    'STRICT RULE 4: If activePosition is null, focus on ENTER_BUY / ENTER_SELL / WAIT. If activePosition is present, focus on EXIT_PROFIT / EXIT_INVALIDATED / HOLD_POSITION with breakeven/trailing guidance.',
+    'STRICT RULE 5: Write crisp, practical Egyptian/neutral trading Arabic (e.g. "لسه بدري على الشرا", "سحب سيولة آسيا", "انتظر إعادة اختبار FVG") AND concise English.',
+    'Return ONLY valid JSON matching the required schema (6 steps + 4 recap items).',
+    `ACTIVE_STRATEGY_PLAYBOOK:\n${formatStrategiesForPrompt(params.activeStrategies)}`,
+    `MARKET_DATA:\n${JSON.stringify(context)}`,
   ].join('\n\n');
 }
 
@@ -178,15 +195,29 @@ export async function runGeminiAnalyst(params: {
   candles: Candle[];
   smc: SmcAnalysisResult;
   activePosition?: ActivePosition | null;
+  customStrategies?: StrategyModule[];
   forceRefresh?: boolean;
 }): Promise<AiAnalysisResponse> {
+  const allModules = [
+    ...BUILTIN_STRATEGIES,
+    ...(params.customStrategies ?? []),
+  ];
+  const activeStrategies = selectActiveStrategies(allModules, {
+    symbol: params.symbol,
+    regime: params.smc.regime.regime,
+    maxCount: 6,
+  });
+
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     return {
       source: 'deterministic-smc',
       cached: false,
       generatedAt: Date.now(),
-      analysis: params.smc,
+      analysis: {
+        ...params.smc,
+        citedStrategies: activeStrategies.map((s) => s.id),
+      },
       modelNote: 'GEMINI_API_KEY not configured — using deterministic SMC engine',
     };
   }
@@ -194,7 +225,8 @@ export async function runGeminiAnalyst(params: {
   const posSig = params.activePosition
     ? `${params.activePosition.side}:${params.activePosition.entryPrice}:${params.activePosition.stopLoss}`
     : 'none';
-  const cacheKey = `${params.symbol}:${params.timeframe}:${params.smc.lastCandleTime}:${params.smc.verdict}:${posSig}`;
+  const stratSig = activeStrategies.map((s) => s.id).join(',');
+  const cacheKey = `${params.symbol}:${params.timeframe}:${params.smc.lastCandleTime}:${params.smc.verdict}:${posSig}:${stratSig}`;
 
   if (!params.forceRefresh) {
     const hit = aiCache.get(cacheKey);
@@ -208,12 +240,14 @@ export async function runGeminiAnalyst(params: {
       apiKey.startsWith('AQ.') ||
       process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
 
+    const prompt = buildPrompt({ ...params, activeStrategies });
+
     let rawText: string | null | undefined;
     if (useVertexExpress) {
       const ai = new GoogleGenAI({ vertexai: true, apiKey });
       const response = await ai.models.generateContent({
         model: 'gemini-helium',
-        contents: buildPrompt(params),
+        contents: prompt,
         config: {
           responseMimeType: 'application/json',
           responseJsonSchema: AI_JSON_SCHEMA,
@@ -224,7 +258,7 @@ export async function runGeminiAnalyst(params: {
       const ai = new GoogleGenAI({ apiKey });
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
-        input: buildPrompt(params),
+        input: prompt,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -279,6 +313,10 @@ export async function runGeminiAnalyst(params: {
       instructionEn: aiData.instructionEn,
       invalidationAr: aiData.invalidationAr,
       invalidationEn: aiData.invalidationEn,
+      citedStrategies:
+        aiData.citedStrategies && aiData.citedStrategies.length > 0
+          ? aiData.citedStrategies
+          : activeStrategies.map((s) => s.id),
       steps: mergedSteps,
       recap: aiData.recap ?? params.smc.recap,
     };
@@ -302,7 +340,10 @@ export async function runGeminiAnalyst(params: {
       source: 'deterministic-smc',
       cached: false,
       generatedAt: Date.now(),
-      analysis: params.smc,
+      analysis: {
+        ...params.smc,
+        citedStrategies: activeStrategies.map((s) => s.id),
+      },
       modelNote: `Fallback to SMC engine: ${message}`,
     };
   }

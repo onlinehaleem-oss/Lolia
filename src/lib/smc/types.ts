@@ -1,3 +1,12 @@
+import type {
+  DisciplineGateResult,
+  ExitGuidance,
+  HtfBiasSnapshot,
+  RegimeSnapshot,
+  SessionSnapshot,
+} from '@/lib/strategy/types';
+import type { EmaPoint } from '@/lib/strategy/goldPlaybook';
+
 export interface SwingPoint {
   index: number;
   time: number;
@@ -137,4 +146,15 @@ export interface SmcAnalysisResult {
   recap: RecapItem[];
   completedChecks: string[];
   missingChecks: string[];
+  // Institutional v2 intelligence
+  regime: RegimeSnapshot;
+  session: SessionSnapshot;
+  htfBias: HtfBiasSnapshot | null;
+  disciplineGate: DisciplineGateResult;
+  exitGuidance: ExitGuidance | null;
+  ema20: EmaPoint[];
+  ema50: EmaPoint[];
+  activeStrategyAr: string;
+  activeStrategyEn: string;
+  citedStrategies: string[];
 }

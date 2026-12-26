@@ -1,0 +1,721 @@
+'use client';
+
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownRight,
+  ArrowUpRight,
+  Bot,
+  Brain,
+  Calculator,
+  CheckCircle2,
+  Clock,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+  Target,
+  TrendingUp,
+  XCircle,
+} from 'lucide-react';
+import { BRAND, type Lang } from '@/config/brand';
+import type { StrategyModule } from '@/lib/knowledge/types';
+import type { SymbolId } from '@/lib/market/types';
+import type { ActivePosition, SignalVerdict, SmcAnalysisResult } from '@/lib/smc/types';
+import { calculatePositionSize } from '@/lib/strategy/positionSizer';
+
+interface DecisionRailProps {
+  lang: Lang;
+  symbol: SymbolId;
+  analysis: SmcAnalysisResult;
+  aiSource: 'gemini-helium' | 'deterministic-smc';
+  aiLoading: boolean;
+  onRefreshAi: () => void;
+  activeStep: number;
+  onSelectStep: (step: number) => void;
+  activePosition: ActivePosition | null;
+  onTrackTrade: (custom?: {
+    side: 'BUY' | 'SELL';
+    entryPrice: number;
+    stopLoss: number;
+    tp1: number;
+    tp2: number;
+  }) => void;
+  onCloseTrade: () => void;
+  strategies: StrategyModule[];
+  onOpenBrain: () => void;
+}
+
+type RailTab = 'setup' | 'gate' | 'steps' | 'ai';
+
+const EQUITY_STORAGE_KEY = 'lolia:risk-settings:v1';
+
+function fmt(value: number): string {
+  return value.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function verdictStyle(verdict: SignalVerdict) {
+  switch (verdict) {
+    case 'ENTER_BUY':
+      return {
+        badge: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50',
+        bar: 'bg-emerald-400',
+        icon: ArrowUpRight,
+      };
+    case 'ENTER_SELL':
+      return {
+        badge: 'bg-red-500/20 text-red-300 border-red-500/50',
+        bar: 'bg-red-400',
+        icon: ArrowDownRight,
+      };
+    case 'EXIT_PROFIT':
+      return {
+        badge: 'bg-emerald-500/25 text-emerald-200 border-emerald-400',
+        bar: 'bg-emerald-400',
+        icon: Target,
+      };
+    case 'EXIT_INVALIDATED':
+      return {
+        badge: 'bg-red-500/25 text-red-200 border-red-400',
+        bar: 'bg-red-500',
+        icon: ShieldAlert,
+      };
+    case 'HOLD_POSITION':
+      return {
+        badge: 'bg-sky-500/20 text-sky-300 border-sky-400/50',
+        bar: 'bg-sky-400',
+        icon: TrendingUp,
+      };
+    default:
+      return {
+        badge: 'bg-[#F5B82E]/15 text-[#F5B82E] border-[#F5B82E]/50',
+        bar: 'bg-[#F5B82E]',
+        icon: Clock,
+      };
+  }
+}
+
+export function DecisionRail({
+  lang,
+  symbol,
+  analysis,
+  aiSource,
+  aiLoading,
+  onRefreshAi,
+  activeStep,
+  onSelectStep,
+  activePosition,
+  onTrackTrade,
+  onCloseTrade,
+  strategies,
+  onOpenBrain,
+}: DecisionRailProps) {
+  const isAr = lang === 'ar';
+  const style = verdictStyle(analysis.verdict);
+  const VerdictIcon = style.icon;
+
+  const [tab, setTab] = useState<RailTab>('setup');
+  const [accountEquity, setAccountEquity] = useState<number>(1000);
+  const [riskPercent, setRiskPercent] = useState<number>(1);
+  const [showCustomEntry, setShowCustomEntry] = useState(false);
+  const [customEntry, setCustomEntry] = useState('');
+  const [customSl, setCustomSl] = useState('');
+  const [customTp1, setCustomTp1] = useState('');
+  const [customTp2, setCustomTp2] = useState('');
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(EQUITY_STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as { equity?: number; risk?: number };
+        if (parsed.equity && parsed.equity > 0) setAccountEquity(parsed.equity);
+        if (parsed.risk && parsed.risk > 0) setRiskPercent(parsed.risk);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const saveRisk = (eq: number, rk: number) => {
+    setAccountEquity(eq);
+    setRiskPercent(rk);
+    try {
+      window.localStorage.setItem(
+        EQUITY_STORAGE_KEY,
+        JSON.stringify({ equity: eq, risk: rk }),
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const sizePlan = useMemo(() => {
+    if (!analysis.setup) return null;
+    return calculatePositionSize({
+      symbol,
+      accountEquity,
+      riskPercent,
+      entry: analysis.setup.entry,
+      stopLoss: analysis.setup.stopLoss,
+      tp1: analysis.setup.tp1,
+      tp2: analysis.setup.tp2,
+      volatilityState: analysis.regime.volatilityState,
+    });
+  }, [symbol, accountEquity, riskPercent, analysis.setup, analysis.regime.volatilityState]);
+
+  const citedModules = useMemo(() => {
+    const ids = new Set(analysis.citedStrategies);
+    return strategies.filter((s) => ids.has(s.id) || (s.enabled && !s.builtin)).slice(0, 6);
+  }, [analysis.citedStrategies, strategies]);
+
+  const currentStep =
+    activeStep >= 1 && activeStep <= 6 ? analysis.steps[activeStep - 1] : null;
+
+  const openCustomForm = () => {
+    if (analysis.setup) {
+      setCustomEntry(String(analysis.setup.entry));
+      setCustomSl(String(analysis.setup.stopLoss));
+      setCustomTp1(String(analysis.setup.tp1));
+      setCustomTp2(String(analysis.setup.tp2));
+    }
+    setShowCustomEntry((v) => !v);
+  };
+
+  const submitCustomTrade = (e: React.FormEvent) => {
+    e.preventDefault();
+    const entry = Number(customEntry);
+    const sl = Number(customSl);
+    const tp1 = Number(customTp1);
+    const tp2 = Number(customTp2);
+    if (!entry || !sl || !tp1 || !tp2) return;
+    onTrackTrade({
+      side: analysis.setup?.side ?? (tp2 >= entry ? 'BUY' : 'SELL'),
+      entryPrice: entry,
+      stopLoss: sl,
+      tp1,
+      tp2,
+    });
+    setShowCustomEntry(false);
+  };
+
+  const renderHeadline = () => {
+    const text = isAr ? analysis.headlineAr : analysis.headlineEn;
+    const hl = isAr ? analysis.headlineHighlightAr : analysis.headlineHighlightEn;
+    if (!hl || !text.includes(hl)) return <span>{text}</span>;
+    const idx = text.indexOf(hl);
+    return (
+      <>
+        <span>{text.slice(0, idx)}</span>
+        <span className="text-[#F5B82E]">{hl}</span>
+        <span>{text.slice(idx + hl.length)}</span>
+      </>
+    );
+  };
+
+  return (
+    <aside
+      className="card-luxury overflow-hidden rounded-2xl lg:sticky lg:top-[76px]"
+      style={{ borderInlineStart: '3px solid #F5B82E' }}
+    >
+      {/* Hero Decision Header */}
+      <div className="border-b border-[#1e1e22] p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-extrabold ${style.badge}`}
+          >
+            <VerdictIcon className="h-3.5 w-3.5" />
+            <span>{isAr ? analysis.actionTitleAr : analysis.actionTitleEn}</span>
+          </span>
+
+          <div className="flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1 rounded-md border border-[#26262b] bg-[#141416] px-2 py-0.5 font-mono text-[10px] text-[#a1a1aa]">
+              <Bot className="h-3 w-3 text-[#F5B82E]" />
+              {aiSource === 'gemini-helium' ? 'AI' : 'SMC'}
+            </span>
+            <button
+              type="button"
+              onClick={onRefreshAi}
+              disabled={aiLoading}
+              className="rounded-lg border border-[#2c2c32] bg-[#141416] p-1.5 text-white transition hover:border-[#F5B82E]/60 hover:text-[#F5B82E] disabled:opacity-50 cursor-pointer"
+              title={isAr ? 'تحديث تحليل الذكاء الاصطناعي' : 'Refresh AI Analysis'}
+              aria-label="Refresh AI Analysis"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${aiLoading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+
+        {/* Active Strategy Pill */}
+        <div className="mt-2.5 inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#F5B82E]/90">
+          <Sparkles className="h-3 w-3" />
+          <span>{isAr ? analysis.activeStrategyAr : analysis.activeStrategyEn}</span>
+        </div>
+
+        <h2 className="mt-1 text-lg font-extrabold leading-snug text-white">
+          {renderHeadline()}
+        </h2>
+
+        <p className="mt-1.5 text-xs leading-relaxed text-[#d4d4d8]">
+          {isAr ? analysis.instructionAr : analysis.instructionEn}
+        </p>
+
+        {/* Confidence Meter */}
+        <div className="mt-3 flex items-center gap-2.5">
+          <span className="text-[11px] text-[#a1a1aa]">
+            {isAr ? 'درجة الثقة' : 'Confidence'}
+          </span>
+          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#222227]">
+            <div
+              className={`h-full rounded-full transition-all duration-500 ${style.bar}`}
+              style={{ width: `${analysis.confidence}%` }}
+            />
+          </div>
+          <span className="font-mono text-xs font-bold text-[#F5B82E] tabular-nums" dir="ltr">
+            {analysis.confidence}%
+          </span>
+        </div>
+
+        <div className="mt-2.5 flex items-start gap-1.5 rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-2.5 py-2 text-[11px] text-[#a1a1aa]">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F5B82E]" />
+          <span>{isAr ? analysis.invalidationAr : analysis.invalidationEn}</span>
+        </div>
+      </div>
+
+      {/* 4 Clean Cockpit Tabs */}
+      <div className="grid grid-cols-4 border-b border-[#1e1e22] bg-[#09090b] text-xs font-bold">
+        {[
+          { id: 'setup' as RailTab, label: isAr ? 'الصفقة' : 'Setup' },
+          { id: 'gate' as RailTab, label: isAr ? `البوابة ${analysis.disciplineGate.score}` : `Gate ${analysis.disciplineGate.score}` },
+          { id: 'steps' as RailTab, label: isAr ? 'الخطوات' : 'Steps' },
+          { id: 'ai' as RailTab, label: isAr ? 'الذكاء' : 'AI Brief' },
+        ].map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            className={`relative py-2.5 text-center transition cursor-pointer ${
+              tab === t.id
+                ? 'bg-[#121215] text-[#F5B82E]'
+                : 'text-[#a1a1aa] hover:text-white'
+            }`}
+          >
+            {t.label}
+            {tab === t.id && (
+              <span className="absolute inset-x-0 bottom-0 h-[2px] bg-[#F5B82E]" />
+            )}
+          </button>
+        ))}
+      </div>
+
+      {/* Tab Body */}
+      <div className="p-4">
+        {/* TAB 1: SETUP + LOT SIZER + ACTIVE TRADE EXIT MONITOR */}
+        {tab === 'setup' && (
+          <div className="space-y-4">
+            {analysis.setup ? (
+              <div>
+                <div className="flex items-center justify-between border-b border-[#1e1e22] pb-2">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`rounded px-2 py-0.5 font-mono text-[11px] font-extrabold ${
+                        analysis.setup.side === 'BUY'
+                          ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                          : 'bg-red-500/20 text-red-300 ring-1 ring-red-500/40'
+                      }`}
+                    >
+                      {analysis.setup.side}
+                    </span>
+                    <span className="font-mono text-xs font-bold text-white">{symbol}</span>
+                  </div>
+                  <span className="font-mono text-xs font-bold text-[#F5B82E] tabular-nums" dir="ltr">
+                    R:R 1 : {analysis.setup.riskReward}
+                  </span>
+                </div>
+
+                <div className="divide-y divide-[#18181c]">
+                  {[
+                    {
+                      label: 'ENTRY',
+                      price: analysis.setup.entry,
+                      note: isAr ? analysis.setup.entryRationaleAr : analysis.setup.entryRationaleEn,
+                    },
+                    {
+                      label: 'STOP',
+                      price: analysis.setup.stopLoss,
+                      note: isAr ? analysis.setup.stopRationaleAr : analysis.setup.stopRationaleEn,
+                    },
+                    {
+                      label: 'TP 1',
+                      price: analysis.setup.tp1,
+                      note: isAr ? analysis.setup.tp1RationaleAr : analysis.setup.tp1RationaleEn,
+                    },
+                    {
+                      label: 'TP 2',
+                      price: analysis.setup.tp2,
+                      note: isAr ? analysis.setup.tp2RationaleAr : analysis.setup.tp2RationaleEn,
+                    },
+                  ].map((row) => (
+                    <div key={row.label} className="grid grid-cols-3 items-center py-2 text-xs">
+                      <span className="font-mono font-semibold text-[#a1a1aa]">{row.label}</span>
+                      <span className="text-center font-mono text-sm font-bold text-[#F5B82E] tabular-nums" dir="ltr">
+                        {fmt(row.price)}
+                      </span>
+                      <span className="text-end text-[11px] text-[#d4d4d8]">{row.note}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-3 text-center text-xs text-[#a1a1aa]">
+                {isAr ? 'لا يوجد نموذج صفقة مكتمل بعد.' : 'No trade setup computed yet.'}
+              </div>
+            )}
+
+            {/* Built-In Risk & Gold Lot / BTC Position Sizer */}
+            {sizePlan && (
+              <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-3">
+                <div className="flex items-center justify-between text-xs font-bold text-white">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Calculator className="h-3.5 w-3.5 text-[#F5B82E]" />
+                    {isAr ? 'حاسبة اللوت والمخاطرة' : 'Position Size Calculator'}
+                  </span>
+                  {sizePlan.volatilityMultiplier < 1 && (
+                    <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
+                      {isAr ? `تقليص ${sizePlan.volatilityMultiplier}x` : `${sizePlan.volatilityMultiplier}x VOL`}
+                    </span>
+                  )}
+                </div>
+
+                <div className="mt-2.5 grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[10px] text-[#a1a1aa]">
+                      {isAr ? 'رأس المال ($)' : 'Account ($)'}
+                    </label>
+                    <input
+                      type="number"
+                      min={10}
+                      step={50}
+                      dir="ltr"
+                      value={accountEquity}
+                      onChange={(e) => saveRisk(Number(e.target.value) || 0, riskPercent)}
+                      className="w-full rounded-lg border border-[#2c2c32] bg-[#141416] px-2.5 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] text-[#a1a1aa]">
+                      {isAr ? 'المخاطرة (%)' : 'Risk (%)'}
+                    </label>
+                    <div className="flex gap-1">
+                      {[0.5, 1, 2].map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => saveRisk(accountEquity, r)}
+                          className={`flex-1 rounded-lg border py-1.5 font-mono text-[11px] font-bold transition cursor-pointer ${
+                            riskPercent === r
+                              ? 'border-[#F5B82E] bg-[#F5B82E] text-[#060606]'
+                              : 'border-[#2c2c32] bg-[#141416] text-[#a1a1aa] hover:text-white'
+                          }`}
+                        >
+                          {r}%
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-2.5 grid grid-cols-3 gap-2 rounded-lg bg-[#121215] p-2 text-center font-mono tabular-nums" dir="ltr">
+                  <div>
+                    <div className="text-[9px] text-[#71717a]">
+                      {symbol === 'XAUUSD' ? 'GOLD LOT' : 'SIZE'}
+                    </div>
+                    <div className="text-xs font-extrabold text-[#F5B82E]">
+                      {symbol === 'XAUUSD'
+                        ? `${sizePlan.goldLots} lot`
+                        : `${sizePlan.units} ${sizePlan.unitLabel}`}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#71717a]">RISK USD</div>
+                    <div className="text-xs font-bold text-red-300">-${sizePlan.dollarRisk}</div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#71717a]">TP2 USD</div>
+                    <div className="text-xs font-bold text-emerald-300">+${sizePlan.tp2ProfitUsd}</div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Track Entry / Active Trade Exit Manager */}
+            <div className="border-t border-[#1e1e22] pt-3">
+              {!activePosition ? (
+                <div className="space-y-2">
+                  <div className="flex gap-2">
+                    {analysis.setup && (
+                      <button
+                        type="button"
+                        onClick={() => onTrackTrade()}
+                        className="flex-1 rounded-xl bg-[#F5B82E] px-3 py-2.5 text-xs font-extrabold text-[#060606] transition hover:bg-[#ffd059] cursor-pointer"
+                      >
+                        {isAr
+                          ? `تتبع الصفقة (${analysis.setup.side === 'BUY' ? 'شراء' : 'بيع'})`
+                          : `Track Entry (${analysis.setup.side})`}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={openCustomForm}
+                      className="rounded-xl border border-[#2c2c32] bg-[#141416] px-3 py-2.5 text-xs font-semibold text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-white cursor-pointer"
+                    >
+                      {isAr ? 'يدوي' : 'Custom'}
+                    </button>
+                  </div>
+
+                  {showCustomEntry && (
+                    <form
+                      onSubmit={submitCustomTrade}
+                      className="grid grid-cols-2 gap-1.5 rounded-xl border border-[#26262b] bg-[#09090b] p-2.5"
+                    >
+                      <input type="number" step="any" required value={customEntry} onChange={(e) => setCustomEntry(e.target.value)} placeholder="ENTRY" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      <input type="number" step="any" required value={customSl} onChange={(e) => setCustomSl(e.target.value)} placeholder="SL" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      <input type="number" step="any" required value={customTp1} onChange={(e) => setCustomTp1(e.target.value)} placeholder="TP1" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      <input type="number" step="any" required value={customTp2} onChange={(e) => setCustomTp2(e.target.value)} placeholder="TP2" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      <button type="submit" className="col-span-2 rounded-lg bg-[#F5B82E] py-1.5 text-xs font-bold text-[#060606] hover:bg-[#ffd059] cursor-pointer">
+                        {isAr ? 'ابدأ مراقبة الخروج' : 'Start Exit Monitor'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-xl border border-[#F5B82E]/40 bg-[#F5B82E]/[0.07] p-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="rounded bg-[#F5B82E] px-1.5 py-0.5 font-mono font-extrabold text-[#060606]">
+                        {activePosition.side}
+                      </span>
+                      <span className="font-mono text-white tabular-nums" dir="ltr">
+                        @ {fmt(activePosition.entryPrice)}
+                      </span>
+                    </div>
+                    {analysis.positionMetrics && (
+                      <span
+                        dir="ltr"
+                        className={`font-mono text-sm font-extrabold tabular-nums ${
+                          analysis.positionMetrics.unrealizedPercent >= 0
+                            ? 'text-emerald-400'
+                            : 'text-red-400'
+                        }`}
+                      >
+                        {analysis.positionMetrics.unrealizedPercent >= 0 ? '+' : ''}
+                        {analysis.positionMetrics.unrealizedPercent.toFixed(2)}%
+                      </span>
+                    )}
+                  </div>
+
+                  {analysis.exitGuidance && (
+                    <div className="text-[11px] text-[#e4e4e7]">
+                      {analysis.exitGuidance.trailingStopPrice && (
+                        <div className="mb-1 font-mono text-[#F5B82E]" dir="ltr">
+                          TRAIL SL: {fmt(analysis.exitGuidance.trailingStopPrice)}
+                        </div>
+                      )}
+                      <span>
+                        {isAr ? analysis.exitGuidance.reasonAr : analysis.exitGuidance.reasonEn}
+                      </span>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={onCloseTrade}
+                    className="w-full rounded-lg border border-red-500/40 bg-red-500/15 py-1.5 text-xs font-bold text-red-200 transition hover:bg-red-500/25 cursor-pointer"
+                  >
+                    {isAr ? 'إغلاق الصفقة' : 'Close Trade'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: 6-POINT PRE-TRADE DISCIPLINE GATE */}
+        {tab === 'gate' && (
+          <div className="space-y-2">
+            {analysis.disciplineGate.checks.map((chk) => (
+              <div
+                key={chk.id}
+                className="flex items-start gap-2.5 rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-2.5"
+              >
+                {chk.passed ? (
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                ) : (
+                  <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-2 text-xs font-bold text-white">
+                    <span>{isAr ? chk.labelAr : chk.labelEn}</span>
+                    {chk.critical && (
+                      <span className="rounded bg-[#1e1e22] px-1.5 py-0.5 font-mono text-[9px] text-[#F5B82E]">
+                        {isAr ? 'حرج' : 'CORE'}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[#a1a1aa]">
+                    {isAr ? chk.detailAr : chk.detailEn}
+                  </p>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* TAB 3: PLAYBOOK STEPS 01–06 + MODEL + RECAP */}
+        {tab === 'steps' && (
+          <div className="space-y-3">
+            <div className="flex flex-wrap gap-1">
+              {[
+                { idx: 0, label: 'MODEL' },
+                { idx: 1, label: '01' },
+                { idx: 2, label: '02' },
+                { idx: 3, label: '03' },
+                { idx: 4, label: '04' },
+                { idx: 5, label: '05' },
+                { idx: 6, label: '06' },
+                { idx: 7, label: 'RECAP' },
+              ].map((t) => {
+                const active = activeStep === t.idx;
+                const done = t.idx >= 1 && t.idx <= 6 && analysis.steps[t.idx - 1]?.completed;
+                return (
+                  <button
+                    key={t.idx}
+                    type="button"
+                    onClick={() => onSelectStep(t.idx)}
+                    className={`rounded-md border px-2 py-1 font-mono text-[10px] font-bold transition cursor-pointer ${
+                      active
+                        ? 'border-[#F5B82E] bg-[#F5B82E] text-[#060606]'
+                        : done
+                          ? 'border-[#F5B82E]/40 bg-[#F5B82E]/10 text-[#F5B82E]'
+                          : 'border-[#26262b] bg-[#121215] text-[#a1a1aa]'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeStep === 0 && (
+              <div className="space-y-2">
+                {analysis.recap.map((item) => (
+                  <div key={item.code} className="flex items-center justify-between rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-3 py-2 text-xs">
+                    <span className="font-mono font-bold text-[#F5B82E]">{item.code}</span>
+                    <span className="font-semibold text-white">{isAr ? item.labelAr : item.labelEn}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {activeStep >= 1 && activeStep <= 6 && currentStep && (
+              <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-3">
+                <div className="font-mono text-[10px] text-[#F5B82E]">
+                  {isAr ? currentStep.eyebrowAr : currentStep.eyebrowEn}
+                </div>
+                <div className="mt-1 text-sm font-bold text-white">
+                  {isAr ? currentStep.titleAr : currentStep.titleEn}
+                </div>
+                <ul className="mt-2 space-y-1.5 text-xs text-[#d4d4d8]">
+                  {(isAr ? currentStep.bulletsAr : currentStep.bulletsEn).map((b, i) => (
+                    <li key={i} className="flex items-start gap-2">
+                      {currentStep.completed ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                      ) : (
+                        <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#71717a]" />
+                      )}
+                      <span>{b}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {activeStep === 7 && (
+              <div className="space-y-2">
+                {analysis.recap.map((item) => (
+                  <div key={item.code} className="flex items-center justify-between rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-3 py-2 text-xs">
+                    <span className="font-mono font-bold text-[#F5B82E]">{item.code}</span>
+                    <span className="font-semibold text-white">{isAr ? item.labelAr : item.labelEn}</span>
+                  </div>
+                ))}
+                <a
+                  href={BRAND.ctaUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-2 block w-full rounded-xl bg-[#F5B82E] py-2 text-center text-xs font-extrabold text-[#060606] hover:bg-[#ffd059]"
+                >
+                  {isAr ? BRAND.ctaLabelAr : BRAND.ctaLabelEn}
+                </a>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 4: AI STRATEGY BRAIN BRIEF */}
+        {tab === 'ai' && (
+          <div className="space-y-3">
+            <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-3">
+              <div className="text-[11px] font-bold text-[#F5B82E]">
+                {isAr ? 'الاستراتيجية المُفعّلة حالياً' : 'Active Strategy Selection'}
+              </div>
+              <div className="mt-1 text-xs font-semibold text-white">
+                {isAr ? analysis.regime.recommendedStrategyAr : analysis.regime.recommendedStrategyEn}
+              </div>
+              <p className="mt-1 text-[11px] text-[#a1a1aa]">
+                {isAr ? analysis.session.noteAr : analysis.session.noteEn}
+              </p>
+            </div>
+
+            <div>
+              <div className="mb-1.5 text-[11px] font-bold text-[#d4d4d8]">
+                {isAr ? 'الاستراتيجيات المرجعية المطبقة:' : 'Cited Strategy Modules:'}
+              </div>
+              <div className="space-y-1.5">
+                {citedModules.map((m) => (
+                  <div
+                    key={m.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-[#1e1e22] bg-[#0f0f12] px-2.5 py-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-semibold text-white">
+                        {isAr ? m.titleAr : m.title}
+                      </div>
+                      <div className="truncate font-mono text-[9px] text-[#71717a]">
+                        {m.sourceType.toUpperCase()} · {m.assetScope}
+                      </div>
+                    </div>
+                    <span className="rounded bg-[#F5B82E]/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-[#F5B82E]">
+                      P{m.priority}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenBrain}
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#F5B82E]/50 bg-[#F5B82E]/10 py-2.5 text-xs font-bold text-[#F5B82E] transition hover:bg-[#F5B82E]/20 cursor-pointer"
+            >
+              <Brain className="h-4 w-4" />
+              <span>
+                {isAr ? 'إضافة كتاب / فيديو / استراتيجية جديدة' : 'Teach AI: Add Book / Video / Rule'}
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

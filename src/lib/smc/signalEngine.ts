@@ -1,4 +1,13 @@
-import type { Candle } from '@/lib/market/types';
+import type { Candle, SymbolId } from '@/lib/market/types';
+import { evaluateDisciplineGate } from '@/lib/strategy/disciplineGate';
+import { evaluateExitManager } from '@/lib/strategy/exitManager';
+import {
+  computeEmaSeries,
+  selectActiveStrategyLabel,
+} from '@/lib/strategy/goldPlaybook';
+import { detectMarketRegime } from '@/lib/strategy/regimeDetector';
+import { analyzeTradingSession } from '@/lib/strategy/sessions';
+import type { HtfBiasSnapshot } from '@/lib/strategy/types';
 import { detectSmcStructure } from './detector';
 import type {
   ActivePosition,
@@ -26,8 +35,20 @@ function fmt(value: number): string {
 export function analyzeMarketSmc(
   candles: Candle[],
   activePosition?: ActivePosition | null,
+  options?: {
+    symbol?: SymbolId;
+    htfBias?: HtfBiasSnapshot | null;
+  },
 ): SmcAnalysisResult {
+  const symbol: SymbolId = options?.symbol ?? activePosition?.symbol ?? 'XAUUSD';
+  const htfBias = options?.htfBias ?? null;
+
   const structure = detectSmcStructure(candles);
+  const regime = detectMarketRegime(candles, true);
+  const session = analyzeTradingSession(candles);
+  const ema20 = computeEmaSeries(candles, 20);
+  const ema50 = computeEmaSeries(candles, 50);
+
   const lastCandle = candles[candles.length - 1];
   const lastPrice = lastCandle ? lastCandle.close : 0;
   const lastCandleTime = lastCandle ? lastCandle.time : 0;
@@ -38,21 +59,35 @@ export function analyzeMarketSmc(
     .find((b) => b.type === 'CHoCH');
   const hasDoubleBottom = structure.doublePattern?.type === 'DOUBLE_BOTTOM';
   const hasDoubleTop = structure.doublePattern?.type === 'DOUBLE_TOP';
-  const trendBroken = structure.trendline?.breakIndex !== null && structure.trendline?.breakIndex !== undefined;
+  const trendBroken =
+    structure.trendline?.breakIndex !== null &&
+    structure.trendline?.breakIndex !== undefined;
 
-  // Determine preferred direction from CHoCH, double pattern, or bias
+  const activeStrategy = selectActiveStrategyLabel({
+    symbol,
+    regime,
+    session,
+    hasDoublePattern: Boolean(structure.doublePattern),
+    hasFvg: Boolean(structure.activeFvg),
+  });
+
+  // Determine preferred direction from Asian sweep, CHoCH, double pattern, or bias
   const direction: 'BUY' | 'SELL' =
-    hasDoubleBottom && (!hasDoubleTop || (lastChoch?.direction !== 'BEARISH'))
+    hasDoubleBottom && (!hasDoubleTop || lastChoch?.direction !== 'BEARISH')
       ? 'BUY'
-      : hasDoubleTop && (!hasDoubleBottom || (lastChoch?.direction !== 'BULLISH'))
+      : hasDoubleTop && (!hasDoubleBottom || lastChoch?.direction !== 'BULLISH')
         ? 'SELL'
-        : lastChoch?.direction === 'BEARISH'
-          ? 'SELL'
-          : lastChoch?.direction === 'BULLISH'
-            ? 'BUY'
-            : structure.bias === 'BEARISH'
+        : session.asianSweep === 'SWEPT_LOW_BULLISH'
+          ? 'BUY'
+          : session.asianSweep === 'SWEPT_HIGH_BEARISH'
+            ? 'SELL'
+            : lastChoch?.direction === 'BEARISH'
               ? 'SELL'
-              : 'BUY';
+              : lastChoch?.direction === 'BULLISH'
+                ? 'BUY'
+                : structure.bias === 'BEARISH'
+                  ? 'SELL'
+                  : 'BUY';
 
   const matchingFvg =
     [...structure.fvgs]
@@ -96,7 +131,9 @@ export function analyzeMarketSmc(
         tp2,
         riskReward,
         entryRationaleEn: matchingFvg ? 'FVG RETEST' : 'STRUCTURE ENTRY',
-        entryRationaleAr: matchingFvg ? 'إعادة اختبار الفجوة FVG' : 'دخول هيكل السوق',
+        entryRationaleAr: matchingFvg
+          ? 'إعادة اختبار الفجوة FVG'
+          : 'دخول هيكل السوق',
         stopRationaleEn: hasDoubleBottom ? 'BELOW BOTTOMS' : 'BELOW SWING LOW',
         stopRationaleAr: hasDoubleBottom ? 'تحت القاع المزدوج' : 'تحت آخر قاع',
         tp1RationaleEn: '1 : 1',
@@ -126,7 +163,9 @@ export function analyzeMarketSmc(
         tp2,
         riskReward,
         entryRationaleEn: matchingFvg ? 'FVG RETEST' : 'STRUCTURE ENTRY',
-        entryRationaleAr: matchingFvg ? 'إعادة اختبار الفجوة FVG' : 'دخول هيكل السوق',
+        entryRationaleAr: matchingFvg
+          ? 'إعادة اختبار الفجوة FVG'
+          : 'دخول هيكل السوق',
         stopRationaleEn: hasDoubleTop ? 'ABOVE TOPS' : 'ABOVE SWING HIGH',
         stopRationaleAr: hasDoubleTop ? 'فوق القمة المزدوجة' : 'فوق آخر قمة',
         tp1RationaleEn: '1 : 1',
@@ -180,15 +219,25 @@ export function analyzeMarketSmc(
     missingChecks.push('FVG');
   }
 
+  const disciplineGate = evaluateDisciplineGate({
+    symbol,
+    setup,
+    regime,
+    session,
+    htfBias,
+    confluence,
+    hasDoublePattern: Boolean(structure.doublePattern),
+  });
+
   const bosCount = structure.breaks.filter((b) => b.type === 'BOS').length;
 
   const steps: PlaybookStep[] = [
     {
       stepNumber: 1,
       code: '01',
-      eyebrowEn: 'STEP 01 · CONTEXT · THE STRUCTURE',
-      eyebrowAr: 'الخطوة 01 · السياق · هيكل السوق',
-      titleEn: `Current structure bias: ${structure.bias}`,
+      eyebrowEn: 'STEP 01 · CONTEXT · REGIME & BOS',
+      eyebrowAr: 'الخطوة 01 · السياق · نظام السوق و BOS',
+      titleEn: `Bias: ${structure.bias} · ADX ${regime.adx}`,
       titleAr:
         structure.bias === 'BEARISH'
           ? 'الاتجاه العام هابط مع كسر هياكل BOS'
@@ -196,30 +245,34 @@ export function analyzeMarketSmc(
             ? 'الاتجاه العام تحوّل إلى صاعد'
             : 'السوق في منطقة تجميع عرضية',
       bulletsEn: [
-        `Detected ${bosCount} BOS continuation break(s).`,
-        'Wait for price to reach liquidity before countering trend.',
+        `Detected ${bosCount} BOS break(s) · ${regime.recommendedStrategyEn}.`,
+        `Session: ${session.labelEn} (Cairo ${session.cairoTime}).`,
       ],
       bulletsAr: [
-        `تم رصد ${bosCount} كسر هيكل استمراري (BOS).`,
-        'لا تعاكس الاتجاه قبل وصول السعر لمنطقة سيولة واضحة.',
+        `تم رصد ${bosCount} كسر هيكل استمراري (BOS) · ADX ${regime.adx}.`,
+        `الجلسة الحالية: ${session.labelAr} (${session.cairoTime} القاهرة).`,
       ],
       completed: structure.breaks.length > 0,
     },
     {
       stepNumber: 2,
       code: '02',
-      eyebrowEn: 'STEP 02 · ZONE · THE FLOOR',
-      eyebrowAr: 'الخطوة 02 · المنطقة · القاع / القمة',
+      eyebrowEn: 'STEP 02 · ZONE · LIQUIDITY / FLOOR',
+      eyebrowAr: 'الخطوة 02 · المنطقة · السيولة / القاع المزدوج',
       titleEn: structure.doublePattern
         ? structure.doublePattern.type === 'DOUBLE_BOTTOM'
           ? `Double Bottom near ${fmt(structure.doublePattern.level)}`
           : `Double Top near ${fmt(structure.doublePattern.level)}`
-        : 'Scanning for Double Bottom / Top zone',
+        : session.asianSweep !== 'NONE'
+          ? `Asian Liquidity Sweep (${session.asianSweep})`
+          : 'Scanning for Double Bottom / Top zone',
       titleAr: structure.doublePattern
         ? structure.doublePattern.type === 'DOUBLE_BOTTOM'
           ? `قاع مزدوج عند ${fmt(structure.doublePattern.level)}`
           : `قمة مزدوجة عند ${fmt(structure.doublePattern.level)}`
-        : 'انتظار تكوّن قاع أو قمة مزدوجة واضحة',
+        : session.asianSweep !== 'NONE'
+          ? 'تم سحب سيولة جلسة آسيا'
+          : 'انتظار تكوّن قاع أو قمة مزدوجة واضحة',
       bulletsEn: structure.doublePattern
         ? [
             'Two defended swings show liquidity absorption.',
@@ -236,9 +289,9 @@ export function analyzeMarketSmc(
           ]
         : [
             'لم يتكون نموذج مزدوج مكتمل حتى الآن.',
-            'انتظر اختبار نفس المنطقة مرتين قبل التفكير في الانعكاس.',
+            'انتظر اختبار نفس المنطقة مرتين أو سحب سيولة آسيا.',
           ],
-      completed: Boolean(structure.doublePattern),
+      completed: Boolean(structure.doublePattern || session.asianSweep !== 'NONE'),
     },
     {
       stepNumber: 3,
@@ -252,11 +305,23 @@ export function analyzeMarketSmc(
         ? 'أول إشارة: تم كسر خط الترند'
         : 'بانتظار كسر خط الترند بإغلاق واضح',
       bulletsEn: trendBroken
-        ? ['Momentum shifted past the opposing trendline.', 'Still require CHoCH confirmation.']
-        : ['Price remains inside the active trendline.', 'Do not pre-emptively enter.'],
+        ? [
+            'Momentum shifted past the opposing trendline.',
+            'Still require CHoCH confirmation.',
+          ]
+        : [
+            'Price remains inside the active trendline.',
+            'Do not pre-emptively enter.',
+          ],
       bulletsAr: trendBroken
-        ? ['تم إغلاق شمعة خارج خط الترند بنجاح.', 'ننتظر تأكيد CHoCH للإشارة الثانية.']
-        : ['السعر ما زال أسفل/داخل خط الترند.', 'ممنوع الدخول المبكر قبل الكسر.'],
+        ? [
+            'تم إغلاق شمعة خارج خط الترند بنجاح.',
+            'ننتظر تأكيد CHoCH للإشارة الثانية.',
+          ]
+        : [
+            'السعر ما زال أسفل/داخل خط الترند.',
+            'ممنوع الدخول المبكر قبل الكسر.',
+          ],
       completed: trendBroken,
     },
     {
@@ -271,11 +336,23 @@ export function analyzeMarketSmc(
         ? `تأكيد تغير السلوك CHoCH عند ${fmt(lastChoch.price)}`
         : 'بانتظار إغلاق CHoCH لتأكيد الانعكاس',
       bulletsEn: lastChoch
-        ? ['Internal structure flipped direction.', 'Watch for Fair Value Gap imbalance left behind.']
-        : ['No opposing swing close yet.', 'Stay sidelined until structure shifts.'],
+        ? [
+            'Internal structure flipped direction.',
+            'Watch for Fair Value Gap imbalance left behind.',
+          ]
+        : [
+            'No opposing swing close yet.',
+            'Stay sidelined until structure shifts.',
+          ],
       bulletsAr: lastChoch
-        ? ['الهيكل الداخلي تغير فعلياً لصالح الاتجاه الجديد.', 'راقب فجوة القيمة العادلة FVG الناتجة عن الحركة.']
-        : ['لم يحدث إغلاق فوق آخر قمة / تحت آخر قاع.', 'الالتزام بالانتظار يحميك من الفخاخ.'],
+        ? [
+            'الهيكل الداخلي تغير فعلياً لصالح الاتجاه الجديد.',
+            'راقب فجوة القيمة العادلة FVG الناتجة عن الحركة.',
+          ]
+        : [
+            'لم يحدث إغلاق فوق آخر قمة / تحت آخر قاع.',
+            'الالتزام بالانتظار يحميك من الفخاخ.',
+          ],
       completed: Boolean(lastChoch),
     },
     {
@@ -310,10 +387,10 @@ export function analyzeMarketSmc(
     {
       stepNumber: 6,
       code: '06',
-      eyebrowEn: 'STEP 06 · RISK · THE TRADE',
-      eyebrowAr: 'الخطوة 06 · إدارة المخاطر · الصفقة',
+      eyebrowEn: 'STEP 06 · RISK & GATE · THE TRADE',
+      eyebrowAr: 'الخطوة 06 · المخاطر والبوابة · الصفقة',
       titleEn: setup
-        ? `${setup.side} @ ${fmt(setup.entry)} · R:R 1 : ${setup.riskReward}`
+        ? `${setup.side} @ ${fmt(setup.entry)} · R:R 1 : ${setup.riskReward} (${disciplineGate.score}/6)`
         : 'Risk plan pending confirmed setup',
       titleAr: setup
         ? `الستوب ${setup.side === 'BUY' ? 'تحت القاع' : 'فوق القمة'} · R:R 1 : ${setup.riskReward}`
@@ -321,24 +398,24 @@ export function analyzeMarketSmc(
       bulletsEn: setup
         ? [
             `Entry ${fmt(setup.entry)} · Stop ${fmt(setup.stopLoss)}`,
-            `TP1 ${fmt(setup.tp1)} (1:1) · TP2 ${fmt(setup.tp2)}`,
+            `Gate Score: ${disciplineGate.score}/6 · TP2 ${fmt(setup.tp2)}`,
           ]
         : ['Risk max 1% per trade.'],
       bulletsAr: setup
         ? [
             `دخول ${fmt(setup.entry)} · وقف خسارة ${fmt(setup.stopLoss)}`,
-            `هدف أول ${fmt(setup.tp1)} · هدف ثاني ${fmt(setup.tp2)}`,
+            `بوابة الانضباط: ${disciplineGate.score}/6 · هدف ثاني ${fmt(setup.tp2)}`,
           ]
         : ['لا تخاطر بأكثر من 1% في الصفقة الواحدة.'],
-      completed: confluence >= 75,
+      completed: disciplineGate.approved && confluence >= 75,
     },
   ];
 
   const recap: RecapItem[] = [
     {
       code: '01',
-      labelAr: 'القاع المزدوج = المنطقة',
-      labelEn: 'Double Bottom / Top = The Zone',
+      labelAr: 'القاع المزدوج / آسيا = المنطقة',
+      labelEn: 'Double Zone / Asian Range = The Zone',
     },
     {
       code: '02',
@@ -352,10 +429,30 @@ export function analyzeMarketSmc(
     },
     {
       code: '04',
-      labelAr: 'اختبار الفجوة FVG = الدخول',
-      labelEn: 'FVG Retest = The Entry',
+      labelAr: 'اختبار الفجوة FVG + البوابة = الدخول',
+      labelEn: 'FVG Retest + Discipline Gate = Entry',
     },
   ];
+
+  const citedStrategies = [
+    symbol === 'XAUUSD' && session.asianSweep !== 'NONE'
+      ? 'gold-asian-sweep'
+      : 'db-fvg-reversal',
+    'wilder-regime-switch',
+    'pre-trade-discipline',
+  ];
+
+  const baseIntel = {
+    regime,
+    session,
+    htfBias,
+    disciplineGate,
+    ema20,
+    ema50,
+    activeStrategyAr: activeStrategy.ar,
+    activeStrategyEn: activeStrategy.en,
+    citedStrategies,
+  };
 
   // Active Position Monitoring -> EXIT / HOLD decisions take priority!
   if (activePosition) {
@@ -372,17 +469,20 @@ export function analyzeMarketSmc(
     const slHit = isBuy
       ? lastPrice <= activePosition.stopLoss
       : lastPrice >= activePosition.stopLoss;
-    const opposingChoch = Boolean(
-      lastChoch &&
-        lastChoch.direction === (isBuy ? 'BEARISH' : 'BULLISH') &&
-        lastChoch.breakIndex >= candles.length - 5,
-    );
+
+    const exitGuidance = evaluateExitManager({
+      candles,
+      activePosition,
+      atr,
+      lastChoch,
+      regime,
+    });
 
     const distanceToSlPercent = Number(
-      (Math.abs(lastPrice - activePosition.stopLoss) / lastPrice * 100).toFixed(2),
+      ((Math.abs(lastPrice - activePosition.stopLoss) / Math.max(lastPrice, 1)) * 100).toFixed(2),
     );
     const distanceToTp2Percent = Number(
-      (Math.abs(activePosition.tp2 - lastPrice) / lastPrice * 100).toFixed(2),
+      ((Math.abs(activePosition.tp2 - lastPrice) / Math.max(lastPrice, 1)) * 100).toFixed(2),
     );
 
     const positionMetrics: PositionMetrics = {
@@ -395,7 +495,7 @@ export function analyzeMarketSmc(
       distanceToTp2Percent,
     };
 
-    if (tp2Hit || (tp1Hit && opposingChoch)) {
+    if (exitGuidance.action === 'EXIT_PROFIT') {
       return {
         lastPrice,
         lastCandleTime,
@@ -404,28 +504,27 @@ export function analyzeMarketSmc(
         confidence: 92,
         setup,
         positionMetrics,
+        exitGuidance,
         headlineAr: 'الهدف تحقق — اخرج بجني الأرباح',
         headlineHighlightAr: 'اخرج بجني الأرباح',
         headlineEn: 'Target hit — Exit and lock profit',
         headlineHighlightEn: 'Exit and lock profit',
         actionTitleAr: 'خروج · جني أرباح (EXIT)',
         actionTitleEn: 'EXIT · TAKE PROFIT',
-        instructionAr: tp2Hit
-          ? `تم الوصول للهدف الثاني (${fmt(activePosition.tp2)}). أغلق الصفقة بالكامل الآن لحماية الربح.`
-          : `تحقق الهدف الأول مع ظهور CHoCH معاكس. أغلق الصفقة الآن لجني الأرباح.`,
-        instructionEn: tp2Hit
-          ? `TP2 (${fmt(activePosition.tp2)}) reached. Close the full position now to lock in profit.`
-          : `TP1 hit with an opposing CHoCH warning. Close now to secure gains.`,
+        instructionAr: exitGuidance.reasonAr,
+        instructionEn: exitGuidance.reasonEn,
         invalidationAr: `سعر الدخول كان ${fmt(activePosition.entryPrice)} · صافي الحركة ${rawPnlPct.toFixed(2)}%`,
         invalidationEn: `Entry was ${fmt(activePosition.entryPrice)} · Move ${rawPnlPct.toFixed(2)}%`,
         steps,
         recap,
         completedChecks,
         missingChecks,
+        ...baseIntel,
+        citedStrategies: [...citedStrategies, 'institutional-exit-manager'],
       };
     }
 
-    if (slHit || opposingChoch) {
+    if (exitGuidance.action === 'EXIT_INVALIDATED') {
       return {
         lastPrice,
         lastCandleTime,
@@ -434,24 +533,23 @@ export function analyzeMarketSmc(
         confidence: 90,
         setup,
         positionMetrics,
+        exitGuidance,
         headlineAr: 'تم كسر الاستراتيجية — اخرج فوراً',
         headlineHighlightAr: 'اخرج فوراً',
         headlineEn: 'Setup invalidated — Exit immediately',
         headlineHighlightEn: 'Exit immediately',
         actionTitleAr: 'خروج فوري · كسر وقف الخسارة',
         actionTitleEn: 'EXIT · INVALIDATED',
-        instructionAr: slHit
-          ? `السعر كسر وقف الخسارة (${fmt(activePosition.stopLoss)}). التزم بالخطة واخرج فوراً بدون تحريك الستوب.`
-          : `ظهر كسر هيكلي CHoCH معاكس لصفقتك. الخروج الآن يقلل المخاطرة ويحمي رأس المال.`,
-        instructionEn: slHit
-          ? `Price breached stop loss (${fmt(activePosition.stopLoss)}). Respect risk and exit immediately.`
-          : `Opposing CHoCH detected against your position. Exit now to protect capital.`,
+        instructionAr: exitGuidance.reasonAr,
+        instructionEn: exitGuidance.reasonEn,
         invalidationAr: `الالتزام بوقف الخسارة ${fmt(activePosition.stopLoss)} أهم من أي صفقة.`,
         invalidationEn: `Honoring stop loss ${fmt(activePosition.stopLoss)} protects your account.`,
         steps,
         recap,
         completedChecks,
         missingChecks,
+        ...baseIntel,
+        citedStrategies: [...citedStrategies, 'institutional-exit-manager'],
       };
     }
 
@@ -463,32 +561,81 @@ export function analyzeMarketSmc(
       confidence: tp1Hit ? 78 : 68,
       setup,
       positionMetrics,
-      headlineAr: tp1Hit
-        ? 'الهدف الأول تحقق — انقل الستوب للدخول'
-        : 'صفقتك مفتوحة — احتفظ والتزم بالخطة',
-      headlineHighlightAr: tp1Hit ? 'انقل الستوب للدخول' : 'احتفظ والتزم بالخطة',
-      headlineEn: tp1Hit
-        ? 'TP1 hit — Move SL to breakeven'
-        : 'Position active — Hold with plan',
+      exitGuidance,
+      headlineAr:
+        exitGuidance.action === 'TAKE_PARTIAL'
+          ? 'صدمة تقلب — احجز جزء من الربح'
+          : tp1Hit
+            ? 'الهدف الأول تحقق — انقل الستوب للدخول'
+            : 'صفقتك مفتوحة — احتفظ والتزم بالخطة',
+      headlineHighlightAr:
+        exitGuidance.action === 'TAKE_PARTIAL'
+          ? 'احجز جزء من الربح'
+          : tp1Hit
+            ? 'انقل الستوب للدخول'
+            : 'احتفظ والتزم بالخطة',
+      headlineEn:
+        exitGuidance.action === 'TAKE_PARTIAL'
+          ? 'Volatility spike — Secure partial profits'
+          : tp1Hit
+            ? 'TP1 hit — Move SL to breakeven'
+            : 'Position active — Hold with plan',
       headlineHighlightEn: tp1Hit ? 'Move SL to breakeven' : 'Hold with plan',
-      actionTitleAr: tp1Hit ? 'احتفاظ · أمّن الصفقة (BE)' : 'احتفاظ · راقب الأهداف',
-      actionTitleEn: tp1Hit ? 'HOLD · MOVE SL TO BE' : 'HOLD POSITION',
-      instructionAr: tp1Hit
-        ? `تم لمس TP1 (${fmt(activePosition.tp1)}). احجز جزء من الربح وانقل وقف الخسارة إلى نقطة الدخول (${fmt(activePosition.entryPrice)}) وانتظر TP2 (${fmt(activePosition.tp2)}).`
-        : `السعر يتحرك داخل خطة الصفقة (${rawPnlPct >= 0 ? '+' : ''}${rawPnlPct.toFixed(2)}%). لا تخرج مبكراً طالما الستوب ${fmt(activePosition.stopLoss)} لم يُكسر.`,
-      instructionEn: tp1Hit
-        ? `TP1 (${fmt(activePosition.tp1)}) hit. Secure partials, move stop to breakeven (${fmt(activePosition.entryPrice)}), and hold for TP2 (${fmt(activePosition.tp2)}).`
-        : `Trade is active (${rawPnlPct >= 0 ? '+' : ''}${rawPnlPct.toFixed(2)}%). Stay patient while SL ${fmt(activePosition.stopLoss)} holds.`,
+      actionTitleAr:
+        exitGuidance.action === 'TAKE_PARTIAL'
+          ? 'حماية · احجز جزءاً من الصفقة'
+          : tp1Hit
+            ? 'احتفاظ · أمّن الصفقة (BE)'
+            : 'احتفاظ · راقب الأهداف',
+      actionTitleEn:
+        exitGuidance.action === 'TAKE_PARTIAL'
+          ? 'PROTECT · TAKE PARTIAL'
+          : tp1Hit
+            ? 'HOLD · MOVE SL TO BE'
+            : 'HOLD POSITION',
+      instructionAr: exitGuidance.reasonAr,
+      instructionEn: exitGuidance.reasonEn,
       invalidationAr: `اخرج فوراً إذا أغلق السعر عند ${fmt(activePosition.stopLoss)}`,
       invalidationEn: `Exit immediately if price breaks ${fmt(activePosition.stopLoss)}`,
       steps,
       recap,
       completedChecks,
       missingChecks,
+      ...baseIntel,
+      citedStrategies: [...citedStrategies, 'institutional-exit-manager'],
     };
   }
 
-  // No open position -> ENTER_BUY / ENTER_SELL / WAIT
+  // No open position -> Volatility shock circuit breaker blocks fresh entries immediately
+  if (regime.volatilityState === 'CRITICAL_SHOCK') {
+    return {
+      lastPrice,
+      lastCandleTime,
+      structure,
+      verdict: 'WAIT',
+      confidence: 88,
+      setup,
+      positionMetrics: null,
+      exitGuidance: null,
+      headlineAr: 'صدمة تقلب حادة — ممنوع الدخول الآن',
+      headlineHighlightAr: 'ممنوع الدخول الآن',
+      headlineEn: 'Critical volatility shock — Stand aside',
+      headlineHighlightEn: 'Stand aside',
+      actionTitleAr: 'توقف · صدمة تقلب (WAIT)',
+      actionTitleEn: 'WAIT · VOLATILITY SHOCK',
+      instructionAr: `مؤشر تقلبات ATR Z-Score وصل إلى ${regime.atrZScore}. انتظر هدوء الشموع وإعادة تشكل الهيكل قبل أي دخول.`,
+      instructionEn: `ATR Z-Score hit ${regime.atrZScore}. Wait for volatility to normalize before entering.`,
+      invalidationAr: 'بوابة الانضباط تحمي رأس المال وقت الأخبار العنيفة.',
+      invalidationEn: 'Discipline gate pauses new risk during spike regimes.',
+      steps,
+      recap,
+      completedChecks,
+      missingChecks,
+      ...baseIntel,
+    };
+  }
+
+  // Normal entry evaluation: SMC Confluence + R:R + FVG Retest
   let verdict: SignalVerdict = 'WAIT';
   if (
     setup &&
@@ -508,6 +655,7 @@ export function analyzeMarketSmc(
       confidence: Math.min(92, confluence),
       setup,
       positionMetrics: null,
+      exitGuidance: null,
       headlineAr: 'التأكيدات مكتملة — فرصة شراء على FVG',
       headlineHighlightAr: 'فرصة شراء على FVG',
       headlineEn: 'Confluence aligned — Buy on FVG retest',
@@ -522,6 +670,7 @@ export function analyzeMarketSmc(
       recap,
       completedChecks,
       missingChecks,
+      ...baseIntel,
     };
   }
 
@@ -534,6 +683,7 @@ export function analyzeMarketSmc(
       confidence: Math.min(92, confluence),
       setup,
       positionMetrics: null,
+      exitGuidance: null,
       headlineAr: 'التأكيدات مكتملة — فرصة بيع على FVG',
       headlineHighlightAr: 'فرصة بيع على FVG',
       headlineEn: 'Confluence aligned — Sell on FVG retest',
@@ -548,6 +698,7 @@ export function analyzeMarketSmc(
       recap,
       completedChecks,
       missingChecks,
+      ...baseIntel,
     };
   }
 
@@ -573,6 +724,7 @@ export function analyzeMarketSmc(
     confidence: Math.max(25, confluence),
     setup,
     positionMetrics: null,
+    exitGuidance: null,
     headlineAr: structure.doublePattern
       ? 'قاع مزدوج؟ لسه بدري على الدخول'
       : 'انتظر التأكيدات قبل ما تدخل',
@@ -602,5 +754,6 @@ export function analyzeMarketSmc(
     recap,
     completedChecks,
     missingChecks,
+    ...baseIntel,
   };
 }
