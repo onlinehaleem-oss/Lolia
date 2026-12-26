@@ -62,7 +62,23 @@ import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 
 export type ChartMode = 'lolia' | 'tv' | 'replay';
-type ChartStyle = 'candles' | 'ha' | 'area';
+export type ChartStyle = 'candles' | 'ha' | 'area';
+
+// Module-level stores survive per-symbol remounts cleanly without sharing chart instances
+const persistedCustomLinePrices: Record<SymbolId, number[]> = {
+  XAUUSD: [],
+  BTCUSDT: [],
+};
+
+const persistedLayerPrefs = {
+  showTrend: true,
+  showMarkers: true,
+  showFvg: true,
+  showLevels: true,
+  showEma: true,
+  showAsian: true,
+  showVol: true,
+};
 
 export interface InteractiveChartHandle {
   pushLiveTick: (tickSymbol: SymbolId, rawCandle: Candle) => void;
@@ -79,6 +95,8 @@ interface InteractiveChartProps {
   analysis: SmcAnalysisResult;
   activePosition: ActivePosition | null;
   chartMode: ChartMode;
+  chartStyle?: ChartStyle;
+  onSelectChartStyle?: (style: ChartStyle) => void;
   wsConnected: boolean;
   onSelectTimeframe: (tf: Timeframe) => void;
   onSelectChartMode: (m: ChartMode) => void;
@@ -155,6 +173,8 @@ export const InteractiveChart = forwardRef<
     analysis,
     activePosition,
     chartMode,
+    chartStyle: controlledChartStyle,
+    onSelectChartStyle,
     wsConnected,
     onSelectTimeframe,
     onSelectChartMode,
@@ -184,10 +204,6 @@ export const InteractiveChart = forwardRef<
   const primitiveRef = useRef<SmcOverlayPrimitive | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const customLinesRef = useRef<IPriceLine[]>([]);
-  const customLinePricesRef = useRef<Record<SymbolId, number[]>>({
-    XAUUSD: [],
-    BTCUSDT: [],
-  });
 
   // Zero-re-render DOM refs for OHLCV HUD
   const hudOpenRef = useRef<HTMLSpanElement>(null);
@@ -216,17 +232,34 @@ export const InteractiveChart = forwardRef<
 
   activeSymbolRef.current = symbol;
 
-  const [chartStyle, setChartStyle] = useState<ChartStyle>('candles');
-  const [showTrend, setShowTrend] = useState(true);
-  const [showMarkers, setShowMarkers] = useState(true);
-  const [showFvg, setShowFvg] = useState(true);
-  const [showLevels, setShowLevels] = useState(true);
-  const [showEma, setShowEma] = useState(true);
-  const [showAsian, setShowAsian] = useState(true);
-  const [showVol, setShowVol] = useState(true);
+  const [internalChartStyle, setInternalChartStyle] = useState<ChartStyle>('candles');
+  const chartStyle: ChartStyle = controlledChartStyle ?? internalChartStyle;
+  const setChartStyle = (next: ChartStyle) => {
+    setInternalChartStyle(next);
+    onSelectChartStyle?.(next);
+  };
+  const [showTrend, setShowTrend] = useState(() => persistedLayerPrefs.showTrend);
+  const [showMarkers, setShowMarkers] = useState(() => persistedLayerPrefs.showMarkers);
+  const [showFvg, setShowFvg] = useState(() => persistedLayerPrefs.showFvg);
+  const [showLevels, setShowLevels] = useState(() => persistedLayerPrefs.showLevels);
+  const [showEma, setShowEma] = useState(() => persistedLayerPrefs.showEma);
+  const [showAsian, setShowAsian] = useState(() => persistedLayerPrefs.showAsian);
+  const [showVol, setShowVol] = useState(() => persistedLayerPrefs.showVol);
   const [drawMode, setDrawMode] = useState(false);
-  const [customLineCount, setCustomLineCount] = useState(0);
+  const [customLineCount, setCustomLineCount] = useState(
+    () => (persistedCustomLinePrices[symbol] ?? []).length,
+  );
   const [fullscreen, setFullscreen] = useState(false);
+
+  useEffect(() => {
+    persistedLayerPrefs.showTrend = showTrend;
+    persistedLayerPrefs.showMarkers = showMarkers;
+    persistedLayerPrefs.showFvg = showFvg;
+    persistedLayerPrefs.showLevels = showLevels;
+    persistedLayerPrefs.showEma = showEma;
+    persistedLayerPrefs.showAsian = showAsian;
+    persistedLayerPrefs.showVol = showVol;
+  }, [showTrend, showMarkers, showFvg, showLevels, showEma, showAsian, showVol]);
 
   useEffect(() => {
     chartStyleRef.current = chartStyle;
@@ -269,7 +302,7 @@ export const InteractiveChart = forwardRef<
       }
     }
     customLinesRef.current = [];
-    const prices = customLinePricesRef.current[sym] ?? [];
+    const prices = persistedCustomLinePrices[sym] ?? [];
     for (const price of prices) {
       if (!Number.isFinite(price)) continue;
       customLinesRef.current.push(
@@ -584,8 +617,8 @@ export const InteractiveChart = forwardRef<
       const price = candleSeries.coordinateToPrice(param.point.y);
       if (price === null || !Number.isFinite(price)) return;
       const sym = activeSymbolRef.current;
-      customLinePricesRef.current[sym] = [
-        ...(customLinePricesRef.current[sym] ?? []),
+      persistedCustomLinePrices[sym] = [
+        ...(persistedCustomLinePrices[sym] ?? []),
         price,
       ];
       const line = candleSeries.createPriceLine({
@@ -597,7 +630,7 @@ export const InteractiveChart = forwardRef<
         title: 'S/R',
       });
       customLinesRef.current.push(line);
-      setCustomLineCount(customLinePricesRef.current[sym].length);
+      setCustomLineCount(persistedCustomLinePrices[sym].length);
       setDrawMode(false);
     });
 
@@ -1156,7 +1189,7 @@ export const InteractiveChart = forwardRef<
 
   const clearCustomLines = () => {
     const series = candleSeriesRef.current;
-    customLinePricesRef.current[activeSymbolRef.current] = [];
+    persistedCustomLinePrices[activeSymbolRef.current] = [];
     if (series) {
       for (const line of customLinesRef.current) {
         try {

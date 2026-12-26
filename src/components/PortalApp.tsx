@@ -19,6 +19,7 @@ import { HeaderBar, type AssetTicker } from './HeaderBar';
 import {
   InteractiveChart,
   type ChartMode,
+  type ChartStyle,
   type InteractiveChartHandle,
 } from './InteractiveChart';
 import { MarketIntelStrip } from './MarketIntelStrip';
@@ -59,6 +60,7 @@ export function PortalApp() {
   const [symbol, setSymbol] = useState<SymbolId>('XAUUSD');
   const [timeframe, setTimeframe] = useState<Timeframe>('5m');
   const [chartMode, setChartMode] = useState<ChartMode>('lolia');
+  const [chartStyle, setChartStyle] = useState<ChartStyle>('candles');
   const [activeStep, setActiveStep] = useState<number>(6);
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
@@ -998,6 +1000,7 @@ export function PortalApp() {
         {isReplay ? (
           <div className="mx-auto max-w-[580px] space-y-3.5">
             <InteractiveChart
+              key={`replay:${replaySource}:${displaySymbol}`}
               ref={chartHandleRef}
               lang={lang}
               symbol={displaySymbol}
@@ -1015,6 +1018,8 @@ export function PortalApp() {
               analysis={effectiveAnalysis}
               activePosition={null}
               chartMode="replay"
+              chartStyle={chartStyle}
+              onSelectChartStyle={setChartStyle}
               wsConnected={false}
               onSelectTimeframe={setTimeframe}
               onSelectChartMode={handleSelectChartMode}
@@ -1073,6 +1078,7 @@ export function PortalApp() {
                 />
               ) : (
                 <InteractiveChart
+                  key={`lolia:${displaySymbol}`}
                   ref={chartHandleRef}
                   lang={lang}
                   symbol={displaySymbol}
@@ -1084,6 +1090,8 @@ export function PortalApp() {
                   analysis={effectiveAnalysis}
                   activePosition={isMarketSynced ? activePosition : null}
                   chartMode="lolia"
+                  chartStyle={chartStyle}
+                  onSelectChartStyle={setChartStyle}
                   wsConnected={wsConnected}
                   onSelectTimeframe={setTimeframe}
                   onSelectChartMode={handleSelectChartMode}
