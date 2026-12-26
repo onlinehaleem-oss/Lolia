@@ -8,6 +8,7 @@ const PUBLIC_PATHS = new Set([
   '/api/auth/login',
   '/api/auth/logout',
   '/api/health',
+  '/manifest.webmanifest',
   '/favicon.ico',
   '/robots.txt',
   '/sitemap.xml',
@@ -16,7 +17,7 @@ const PUBLIC_PATHS = new Set([
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  if (pathname.startsWith('/_next/')) {
+  if (pathname.startsWith('/_next/') || pathname === '/manifest.webmanifest') {
     return NextResponse.next();
   }
 
