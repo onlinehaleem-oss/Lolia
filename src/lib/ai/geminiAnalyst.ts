@@ -7,6 +7,7 @@ import {
 } from '@/lib/knowledge/retriever';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
+import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 import {
   callOpenAiCompatibleChat,
@@ -171,6 +172,7 @@ function buildUserPrompt(params: {
   candles: Candle[];
   smc: SmcAnalysisResult;
   activePosition?: ActivePosition | null;
+  macroIntel?: MacroIntelResponse | null;
   activeStrategies: StrategyModule[];
 }): string {
   const recent = params.candles.slice(-16).map((c) => ({
@@ -193,6 +195,18 @@ function buildUserPrompt(params: {
     htfBias: params.smc.htfBias,
     disciplineGate: params.smc.disciplineGate,
     bias: params.smc.structure.bias,
+    premiumDiscount: params.smc.structure.premiumDiscount,
+    orderBlock: params.smc.structure.orderBlock,
+    pdh: params.smc.structure.pdh,
+    pdl: params.smc.structure.pdl,
+    macroIntel: params.macroIntel
+      ? {
+          news: params.macroIntel.news,
+          goldMacro: params.macroIntel.goldMacro,
+          btcDerivatives: params.macroIntel.btcDerivatives,
+          mtfMatrix: params.macroIntel.mtfMatrix,
+        }
+      : null,
     doublePattern: params.smc.structure.doublePattern,
     trendlineBroken: Boolean(
       params.smc.structure.trendline &&
@@ -308,6 +322,7 @@ export async function runGeminiAnalyst(params: {
   candles: Candle[];
   smc: SmcAnalysisResult;
   activePosition?: ActivePosition | null;
+  macroIntel?: MacroIntelResponse | null;
   customStrategies?: StrategyModule[];
   provider?: AiProviderId;
   model?: string;

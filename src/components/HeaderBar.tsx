@@ -2,6 +2,9 @@
 
 import React from 'react';
 import {
+  BarChart3,
+  Bell,
+  BellOff,
   Brain,
   Clock,
   Globe,
@@ -27,6 +30,10 @@ interface HeaderBarProps {
   session: SessionSnapshot;
   wsConnected: boolean;
   activeStrategyCount: number;
+  alertsEnabled?: boolean;
+  onToggleAlerts?: () => void;
+  dailyLossLocked?: boolean;
+  onOpenJournal?: () => void;
   onOpenBrain: () => void;
   onOpenStatus: () => void;
   onLogout: () => void;
@@ -49,6 +56,10 @@ export function HeaderBar({
   session,
   wsConnected,
   activeStrategyCount,
+  alertsEnabled = false,
+  onToggleAlerts,
+  dailyLossLocked = false,
+  onOpenJournal,
   onOpenBrain,
   onOpenStatus,
   onLogout,
@@ -145,6 +156,51 @@ export function HeaderBar({
               {session.cairoTime}
             </span>
           </div>
+
+          {/* Alerts Toggle (Sound + Browser Notifications) */}
+          {onToggleAlerts && (
+            <button
+              type="button"
+              onClick={onToggleAlerts}
+              className={`flex items-center justify-center rounded-lg border p-1.5 text-xs transition cursor-pointer ${
+                alertsEnabled
+                  ? 'border-[#F5B82E]/50 bg-[#F5B82E]/15 text-[#F5B82E]'
+                  : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
+              }`}
+              title={
+                alertsEnabled
+                  ? isAr
+                    ? 'إيقاف التنبيهات الصوتية'
+                    : 'Mute Signal Alerts'
+                  : isAr
+                    ? 'تفعيل تنبيهات الدخول والخروج'
+                    : 'Enable Signal Alerts'
+              }
+              aria-label="Toggle Alerts"
+            >
+              {alertsEnabled ? (
+                <Bell className="h-3.5 w-3.5" />
+              ) : (
+                <BellOff className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+
+          {/* Journal & Instant Backtest */}
+          {onOpenJournal && (
+            <button
+              type="button"
+              onClick={onOpenJournal}
+              className="relative flex items-center justify-center rounded-lg border border-[#242429] bg-[#0e0e11] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
+              title={isAr ? 'سجل الصفقات واختبار الاستراتيجية' : 'Trade Journal & Backtest'}
+              aria-label="Trade Journal & Backtest"
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              {dailyLossLocked && (
+                <span className="absolute -end-1 -top-1 h-2 w-2 rounded-full bg-red-500 ring-2 ring-[#060606]" />
+              )}
+            </button>
+          )}
 
           {/* Strategy Brain Button */}
           <button

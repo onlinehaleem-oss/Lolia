@@ -48,6 +48,22 @@ export interface FairValueGap {
   mitigated: boolean;
 }
 
+export interface OrderBlock {
+  type: 'BULLISH' | 'BEARISH';
+  index: number;
+  top: number;
+  bottom: number;
+  mitigated: boolean;
+}
+
+export interface PremiumDiscountZone {
+  high: number;
+  low: number;
+  equilibrium: number;
+  zone: 'PREMIUM' | 'DISCOUNT' | 'EQUILIBRIUM';
+  pct: number; // 0..100 inside range
+}
+
 export interface TradeSetup {
   side: 'BUY' | 'SELL';
   entry: number;
@@ -112,6 +128,10 @@ export interface SmcStructure {
   trendline: TrendlineEvent | null;
   fvgs: FairValueGap[];
   activeFvg: FairValueGap | null;
+  orderBlock: OrderBlock | null;
+  premiumDiscount: PremiumDiscountZone | null;
+  pdh: number | null;
+  pdl: number | null;
 }
 
 export interface PositionMetrics {

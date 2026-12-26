@@ -9,11 +9,17 @@ import type {
   UTCTimestamp,
 } from 'lightweight-charts';
 import type { Candle } from '@/lib/market/types';
-import type { FairValueGap, TradeSetup, TrendlineEvent } from '@/lib/smc/types';
+import type {
+  FairValueGap,
+  OrderBlock,
+  TradeSetup,
+  TrendlineEvent,
+} from '@/lib/smc/types';
 
 export interface SmcPrimitiveData {
   candles: Candle[];
   fvgs: FairValueGap[];
+  orderBlock?: OrderBlock | null;
   trendline: TrendlineEvent | null;
   levels: Pick<TradeSetup, 'side' | 'entry' | 'stopLoss' | 'tp1' | 'tp2'> | null;
   showFvg: boolean;
@@ -204,6 +210,60 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
               badgeX + badgeW / 2,
               badgeY + badgeH / 2 + 0.4 * vpr,
             );
+          }
+        }
+
+        // 2b. Subtle Unmitigated Institutional Order Block (OB+ / OB-)
+        if (data.showFvg && data.orderBlock && !data.orderBlock.mitigated) {
+          const ob = data.orderBlock;
+          const rawX = indexToX(timeScale, data.candles, ob.index);
+          const yTop = series.priceToCoordinate(ob.top);
+          const yBot = series.priceToCoordinate(ob.bottom);
+          if (
+            rawX !== null &&
+            yTop !== null &&
+            yBot !== null &&
+            Number.isFinite(yTop) &&
+            Number.isFinite(yBot) &&
+            rawX * hpr < rightEdge
+          ) {
+            const x = Math.max(0, rawX * hpr);
+            const wPx = Math.max(2, rightEdge - x);
+            const topPx = Math.min(yTop, yBot) * vpr;
+            const hPx = Math.max(Math.abs(yBot - yTop) * vpr, 6 * vpr);
+            const isBull = ob.type === 'BULLISH';
+
+            ctx.fillStyle = isBull
+              ? 'rgba(139, 92, 246, 0.14)'
+              : 'rgba(244, 63, 94, 0.14)';
+            ctx.fillRect(x, topPx, wPx, hPx);
+            ctx.strokeStyle = isBull
+              ? 'rgba(167, 139, 250, 0.45)'
+              : 'rgba(251, 113, 133, 0.45)';
+            ctx.setLineDash([4 * hpr, 3 * hpr]);
+            ctx.strokeRect(x, topPx, wPx, hPx);
+            ctx.setLineDash([]);
+
+            const bW = 32 * hpr;
+            const bH = 14 * vpr;
+            const bX = Math.max(
+              4 * hpr,
+              Math.min(rightEdge - bW - 6 * hpr, x + 4 * hpr),
+            );
+            const bY = Math.max(
+              4 * vpr,
+              Math.min(bottomEdge - bH - 4 * vpr, topPx + 2 * vpr),
+            );
+            roundRectPath(ctx, bX, bY, bW, bH, 3 * vpr);
+            ctx.fillStyle = isBull
+              ? 'rgba(29, 17, 51, 0.90)'
+              : 'rgba(51, 16, 26, 0.90)';
+            ctx.fill();
+            ctx.fillStyle = isBull ? '#c4b5fd' : '#fda4af';
+            ctx.font = `700 ${Math.round(9 * vpr)}px ui-monospace, monospace`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(isBull ? 'OB+' : 'OB-', bX + bW / 2, bY + bH / 2 + 0.4 * vpr);
           }
         }
 

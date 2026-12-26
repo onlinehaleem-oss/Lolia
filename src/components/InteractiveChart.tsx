@@ -1129,6 +1129,7 @@ export const InteractiveChart = forwardRef<
     primitive.updateData({
       candles: cleanCandles,
       fvgs: analysis.structure.fvgs,
+      orderBlock: analysis.structure.orderBlock,
       trendline: analysis.structure.trendline,
       levels,
       showFvg,

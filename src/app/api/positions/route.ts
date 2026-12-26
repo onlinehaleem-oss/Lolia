@@ -20,14 +20,27 @@ const patchSchema = z.object({
   exitPrice: z.number().positive().optional(),
 });
 
-export async function GET() {
+export async function GET(request: Request) {
+  const { searchParams } = new URL(request.url);
+  const includeClosed = searchParams.get('includeClosed') === '1';
+
   if (!isSupabaseConfigured()) {
-    return NextResponse.json({ persisted: false, mode: 'local', positions: [] });
+    return NextResponse.json({
+      persisted: false,
+      mode: 'local',
+      positions: [],
+      closedPositions: [],
+    });
   }
 
   const supabase = await createServerSupabaseClient();
   if (!supabase) {
-    return NextResponse.json({ persisted: false, mode: 'local', positions: [] });
+    return NextResponse.json({
+      persisted: false,
+      mode: 'local',
+      positions: [],
+      closedPositions: [],
+    });
   }
 
   const {
@@ -40,6 +53,7 @@ export async function GET() {
       mode: 'local',
       reason: 'unauthenticated',
       positions: [],
+      closedPositions: [],
     });
   }
 
@@ -54,7 +68,23 @@ export async function GET() {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  return NextResponse.json({ persisted: true, mode: 'supabase', positions: data ?? [] });
+  let closedPositions: unknown[] = [];
+  if (includeClosed) {
+    const { data: closedData } = await supabase
+      .from('tracked_positions')
+      .select('*')
+      .neq('status', 'OPEN')
+      .order('closed_at', { ascending: false })
+      .limit(50);
+    closedPositions = closedData ?? [];
+  }
+
+  return NextResponse.json({
+    persisted: true,
+    mode: 'supabase',
+    positions: data ?? [],
+    closedPositions,
+  });
 }
 
 export async function POST(request: Request) {

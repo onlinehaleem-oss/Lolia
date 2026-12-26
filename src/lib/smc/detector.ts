@@ -2,6 +2,8 @@ import type { Candle } from '@/lib/market/types';
 import type {
   DoublePattern,
   FairValueGap,
+  OrderBlock,
+  PremiumDiscountZone,
   SmcStructure,
   StructureBreak,
   SwingPoint,
@@ -346,6 +348,94 @@ function detectFvgs(candles: Candle[], atr: number): FairValueGap[] {
   return fvgs;
 }
 
+function computePremiumDiscount(
+  structCandles: Candle[],
+): PremiumDiscountZone | null {
+  if (structCandles.length < 15) return null;
+  const slice = structCandles.slice(-60);
+  const high = Math.max(...slice.map((c) => c.high));
+  const low = Math.min(...slice.map((c) => c.low));
+  const span = high - low;
+  if (!Number.isFinite(span) || span <= 0) return null;
+  const lastClose = slice[slice.length - 1].close;
+  const equilibrium = Number(((high + low) / 2).toFixed(2));
+  const pct = Math.max(
+    0,
+    Math.min(100, Math.round(((lastClose - low) / span) * 100)),
+  );
+  const zone: PremiumDiscountZone['zone'] =
+    pct >= 55 ? 'PREMIUM' : pct <= 45 ? 'DISCOUNT' : 'EQUILIBRIUM';
+  return {
+    high: Number(high.toFixed(2)),
+    low: Number(low.toFixed(2)),
+    equilibrium,
+    zone,
+    pct,
+  };
+}
+
+function computePreviousDayLevels(candles: Candle[]): {
+  pdh: number | null;
+  pdl: number | null;
+} {
+  if (candles.length < 24) return { pdh: null, pdl: null };
+  const last = candles[candles.length - 1];
+  const lastDay = Math.floor(last.time / 86_400);
+  const prevDayBars = candles.filter(
+    (c) => Math.floor(c.time / 86_400) === lastDay - 1,
+  );
+  const pool =
+    prevDayBars.length >= 4
+      ? prevDayBars
+      : candles.length >= 60
+        ? candles.slice(-60, -12)
+        : [];
+  if (pool.length === 0) return { pdh: null, pdl: null };
+  return {
+    pdh: Number(Math.max(...pool.map((c) => c.high)).toFixed(2)),
+    pdl: Number(Math.min(...pool.map((c) => c.low)).toFixed(2)),
+  };
+}
+
+function detectLatestOrderBlock(
+  structCandles: Candle[],
+  breaks: StructureBreak[],
+): OrderBlock | null {
+  if (breaks.length === 0 || structCandles.length < 10) return null;
+  const lastBreak = breaks[breaks.length - 1];
+  const isBull = lastBreak.direction === 'BULLISH';
+
+  for (
+    let i = lastBreak.breakIndex - 1;
+    i >= Math.max(0, lastBreak.breakIndex - 8);
+    i--
+  ) {
+    const c = structCandles[i];
+    if (!c) continue;
+    const isOpposing = isBull ? c.close < c.open : c.close > c.open;
+    if (!isOpposing) continue;
+
+    let mitigated = false;
+    for (let j = lastBreak.breakIndex + 1; j < structCandles.length; j++) {
+      const post = structCandles[j];
+      if (isBull ? post.close < c.low : post.close > c.high) {
+        mitigated = true;
+        break;
+      }
+    }
+
+    return {
+      type: isBull ? 'BULLISH' : 'BEARISH',
+      index: i,
+      top: c.high,
+      bottom: c.low,
+      mitigated,
+    };
+  }
+
+  return null;
+}
+
 export function detectSmcStructure(
   candles: Candle[],
   options?: { excludeFormingBar?: boolean },
@@ -360,6 +450,10 @@ export function detectSmcStructure(
       trendline: null,
       fvgs: [],
       activeFvg: null,
+      orderBlock: null,
+      premiumDiscount: null,
+      pdh: null,
+      pdl: null,
     };
   }
 
@@ -372,6 +466,9 @@ export function detectSmcStructure(
   const doublePattern = detectDoublePattern(swings, atr);
   const trendline = detectTrendline(structCandles, swings, doublePattern);
   const fvgs = detectFvgs(structCandles, atr);
+  const orderBlock = detectLatestOrderBlock(structCandles, breaks);
+  const premiumDiscount = computePremiumDiscount(structCandles);
+  const { pdh, pdl } = computePreviousDayLevels(structCandles);
 
   // Check if the live forming bar is retesting an unmitigated closed FVG
   // (never mark mitigated mid-candle; only closed candles mitigate FVGs)
@@ -408,5 +505,9 @@ export function detectSmcStructure(
     trendline,
     fvgs,
     activeFvg,
+    orderBlock,
+    premiumDiscount,
+    pdh,
+    pdl,
   };
 }

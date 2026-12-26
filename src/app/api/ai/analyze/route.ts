@@ -59,6 +59,7 @@ const bodySchema = z.object({
   candles: z.array(candleSchema).min(10).max(250).optional(),
   activePosition: activePositionSchema.nullable().optional(),
   htfBias: htfBiasSchema.nullable().optional(),
+  macroIntel: z.any().optional(),
   customStrategies: z.array(customStrategySchema).max(40).optional(),
   provider: z
     .enum(['groq', 'nvidia', 'opencode', 'gemini', 'custom', 'deterministic'])
@@ -156,6 +157,7 @@ export async function POST(request: Request) {
       candles,
       smc,
       activePosition: parsed.data.activePosition ?? null,
+      macroIntel: parsed.data.macroIntel ?? null,
       customStrategies,
       provider: parsed.data.provider,
       model: parsed.data.model,

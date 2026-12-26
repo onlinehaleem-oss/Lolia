@@ -7,8 +7,19 @@ import {
   computeCandleChangePercent,
   sanitizeCandles,
 } from '@/lib/chart/chartState';
+import {
+  playAlertTone,
+  requestNotificationPermission,
+  sendBrowserNotification,
+} from '@/lib/alerts/alertEngine';
+import {
+  computeJournalStats,
+  computeTradeRMultiple,
+  type ClosedTradeRecord,
+} from '@/lib/journal/analytics';
 import { BUILTIN_STRATEGIES } from '@/lib/knowledge/builtinStrategies';
 import type { StrategyModule } from '@/lib/knowledge/types';
+import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import { REPLAY_PRESET_CANDLES, REPLAY_STEP_REVEAL } from '@/lib/market/replayPreset';
 import type { Candle, MarketFeedResponse, SymbolId, Timeframe } from '@/lib/market/types';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
@@ -22,12 +33,15 @@ import {
   type ChartStyle,
   type InteractiveChartHandle,
 } from './InteractiveChart';
+import { JournalBacktestDrawer } from './JournalBacktestDrawer';
 import { MarketIntelStrip } from './MarketIntelStrip';
 import { OnlineStatusDrawer } from './OnlineStatusDrawer';
 import { StrategyBrainDrawer } from './StrategyBrainDrawer';
 import { TradingViewEmbed } from './TradingViewEmbed';
 
 const STORAGE_POS_KEY = 'trading-os:active-positions:v1';
+const STORAGE_CLOSED_KEY = 'lolia:closed-trades:v1';
+const STORAGE_ALERTS_KEY = 'lolia:alerts-enabled:v1';
 const STORAGE_CUSTOM_STRAT_KEY = 'lolia:custom-strategies:v1';
 const STORAGE_DISABLED_BUILTIN_KEY = 'lolia:disabled-builtins:v1';
 const STORAGE_AI_SELECTION_KEY = 'lolia:ai-selection:v1';
@@ -64,6 +78,12 @@ export function PortalApp() {
   const [activeStep, setActiveStep] = useState<number>(6);
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
+  const [journalOpen, setJournalOpen] = useState(false);
+  const [macroIntel, setMacroIntel] = useState<MacroIntelResponse | null>(null);
+  const [closedTrades, setClosedTrades] = useState<ClosedTradeRecord[]>([]);
+  const [killSwitchBypassed, setKillSwitchBypassed] = useState(false);
+  const [alertsEnabled, setAlertsEnabled] = useState(false);
+  const lastAlertKeyRef = useRef<string>('');
 
   // Atomic Market data state prevents cross-symbol bleed & WS races
   const [marketData, setMarketData] = useState<AtomicMarketState>({
@@ -176,12 +196,21 @@ export function PortalApp() {
     [],
   );
 
-  // Load saved positions + hydrate Supabase open positions
+  // Load saved positions + closed trade journal + alert pref
   useEffect(() => {
     const local = loadSavedPositions();
     setPositions(local);
+    try {
+      const rawClosed = window.localStorage.getItem(STORAGE_CLOSED_KEY);
+      if (rawClosed) setClosedTrades(JSON.parse(rawClosed) as ClosedTradeRecord[]);
+      if (window.localStorage.getItem(STORAGE_ALERTS_KEY) === '1') {
+        setAlertsEnabled(true);
+      }
+    } catch {
+      // Ignore storage errors
+    }
 
-    void fetch('/api/positions')
+    void fetch('/api/positions?includeClosed=1')
       .then((r) => (r.ok ? r.json() : null))
       .then(
         (
@@ -198,30 +227,127 @@ export function PortalApp() {
               tp2: number | string;
               opened_at: string;
             }>;
+            closedPositions?: Array<{
+              id: number | string;
+              symbol: SymbolId;
+              timeframe: Timeframe;
+              side: 'BUY' | 'SELL';
+              entry_price: number | string;
+              stop_loss: number | string;
+              tp1: number | string;
+              tp2: number | string;
+              exit_price: number | string | null;
+              status: 'CLOSED_TP' | 'CLOSED_SL' | 'CLOSED_MANUAL';
+              opened_at: string;
+              closed_at: string | null;
+            }>;
           } | null,
         ) => {
-          if (!body?.persisted || !body.positions?.length) return;
-          const merged: Partial<Record<SymbolId, ActivePosition>> = { ...local };
-          for (const row of body.positions) {
-            if (!merged[row.symbol]) {
-              merged[row.symbol] = {
+          if (!body?.persisted) return;
+          if (body.positions?.length) {
+            const merged: Partial<Record<SymbolId, ActivePosition>> = { ...local };
+            for (const row of body.positions) {
+              if (!merged[row.symbol]) {
+                merged[row.symbol] = {
+                  id: String(row.id),
+                  symbol: row.symbol,
+                  timeframe: row.timeframe,
+                  side: row.side,
+                  entryPrice: Number(row.entry_price),
+                  stopLoss: Number(row.stop_loss),
+                  tp1: Number(row.tp1),
+                  tp2: Number(row.tp2),
+                  openedAt: new Date(row.opened_at).getTime(),
+                };
+              }
+            }
+            persistPositions(merged);
+          }
+          if (body.closedPositions?.length) {
+            const mapped: ClosedTradeRecord[] = body.closedPositions.map((row) => {
+              const entryPrice = Number(row.entry_price);
+              const stopLoss = Number(row.stop_loss);
+              const exitPrice = Number(row.exit_price ?? entryPrice);
+              const calc = computeTradeRMultiple({
+                side: row.side,
+                entryPrice,
+                stopLoss,
+                exitPrice,
+              });
+              return {
                 id: String(row.id),
                 symbol: row.symbol,
                 timeframe: row.timeframe,
                 side: row.side,
-                entryPrice: Number(row.entry_price),
-                stopLoss: Number(row.stop_loss),
+                entryPrice,
+                stopLoss,
                 tp1: Number(row.tp1),
                 tp2: Number(row.tp2),
+                exitPrice,
+                status: row.status,
                 openedAt: new Date(row.opened_at).getTime(),
+                closedAt: row.closed_at ? new Date(row.closed_at).getTime() : Date.now(),
+                ...calc,
               };
+            });
+            setClosedTrades(mapped);
+            try {
+              window.localStorage.setItem(STORAGE_CLOSED_KEY, JSON.stringify(mapped));
+            } catch {
+              // Ignore
             }
           }
-          persistPositions(merged);
         },
       )
       .catch(() => {});
   }, [persistPositions]);
+
+  // Fetch institutional macro intel (USD News Shield, DXY/COMEX, BTC Funding/OI/Flow, MTF Matrix)
+  useEffect(() => {
+    const controller = new AbortController();
+    const loadIntel = () => {
+      const paxg = symbol === 'XAUUSD' ? tickers.XAUUSD?.price : undefined;
+      const qs = paxg
+        ? `/api/market/intel?symbol=${symbol}&paxgPrice=${encodeURIComponent(String(paxg))}`
+        : `/api/market/intel?symbol=${symbol}`;
+      void fetch(qs, { signal: controller.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: MacroIntelResponse | null) => {
+          if (d && !controller.signal.aborted) {
+            setMacroIntel(d);
+          }
+        })
+        .catch(() => {});
+    };
+
+    loadIntel();
+    const id = window.setInterval(loadIntel, 60_000);
+    return () => {
+      controller.abort();
+      window.clearInterval(id);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [symbol]);
+
+  const journalStats = useMemo(
+    () => computeJournalStats(closedTrades, { dailyLossLimitR: -2 }),
+    [closedTrades],
+  );
+  const dailyLossLocked = journalStats.dailyLossLocked && !killSwitchBypassed;
+
+  const handleToggleAlerts = () => {
+    const next = !alertsEnabled;
+    setAlertsEnabled(next);
+    try {
+      window.localStorage.setItem(STORAGE_ALERTS_KEY, next ? '1' : '0');
+    } catch {
+      // Ignore
+    }
+    if (next) {
+      playAlertTone('level');
+      void requestNotificationPermission();
+    }
+  };
 
   // Load Strategy Knowledge Brain from API + localStorage fallback
   useEffect(() => {
@@ -799,6 +925,18 @@ export function PortalApp() {
     return isMarketSynced ? marketData.candles : [];
   }, [isReplay, replaySource, isMarketSynced, marketData.candles, activeStep]);
 
+  const activeNewsBlackout =
+    !isReplay &&
+    macroIntel &&
+    macroIntel.symbol === displaySymbol &&
+    macroIntel.news.blackoutActive
+      ? {
+          active: true,
+          title: macroIntel.news.activeEvent?.title,
+          minutesUntil: macroIntel.news.activeEvent?.minutesUntil,
+        }
+      : null;
+
   const deterministicAnalysis = useMemo(
     () =>
       analyzeMarketSmc(
@@ -807,6 +945,8 @@ export function PortalApp() {
         {
           symbol: displaySymbol,
           htfBias: !isReplay && isMarketSynced ? marketData.htfBias : null,
+          newsBlackout: activeNewsBlackout,
+          dailyLossLocked: !isReplay && dailyLossLocked,
         },
       ),
     [
@@ -816,6 +956,8 @@ export function PortalApp() {
       isMarketSynced,
       displaySymbol,
       marketData.htfBias,
+      activeNewsBlackout,
+      dailyLossLocked,
     ],
   );
 
@@ -876,6 +1018,8 @@ export function PortalApp() {
             candles: marketData.candles.slice(-120),
             activePosition,
             htfBias: marketData.htfBias,
+            macroIntel:
+              macroIntel && macroIntel.symbol === reqSymbol ? macroIntel : null,
             customStrategies: customStrategies.filter((s) => s.enabled),
             provider: aiSelection.provider,
             model: aiSelection.model,
@@ -936,6 +1080,76 @@ export function PortalApp() {
       void runAiRefresh(false);
     }
   }, [isReplay, isMarketSynced, marketData.candles, symbol, timeframe, runAiRefresh]);
+
+  // Signal Transition Alerts (Web Audio + Browser Notification + Optional Telegram)
+  useEffect(() => {
+    if (!alertsEnabled || isReplay || !isMarketSynced) return;
+    const v = effectiveAnalysis.verdict;
+    if (
+      v !== 'ENTER_BUY' &&
+      v !== 'ENTER_SELL' &&
+      v !== 'EXIT_PROFIT' &&
+      v !== 'EXIT_INVALIDATED'
+    ) {
+      return;
+    }
+    const alertKey = `${symbol}:${timeframe}:${effectiveAnalysis.lastCandleTime}:${v}`;
+    if (alertKey === lastAlertKeyRef.current) return;
+    lastAlertKeyRef.current = alertKey;
+
+    const isExit = v === 'EXIT_PROFIT' || v === 'EXIT_INVALIDATED';
+    playAlertTone(isExit ? 'exit' : 'entry');
+    const title = `LOLIA · ${symbol === 'XAUUSD' ? 'GOLD' : 'BTC'} · ${v}`;
+    const body = lang === 'ar' ? effectiveAnalysis.instructionAr : effectiveAnalysis.instructionEn;
+    sendBrowserNotification(title, body);
+
+    void fetch('/api/alerts/telegram', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: `${title}\n${body}` }),
+    }).catch(() => {});
+  }, [
+    alertsEnabled,
+    isReplay,
+    isMarketSynced,
+    symbol,
+    timeframe,
+    effectiveAnalysis.verdict,
+    effectiveAnalysis.lastCandleTime,
+    effectiveAnalysis.instructionAr,
+    effectiveAnalysis.instructionEn,
+    lang,
+  ]);
+
+  // Global Keyboard Shortcuts (guarded against inputs/dialogs)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (statusOpen || brainOpen || journalOpen) return;
+
+      const k = e.key.toLowerCase();
+      if (k === 'g') {
+        setSymbol('XAUUSD');
+        if (chartMode === 'replay') setChartMode('lolia');
+      } else if (k === 'b') {
+        setSymbol('BTCUSDT');
+        if (chartMode === 'replay') setChartMode('lolia');
+      } else if (k === '1') setTimeframe('1m');
+      else if (k === '2') setTimeframe('5m');
+      else if (k === '3') setTimeframe('15m');
+      else if (k === '4') setTimeframe('1h');
+      else if (k === '5') setTimeframe('4h');
+      else if (k === 'r') void runAiRefresh(true);
+      else if (k === 'j') setJournalOpen(true);
+      else if (k === 'k') setBrainOpen(true);
+      else if (k === 'm') handleToggleAlerts();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [statusOpen, brainOpen, journalOpen, chartMode, runAiRefresh, alertsEnabled]);
 
   const handleTrackTrade = (custom?: {
     side: 'BUY' | 'SELL';
@@ -1005,17 +1219,59 @@ export function PortalApp() {
     persistPositions(next);
     setAiOverride(null);
 
-    if (existing && /^\d+$/.test(existing.id)) {
-      const currentPrice = tickers[symbol]?.price;
-      void fetch('/api/positions', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: Number(existing.id),
-          status: 'CLOSED_MANUAL',
-          exitPrice: currentPrice && currentPrice > 0 ? currentPrice : undefined,
-        }),
-      }).catch(() => {});
+    if (existing) {
+      const currentPrice = tickers[symbol]?.price ?? existing.entryPrice;
+      const isBuy = existing.side === 'BUY';
+      const status: ClosedTradeRecord['status'] =
+        (isBuy ? currentPrice >= existing.tp1 : currentPrice <= existing.tp1)
+          ? 'CLOSED_TP'
+          : (isBuy ? currentPrice <= existing.stopLoss : currentPrice >= existing.stopLoss)
+            ? 'CLOSED_SL'
+            : 'CLOSED_MANUAL';
+
+      const calc = computeTradeRMultiple({
+        side: existing.side,
+        entryPrice: existing.entryPrice,
+        stopLoss: existing.stopLoss,
+        exitPrice: currentPrice,
+      });
+
+      const closedRecord: ClosedTradeRecord = {
+        id: existing.id,
+        symbol: existing.symbol,
+        timeframe: existing.timeframe,
+        side: existing.side,
+        entryPrice: existing.entryPrice,
+        stopLoss: existing.stopLoss,
+        tp1: existing.tp1,
+        tp2: existing.tp2,
+        exitPrice: currentPrice,
+        status,
+        openedAt: existing.openedAt,
+        closedAt: Date.now(),
+        ...calc,
+      };
+      setClosedTrades((prev) => {
+        const updated = [closedRecord, ...prev].slice(0, 100);
+        try {
+          window.localStorage.setItem(STORAGE_CLOSED_KEY, JSON.stringify(updated));
+        } catch {
+          // Ignore
+        }
+        return updated;
+      });
+
+      if (/^\d+$/.test(existing.id)) {
+        void fetch('/api/positions', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: Number(existing.id),
+            status,
+            exitPrice: currentPrice > 0 ? currentPrice : undefined,
+          }),
+        }).catch(() => {});
+      }
     }
   };
 
@@ -1048,6 +1304,10 @@ export function PortalApp() {
         session={effectiveAnalysis.session}
         wsConnected={wsConnected}
         activeStrategyCount={allStrategies.filter((s) => s.enabled).length}
+        alertsEnabled={alertsEnabled}
+        onToggleAlerts={handleToggleAlerts}
+        dailyLossLocked={dailyLossLocked}
+        onOpenJournal={() => setJournalOpen(true)}
         onOpenBrain={() => setBrainOpen(true)}
         onOpenStatus={() => setStatusOpen(true)}
         onLogout={() => void handleLogout()}
@@ -1154,7 +1414,15 @@ export function PortalApp() {
                   onSelectChartMode={handleSelectChartMode}
                 />
               )}
-              <MarketIntelStrip lang={lang} analysis={effectiveAnalysis} />
+              <MarketIntelStrip
+                lang={lang}
+                analysis={effectiveAnalysis}
+                macroIntel={
+                  macroIntel && macroIntel.symbol === displaySymbol
+                    ? macroIntel
+                    : null
+                }
+              />
             </div>
 
             <div className="lg:col-span-4">
@@ -1185,9 +1453,16 @@ export function PortalApp() {
 
       <footer className="mx-auto w-full max-w-[1440px] border-t border-[#16161a] px-4 py-3.5 sm:px-5">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-          <span className="font-mono font-semibold tracking-wider text-[#71717a]">
-            {BRAND.name} · WIN WIN SITUATION
-          </span>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-mono font-semibold tracking-wider text-[#71717a]">
+              {BRAND.name} · WIN WIN SITUATION
+            </span>
+            <span className="hidden md:inline font-mono text-[10px] text-[#71717a]">
+              {lang === 'ar'
+                ? 'G ذهب · B بيتكوين · 1-5 فريم · J السجل · K عقل الذكاء · M تنبيهات · R تحديث AI'
+                : 'G Gold · B BTC · 1-5 TF · J Journal · K Brain · M Alerts · R AI'}
+            </span>
+          </div>
           <span className="text-[#a1a1aa]">
             {lang === 'ar' ? BRAND.disclaimerAr : BRAND.disclaimerEn}
           </span>
@@ -1198,6 +1473,18 @@ export function PortalApp() {
         open={statusOpen}
         onClose={() => setStatusOpen(false)}
         lang={lang}
+      />
+      <JournalBacktestDrawer
+        open={journalOpen}
+        onClose={() => setJournalOpen(false)}
+        lang={lang}
+        symbol={displaySymbol}
+        timeframe={timeframe}
+        candles={displayCandles}
+        closedTrades={closedTrades}
+        stats={journalStats}
+        killSwitchBypassed={killSwitchBypassed}
+        onToggleBypassKillSwitch={() => setKillSwitchBypassed((v) => !v)}
       />
       <StrategyBrainDrawer
         open={brainOpen}

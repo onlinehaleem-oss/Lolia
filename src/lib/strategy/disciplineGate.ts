@@ -20,8 +20,20 @@ export function evaluateDisciplineGate(params: {
   htfBias: HtfBiasSnapshot | null;
   confluence: number;
   hasDoublePattern: boolean;
+  newsBlackout?: { active: boolean; title?: string; minutesUntil?: number } | null;
+  dailyLossLocked?: boolean;
 }): DisciplineGateResult {
-  const { symbol, setup, regime, session, htfBias, confluence, hasDoublePattern } = params;
+  const {
+    symbol,
+    setup,
+    regime,
+    session,
+    htfBias,
+    confluence,
+    hasDoublePattern,
+    newsBlackout,
+    dailyLossLocked,
+  } = params;
 
   const volSafe = regime.volatilityState !== 'CRITICAL_SHOCK';
   const smcStrong =
@@ -129,6 +141,30 @@ export function evaluateDisciplineGate(params: {
           : `Counter to ${htfBias.timeframe.toUpperCase()} (${htfBias.bias})`,
     },
   ];
+
+  if (dailyLossLocked) {
+    checks.unshift({
+      id: 'DAILY_LOSS_LIMIT',
+      labelAr: 'حد الخسارة اليومية (-2R)',
+      labelEn: 'Daily Loss Kill-Switch (-2R)',
+      passed: false,
+      critical: true,
+      detailAr: 'تم الوصول للحد اليومي (-2R) — توقف لحماية رأس المال',
+      detailEn: 'Daily loss limit reached (-2R) — trading locked today',
+    });
+  }
+
+  if (symbol === 'XAUUSD' && newsBlackout?.active) {
+    checks.unshift({
+      id: 'NEWS_SAFE',
+      labelAr: 'فلتر أخبار USD الحرجة',
+      labelEn: 'USD News Blackout Filter',
+      passed: false,
+      critical: true,
+      detailAr: `حظر دخول وقت خبر: ${newsBlackout.title ?? 'USD High Impact'}`,
+      detailEn: `Entry blocked near news: ${newsBlackout.title ?? 'USD High Impact'}`,
+    });
+  }
 
   const score = checks.filter((c) => c.passed).length;
   const criticalFail = checks.find((c) => c.critical && !c.passed);

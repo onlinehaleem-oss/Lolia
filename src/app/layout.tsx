@@ -23,6 +23,15 @@ export const metadata: Metadata = {
   title: 'LOLIA — رادار الذهب والبيتكوين بالذكاء الاصطناعي',
   description:
     'منصة تحليل مباشر للذهب (XAUUSD) والبيتكوين (BTCUSDT) بنظام SMC والذكاء الاصطناعي لتحديد قرارات الدخول والخروج والانتظار.',
+  appleWebApp: {
+    capable: true,
+    title: 'LOLIA',
+    statusBarStyle: 'black-translucent',
+  },
+  icons: {
+    icon: '/icon.svg',
+    apple: '/icon.svg',
+  },
   openGraph: {
     title: 'LOLIA — رادار الذهب والبيتكوين بالذكاء الاصطناعي',
     description:

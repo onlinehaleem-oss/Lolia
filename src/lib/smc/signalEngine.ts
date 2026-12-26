@@ -38,6 +38,8 @@ export function analyzeMarketSmc(
   options?: {
     symbol?: SymbolId;
     htfBias?: HtfBiasSnapshot | null;
+    newsBlackout?: { active: boolean; title?: string; minutesUntil?: number } | null;
+    dailyLossLocked?: boolean;
   },
 ): SmcAnalysisResult {
   const symbol: SymbolId = options?.symbol ?? activePosition?.symbol ?? 'XAUUSD';
@@ -254,6 +256,8 @@ export function analyzeMarketSmc(
     htfBias,
     confluence,
     hasDoublePattern: Boolean(structure.doublePattern),
+    newsBlackout: options?.newsBlackout ?? null,
+    dailyLossLocked: Boolean(options?.dailyLossLocked),
   });
 
   const bosCount = structure.breaks.filter((b) => b.type === 'BOS').length;
