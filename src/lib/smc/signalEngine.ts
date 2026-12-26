@@ -43,7 +43,9 @@ export function analyzeMarketSmc(
   const symbol: SymbolId = options?.symbol ?? activePosition?.symbol ?? 'XAUUSD';
   const htfBias = options?.htfBias ?? null;
 
-  const structure = detectSmcStructure(candles);
+  const structure = detectSmcStructure(candles, {
+    excludeFormingBar: candles.length >= 9,
+  });
   const regime = detectMarketRegime(candles, true);
   const session = analyzeTradingSession(candles);
   const ema20 = computeEmaSeries(candles, 20);
@@ -98,6 +100,13 @@ export function analyzeMarketSmc(
           f.type === (direction === 'BUY' ? 'BULLISH' : 'BEARISH'),
       ) ?? null;
 
+  const fvgMid = matchingFvg
+    ? (matchingFvg.top + matchingFvg.bottom) / 2
+    : null;
+  const fvgIsNearby = Boolean(
+    matchingFvg && fvgMid !== null && Math.abs(lastPrice - fvgMid) <= atr * 2.5,
+  );
+
   const fvgNearOrRetested = Boolean(
     matchingFvg &&
       ((matchingFvg.retestIndex !== null &&
@@ -106,21 +115,31 @@ export function analyzeMarketSmc(
           lastPrice <= matchingFvg.top + atr * 0.65)),
   );
 
-  // Build candidate trade setup
+  // Build candidate trade setup with realistic bounded SL/TP & nearby FVG anchor
   let setup: TradeSetup | null = null;
   if (candles.length >= 10) {
     if (direction === 'BUY') {
-      const entry = roundPrice(matchingFvg ? matchingFvg.top : lastPrice);
+      const entry = roundPrice(
+        fvgIsNearby && matchingFvg
+          ? Math.min(matchingFvg.top, lastPrice + atr * 0.5)
+          : lastPrice,
+      );
+      const recentLow = Math.min(...candles.slice(-20).map((c) => c.low));
       const patternLow =
-        structure.doublePattern?.type === 'DOUBLE_BOTTOM'
+        structure.doublePattern?.type === 'DOUBLE_BOTTOM' &&
+        Math.abs(entry - structure.doublePattern.level) <= atr * 4
           ? structure.doublePattern.level
-          : Math.min(...candles.slice(-15).map((c) => c.low));
+          : recentLow;
       const rawSl = Math.min(patternLow - atr * 0.3, entry - atr * 0.8);
-      const stopLoss = roundPrice(rawSl);
-      const risk = Math.max(entry - stopLoss, atr * 0.5);
+      const risk = Math.max(atr * 0.8, Math.min(entry - rawSl, atr * 3.5));
+      const stopLoss = roundPrice(entry - risk);
       const tp1 = roundPrice(entry + risk);
-      const priorHigh = Math.max(...candles.slice(0, -1).map((c) => c.high));
-      const tp2 = roundPrice(Math.max(priorHigh, entry + risk * 1.8));
+      const recentHigh = Math.max(
+        ...candles.slice(-45, -1).map((c) => c.high),
+      );
+      const tp2 = roundPrice(
+        Math.min(entry + risk * 4.0, Math.max(recentHigh, entry + risk * 1.8)),
+      );
       const riskReward = Number(((tp2 - entry) / risk).toFixed(1));
 
       setup = {
@@ -130,29 +149,37 @@ export function analyzeMarketSmc(
         tp1,
         tp2,
         riskReward,
-        entryRationaleEn: matchingFvg ? 'FVG RETEST' : 'STRUCTURE ENTRY',
-        entryRationaleAr: matchingFvg
+        entryRationaleEn: fvgIsNearby ? 'FVG RETEST' : 'STRUCTURE ENTRY',
+        entryRationaleAr: fvgIsNearby
           ? 'إعادة اختبار الفجوة FVG'
           : 'دخول هيكل السوق',
         stopRationaleEn: hasDoubleBottom ? 'BELOW BOTTOMS' : 'BELOW SWING LOW',
         stopRationaleAr: hasDoubleBottom ? 'تحت القاع المزدوج' : 'تحت آخر قاع',
         tp1RationaleEn: '1 : 1',
         tp1RationaleAr: '1 : 1 تأمين جزئي',
-        tp2RationaleEn: 'PREVIOUS HIGH',
-        tp2RationaleAr: 'القمة السابقة',
+        tp2RationaleEn: 'RECENT HIGH',
+        tp2RationaleAr: 'القمة الهيكلية القريبة',
       };
     } else {
-      const entry = roundPrice(matchingFvg ? matchingFvg.bottom : lastPrice);
+      const entry = roundPrice(
+        fvgIsNearby && matchingFvg
+          ? Math.max(matchingFvg.bottom, lastPrice - atr * 0.5)
+          : lastPrice,
+      );
+      const recentHigh = Math.max(...candles.slice(-20).map((c) => c.high));
       const patternHigh =
-        structure.doublePattern?.type === 'DOUBLE_TOP'
+        structure.doublePattern?.type === 'DOUBLE_TOP' &&
+        Math.abs(structure.doublePattern.level - entry) <= atr * 4
           ? structure.doublePattern.level
-          : Math.max(...candles.slice(-15).map((c) => c.high));
+          : recentHigh;
       const rawSl = Math.max(patternHigh + atr * 0.3, entry + atr * 0.8);
-      const stopLoss = roundPrice(rawSl);
-      const risk = Math.max(stopLoss - entry, atr * 0.5);
+      const risk = Math.max(atr * 0.8, Math.min(rawSl - entry, atr * 3.5));
+      const stopLoss = roundPrice(entry + risk);
       const tp1 = roundPrice(entry - risk);
-      const priorLow = Math.min(...candles.slice(0, -1).map((c) => c.low));
-      const tp2 = roundPrice(Math.min(priorLow, entry - risk * 1.8));
+      const recentLow = Math.min(...candles.slice(-45, -1).map((c) => c.low));
+      const tp2 = roundPrice(
+        Math.max(entry - risk * 4.0, Math.min(recentLow, entry - risk * 1.8)),
+      );
       const riskReward = Number(((entry - tp2) / risk).toFixed(1));
 
       setup = {
@@ -162,16 +189,16 @@ export function analyzeMarketSmc(
         tp1,
         tp2,
         riskReward,
-        entryRationaleEn: matchingFvg ? 'FVG RETEST' : 'STRUCTURE ENTRY',
-        entryRationaleAr: matchingFvg
+        entryRationaleEn: fvgIsNearby ? 'FVG RETEST' : 'STRUCTURE ENTRY',
+        entryRationaleAr: fvgIsNearby
           ? 'إعادة اختبار الفجوة FVG'
           : 'دخول هيكل السوق',
         stopRationaleEn: hasDoubleTop ? 'ABOVE TOPS' : 'ABOVE SWING HIGH',
         stopRationaleAr: hasDoubleTop ? 'فوق القمة المزدوجة' : 'فوق آخر قمة',
         tp1RationaleEn: '1 : 1',
         tp1RationaleAr: '1 : 1 تأمين جزئي',
-        tp2RationaleEn: 'PREVIOUS LOW',
-        tp2RationaleAr: 'القاع السابق',
+        tp2RationaleEn: 'RECENT LOW',
+        tp2RationaleAr: 'القاع الهيكلي القريب',
       };
     }
   }
@@ -635,12 +662,13 @@ export function analyzeMarketSmc(
     };
   }
 
-  // Normal entry evaluation: SMC Confluence + R:R + FVG Retest
+  // Normal entry evaluation: MUST pass Discipline Gate + SMC Confluence + R:R >= 1.5 + FVG Retest
   let verdict: SignalVerdict = 'WAIT';
   if (
     setup &&
+    disciplineGate.approved &&
     confluence >= 75 &&
-    setup.riskReward >= 1.4 &&
+    setup.riskReward >= 1.5 &&
     fvgNearOrRetested
   ) {
     verdict = setup.side === 'BUY' ? 'ENTER_BUY' : 'ENTER_SELL';
@@ -716,6 +744,41 @@ export function analyzeMarketSmc(
     )
     .join(' + ');
 
+  const blockedByGate =
+    confluence >= 75 && fvgNearOrRetested && !disciplineGate.approved;
+
+  const waitHeadlineAr = hasDoubleTop
+    ? 'قمة مزدوجة؟ انتظر تأكيد الكسر'
+    : hasDoubleBottom
+      ? 'قاع مزدوج؟ انتظر تأكيد الاختراق'
+      : blockedByGate
+        ? 'انتظر: بوابة الانضباط لم تعتمد الدخول'
+        : 'انتظر اكتمال التأكيدات قبل الدخول';
+
+  const waitHighlightAr = hasDoubleTop
+    ? 'انتظر تأكيد الكسر'
+    : hasDoubleBottom
+      ? 'انتظر تأكيد الاختراق'
+      : blockedByGate
+        ? 'بوابة الانضباط لم تعتمد الدخول'
+        : 'قبل الدخول';
+
+  const waitHeadlineEn = hasDoubleTop
+    ? 'Double top forming? Wait for breakdown'
+    : hasDoubleBottom
+      ? 'Double bottom forming? Wait for confirmation'
+      : blockedByGate
+        ? 'Wait: Discipline Gate blocked entry'
+        : 'Wait for SMC confirmation before entry';
+
+  const waitHighlightEn = hasDoubleTop
+    ? 'Wait for breakdown'
+    : hasDoubleBottom
+      ? 'Wait for confirmation'
+      : blockedByGate
+        ? 'Discipline Gate blocked entry'
+        : 'before entry';
+
   return {
     lastPrice,
     lastCandleTime,
@@ -725,23 +788,20 @@ export function analyzeMarketSmc(
     setup,
     positionMetrics: null,
     exitGuidance: null,
-    headlineAr: structure.doublePattern
-      ? 'قاع مزدوج؟ لسه بدري على الدخول'
-      : 'انتظر التأكيدات قبل ما تدخل',
-    headlineHighlightAr: structure.doublePattern
-      ? 'لسه بدري على الدخول'
-      : 'قبل ما تدخل',
-    headlineEn: structure.doublePattern
-      ? 'Double zone forming? Wait for confirmation'
-      : 'Wait for SMC confirmation before entry',
-    headlineHighlightEn: 'Wait for confirmation',
+    headlineAr: waitHeadlineAr,
+    headlineHighlightAr: waitHighlightAr,
+    headlineEn: waitHeadlineEn,
+    headlineHighlightEn: waitHighlightEn,
     actionTitleAr: 'انتظر · لا تدخل الآن (WAIT)',
     actionTitleEn: 'WAIT · NO ENTRY YET',
-    instructionAr: missingAr
-      ? `لا تتسرع في الدخول. بانتظار اكتمال: ${missingAr}.`
-      : `العائد للمخاطرة أو موقع السعر الحالي غير مناسب للدخول. انتظر إعادة اختبار FVG.`,
-    instructionEn:
-      missingChecks.length > 0
+    instructionAr: blockedByGate && disciplineGate.blockedReasonAr
+      ? `تم حجب الدخول لحماية الحساب: ${disciplineGate.blockedReasonAr}.`
+      : missingAr
+        ? `لا تتسرع في الدخول. بانتظار اكتمال: ${missingAr}.`
+        : `العائد للمخاطرة أو موقع السعر الحالي غير مناسب للدخول. انتظر إعادة اختبار FVG.`,
+    instructionEn: blockedByGate && disciplineGate.blockedReasonEn
+      ? `Entry blocked to protect capital: ${disciplineGate.blockedReasonEn}.`
+      : missingChecks.length > 0
         ? `Stay patient. Waiting for: ${missingChecks.join(' + ')}.`
         : `Price location or R:R is not optimal yet. Wait for clean FVG retest.`,
     invalidationAr: setup

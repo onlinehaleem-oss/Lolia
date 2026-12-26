@@ -4,6 +4,7 @@ import React, {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -76,7 +77,7 @@ const persistedLayerPrefs = {
   showFvg: true,
   showLevels: true,
   showEma: true,
-  showAsian: true,
+  showAsianBySymbol: { XAUUSD: true, BTCUSDT: false } as Record<SymbolId, boolean>,
   showVol: true,
 };
 
@@ -114,16 +115,25 @@ interface InteractiveChartProps {
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h'];
 
+const CAIRO_DATETIME_FMT = new Intl.DateTimeFormat('en-GB', {
+  month: 'short',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+  timeZone: BRAND.defaultTz,
+});
+
+const CAIRO_TIME_FMT = new Intl.DateTimeFormat('en-GB', {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+  timeZone: BRAND.defaultTz,
+});
+
 function formatCairoTime(unixSec: number): string {
   try {
-    return new Intl.DateTimeFormat('en-GB', {
-      month: 'short',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-      timeZone: BRAND.defaultTz,
-    }).format(new Date(unixSec * 1000));
+    return CAIRO_DATETIME_FMT.format(new Date(unixSec * 1000));
   } catch {
     return '';
   }
@@ -238,12 +248,16 @@ export const InteractiveChart = forwardRef<
     setInternalChartStyle(next);
     onSelectChartStyle?.(next);
   };
+  const cleanCandles = useMemo(() => sanitizeCandles(candles), [candles]);
+
   const [showTrend, setShowTrend] = useState(() => persistedLayerPrefs.showTrend);
   const [showMarkers, setShowMarkers] = useState(() => persistedLayerPrefs.showMarkers);
   const [showFvg, setShowFvg] = useState(() => persistedLayerPrefs.showFvg);
   const [showLevels, setShowLevels] = useState(() => persistedLayerPrefs.showLevels);
   const [showEma, setShowEma] = useState(() => persistedLayerPrefs.showEma);
-  const [showAsian, setShowAsian] = useState(() => persistedLayerPrefs.showAsian);
+  const [showAsian, setShowAsian] = useState(
+    () => persistedLayerPrefs.showAsianBySymbol[symbol] ?? symbol === 'XAUUSD',
+  );
   const [showVol, setShowVol] = useState(() => persistedLayerPrefs.showVol);
   const [drawMode, setDrawMode] = useState(false);
   const [customLineCount, setCustomLineCount] = useState(
@@ -257,9 +271,9 @@ export const InteractiveChart = forwardRef<
     persistedLayerPrefs.showFvg = showFvg;
     persistedLayerPrefs.showLevels = showLevels;
     persistedLayerPrefs.showEma = showEma;
-    persistedLayerPrefs.showAsian = showAsian;
+    persistedLayerPrefs.showAsianBySymbol[symbol] = showAsian;
     persistedLayerPrefs.showVol = showVol;
-  }, [showTrend, showMarkers, showFvg, showLevels, showEma, showAsian, showVol]);
+  }, [showTrend, showMarkers, showFvg, showLevels, showEma, showAsian, showVol, symbol]);
 
   useEffect(() => {
     chartStyleRef.current = chartStyle;
@@ -367,7 +381,7 @@ export const InteractiveChart = forwardRef<
         cur = { ...target };
       } else {
         const diff = target.close - cur.close;
-        const alpha = 0.24;
+        const alpha = 0.45;
         const nextClose =
           Math.abs(diff) < Math.max(target.close * 0.000004, 0.005)
             ? target.close
@@ -500,12 +514,7 @@ export const InteractiveChart = forwardRef<
         tickMarkFormatter: (time: Time) => {
           if (typeof time !== 'number') return '';
           try {
-            return new Intl.DateTimeFormat('en-GB', {
-              hour: '2-digit',
-              minute: '2-digit',
-              hour12: false,
-              timeZone: BRAND.defaultTz,
-            }).format(new Date(time * 1000));
+            return CAIRO_TIME_FMT.format(new Date(time * 1000));
           } catch {
             return '';
           }
@@ -760,18 +769,17 @@ export const InteractiveChart = forwardRef<
       return;
     }
 
-    const cleanCandles = sanitizeCandles(candles);
     if (cleanCandles.length === 0) return;
-
-    const map = new Map<number, Candle>();
-    for (const c of cleanCandles) map.set(c.time, c);
-    candlesByTimeRef.current = map;
 
     const datasetKey = `${datasetId}:${symbol}:${timeframe}:${chartMode}:${replaySource}:${chartStyle}`;
     const cameraKey = `${datasetId}:${symbol}:${timeframe}:${chartMode}:${replaySource}`;
     const isFullReset = datasetKey !== lastDatasetKeyRef.current || isReplay;
 
     if (isFullReset) {
+      const map = new Map<number, Candle>();
+      for (const c of cleanCandles) map.set(c.time, c);
+      candlesByTimeRef.current = map;
+
       if (lerpRafRef.current !== null) {
         cancelAnimationFrame(lerpRafRef.current);
         lerpRafRef.current = null;
@@ -842,6 +850,7 @@ export const InteractiveChart = forwardRef<
     } else {
       // Incremental sync from React state without resetting zoom
       const last = cleanCandles[cleanCandles.length - 1];
+      candlesByTimeRef.current.set(last.time, last);
       if (
         isValidLiveTick({
           tickSymbol: symbol,
@@ -854,7 +863,7 @@ export const InteractiveChart = forwardRef<
         scheduleLerpRef.current();
       }
     }
-  }, [candles, datasetId, symbol, timeframe, chartMode, replaySource, chartStyle, isReplay]);
+  }, [cleanCandles, candles.length, datasetId, symbol, timeframe, chartMode, replaySource, chartStyle, isReplay]);
 
   // Update EMA 20 / 50 overlays (incremental update on live ticks, full setData on reset)
   useEffect(() => {
@@ -1007,11 +1016,13 @@ export const InteractiveChart = forwardRef<
         }
       : analysis.setup;
 
+    const isWatchlistOnly = !activePosition && analysis.verdict === 'WAIT';
     const sig = JSON.stringify({
       id: datasetId,
       sym: symbol,
       showLevels,
       showAsian,
+      isWatchlistOnly,
       levels,
       ah: analysis.session.asianHigh,
       al: analysis.session.asianLow,
@@ -1033,23 +1044,23 @@ export const InteractiveChart = forwardRef<
       created.push(
         series.createPriceLine({
           price: levels.entry,
-          color: '#F5B82E',
+          color: isWatchlistOnly ? 'rgba(245, 184, 46, 0.58)' : '#F5B82E',
           lineWidth: 1,
-          lineStyle: LineStyle.Solid,
+          lineStyle: isWatchlistOnly ? LineStyle.Dotted : LineStyle.Solid,
           axisLabelVisible: true,
-          title: 'ENTRY',
+          title: isWatchlistOnly ? 'PLAN E' : 'ENTRY',
         }),
         series.createPriceLine({
           price: levels.stopLoss,
-          color: '#ef4444',
+          color: isWatchlistOnly ? 'rgba(239, 68, 68, 0.55)' : '#ef4444',
           lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
+          lineStyle: isWatchlistOnly ? LineStyle.Dotted : LineStyle.Dashed,
           axisLabelVisible: true,
           title: 'SL',
         }),
         series.createPriceLine({
           price: levels.tp1,
-          color: '#34d399',
+          color: isWatchlistOnly ? 'rgba(52, 211, 153, 0.50)' : '#34d399',
           lineWidth: 1,
           lineStyle: LineStyle.Dotted,
           axisLabelVisible: true,
@@ -1057,9 +1068,9 @@ export const InteractiveChart = forwardRef<
         }),
         series.createPriceLine({
           price: levels.tp2,
-          color: '#10b981',
+          color: isWatchlistOnly ? 'rgba(16, 185, 129, 0.55)' : '#10b981',
           lineWidth: 1,
-          lineStyle: LineStyle.Dashed,
+          lineStyle: isWatchlistOnly ? LineStyle.Dotted : LineStyle.Dashed,
           axisLabelVisible: true,
           title: 'TP2',
         }),
@@ -1091,6 +1102,7 @@ export const InteractiveChart = forwardRef<
     candles.length,
     datasetId,
     symbol,
+    analysis.verdict,
     analysis.setup,
     analysis.session.asianHigh,
     analysis.session.asianLow,
@@ -1104,7 +1116,6 @@ export const InteractiveChart = forwardRef<
     const primitive = primitiveRef.current;
     if (!primitive) return;
 
-    const cleanCandles = sanitizeCandles(candles);
     const levels = activePosition
       ? {
           side: activePosition.side,
@@ -1125,7 +1136,7 @@ export const InteractiveChart = forwardRef<
       showLevels,
     });
   }, [
-    candles,
+    cleanCandles,
     analysis.structure,
     analysis.setup,
     activePosition,
@@ -1269,7 +1280,7 @@ export const InteractiveChart = forwardRef<
           </div>
 
           {/* Series Style Switch: Candles | HA | Area */}
-          <div className="hidden sm:flex items-center gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5 font-mono text-[10px]">
+          <div className="flex items-center gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5 font-mono text-[10px]">
             {[
               { id: 'candles' as ChartStyle, label: isAr ? 'شموع' : 'Candles' },
               { id: 'ha' as ChartStyle, label: 'HA' },

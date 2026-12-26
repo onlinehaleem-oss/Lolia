@@ -105,8 +105,8 @@ export function MarketIntelStrip({ lang, analysis }: MarketIntelStripProps) {
           </span>
         </div>
         <div className="mt-1.5 text-sm font-bold text-white">{regimeLabel}</div>
-        <div className="mt-0.5 font-mono text-[10px] text-[#71717a] tabular-nums" dir="ltr">
-          ADX {regime.adx} · Z {regime.atrZScore}
+        <div className="mt-0.5 font-mono text-[11px] text-[#a1a1aa] tabular-nums" dir="ltr">
+          ADX {regime.adx} ({regime.adx >= 25 ? (isAr ? 'قوي' : 'Strong') : regime.adx >= 20 ? (isAr ? 'متوسط' : 'Mid') : isAr ? 'عرضي' : 'Weak'}) · Z {regime.atrZScore}
         </div>
       </div>
 
@@ -127,7 +127,7 @@ export function MarketIntelStrip({ lang, analysis }: MarketIntelStripProps) {
         >
           {htfLabel}
         </div>
-        <div className="mt-0.5 font-mono text-[10px] text-[#71717a] tabular-nums" dir="ltr">
+        <div className="mt-0.5 font-mono text-[11px] text-[#a1a1aa] tabular-nums" dir="ltr">
           {htfBias ? `E20 ${fmt(htfBias.ema20)} / E50 ${fmt(htfBias.ema50)}` : 'EMA 20 / 50'}
         </div>
       </div>
@@ -189,7 +189,7 @@ export function MarketIntelStrip({ lang, analysis }: MarketIntelStripProps) {
             />
           </div>
         </div>
-        <div className="mt-0.5 truncate text-[10px] text-[#71717a]">
+        <div className="mt-0.5 truncate text-[11px] text-[#d4d4d8]">
           {disciplineGate.approved
             ? isAr
               ? 'جميع الشروط الحرجة محققة'

@@ -81,4 +81,79 @@ describe('SMC Signal Engine', () => {
     expect(result.verdict).toBe('EXIT_PROFIT');
     expect(result.positionMetrics?.tp2Hit).toBe(true);
   });
+
+  it('enforces realistic R:R bounds and strict BUY price ordering invariant', () => {
+    const retestSlice = REPLAY_PRESET_CANDLES.slice(0, 31);
+    const result = analyzeMarketSmc(retestSlice);
+    expect(result.setup).not.toBeNull();
+    const s = result.setup!;
+    expect(s.stopLoss).toBeLessThan(s.entry);
+    expect(s.entry).toBeLessThan(s.tp1);
+    expect(s.tp1).toBeLessThan(s.tp2);
+    expect(s.riskReward).toBeGreaterThanOrEqual(1.5);
+    expect(s.riskReward).toBeLessThanOrEqual(4.0);
+  });
+
+  it('prevents mid-candle repainting of CHoCH/BOS breaks from forming candle close', () => {
+    const base = REPLAY_PRESET_CANDLES.slice(0, 23); // ends before breakout
+    const withWildFormingBar = [
+      ...base,
+      {
+        ...base[base.length - 1],
+        time: base[base.length - 1].time + 300,
+        open: 4311,
+        high: 4390,
+        low: 4310,
+        close: 4388,
+      },
+    ];
+    const stable = analyzeMarketSmc(base);
+    const duringForming = analyzeMarketSmc(withWildFormingBar);
+    expect(duringForming.structure.breaks.length).toBe(
+      stable.structure.breaks.length,
+    );
+  });
+
+  it('blocks ENTER verdict when volatility shock or unapproved gate triggers', () => {
+    const base = REPLAY_PRESET_CANDLES.slice(0, 31);
+    // Inject a massive CLOSED shock bar right before the forming bar
+    const prev = base[base.length - 2];
+    const shocked = [
+      ...base.slice(0, -1),
+      {
+        ...prev,
+        time: prev.time + 300,
+        open: prev.close,
+        high: prev.close + 80,
+        low: prev.close - 5,
+        close: prev.close + 75,
+        volume: 999,
+      },
+      {
+        ...base[base.length - 1],
+        time: prev.time + 600,
+      },
+    ];
+    const result = analyzeMarketSmc(shocked);
+    expect(result.disciplineGate.approved).toBe(false);
+    expect(result.verdict).toBe('WAIT');
+  });
+
+  it('renders accurate Arabic Double Top headline (never Double Bottom)', () => {
+    // Invert replay preset around 4500 so Double Bottom (index 16 & 22) becomes Double Top.
+    // Slice to 26 so index 22 has 2 closed confirmation bars (23, 24) while bar 25 (breakout) is still forming.
+    const inverted = REPLAY_PRESET_CANDLES.slice(0, 26).map((c) => ({
+      time: c.time,
+      open: 9000 - c.open,
+      high: 9000 - c.low,
+      low: 9000 - c.high,
+      close: 9000 - c.close,
+      volume: c.volume,
+    }));
+    const result = analyzeMarketSmc(inverted);
+    expect(result.structure.doublePattern?.type).toBe('DOUBLE_TOP');
+    expect(result.verdict).toBe('WAIT');
+    expect(result.headlineAr).toContain('قمة مزدوجة');
+    expect(result.headlineAr).not.toContain('قاع مزدوج');
+  });
 });

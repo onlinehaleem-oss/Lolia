@@ -254,6 +254,27 @@ function detectTrendline(
     };
   }
 
+  const lows = swings.filter((s) => s.kind === 'LOW').slice(-2);
+  if (lows.length === 2 && lows[1].price > lows[0].price) {
+    const slope = (lows[1].price - lows[0].price) / (lows[1].index - lows[0].index);
+    let breakIndex: number | null = null;
+    for (let i = lows[1].index + 1; i < candles.length; i++) {
+      const linePrice = lows[0].price + slope * (i - lows[0].index);
+      if (candles[i].close < linePrice) {
+        breakIndex = i;
+        break;
+      }
+    }
+    return {
+      startIndex: lows[0].index,
+      startPrice: lows[0].price,
+      endIndex: lows[1].index,
+      endPrice: lows[1].price,
+      breakIndex,
+      direction: 'UP',
+    };
+  }
+
   return null;
 }
 
@@ -325,7 +346,10 @@ function detectFvgs(candles: Candle[], atr: number): FairValueGap[] {
   return fvgs;
 }
 
-export function detectSmcStructure(candles: Candle[]): SmcStructure {
+export function detectSmcStructure(
+  candles: Candle[],
+  options?: { excludeFormingBar?: boolean },
+): SmcStructure {
   if (candles.length < 7) {
     return {
       atr: computeAtr(candles),
@@ -339,12 +363,28 @@ export function detectSmcStructure(candles: Candle[]): SmcStructure {
     };
   }
 
-  const atr = computeAtr(candles, 14);
-  const swings = detectSwings(candles, 2, 2);
-  const { breaks, bias } = detectStructureBreaks(candles, swings);
+  const useClosed = options?.excludeFormingBar !== false && candles.length >= 9;
+  const structCandles = useClosed ? candles.slice(0, -1) : candles;
+
+  const atr = computeAtr(structCandles, 14);
+  const swings = detectSwings(structCandles, 2, 2);
+  const { breaks, bias } = detectStructureBreaks(structCandles, swings);
   const doublePattern = detectDoublePattern(swings, atr);
-  const trendline = detectTrendline(candles, swings, doublePattern);
-  const fvgs = detectFvgs(candles, atr);
+  const trendline = detectTrendline(structCandles, swings, doublePattern);
+  const fvgs = detectFvgs(structCandles, atr);
+
+  // Check if the live forming bar is retesting an unmitigated closed FVG
+  // (never mark mitigated mid-candle; only closed candles mitigate FVGs)
+  if (useClosed && candles.length > structCandles.length) {
+    const liveBar = candles[candles.length - 1];
+    const liveIdx = candles.length - 1;
+    for (const fvg of fvgs) {
+      if (fvg.mitigated) continue;
+      if (liveBar.low <= fvg.top && liveBar.high >= fvg.bottom) {
+        fvg.retestIndex = fvg.retestIndex ?? liveIdx;
+      }
+    }
+  }
 
   const unmitigated = fvgs.filter((f) => !f.mitigated);
   const activeFvg =

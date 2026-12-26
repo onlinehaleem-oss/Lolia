@@ -203,6 +203,16 @@ function buildUserPrompt(params: {
     completedChecks: params.smc.completedChecks,
     missingChecks: params.smc.missingChecks,
     tradeSetup: params.smc.setup,
+    formattedSetup: params.smc.setup
+      ? {
+          side: params.smc.setup.side,
+          entry: params.smc.setup.entry.toFixed(2),
+          stopLoss: params.smc.setup.stopLoss.toFixed(2),
+          tp1: params.smc.setup.tp1.toFixed(2),
+          tp2: params.smc.setup.tp2.toFixed(2),
+          riskReward: `1:${params.smc.setup.riskReward}`,
+        }
+      : null,
     activePosition: params.activePosition ?? null,
     positionMetrics: params.smc.positionMetrics,
     exitGuidance: params.smc.exitGuidance,
@@ -227,6 +237,34 @@ function mergeAiOutput(
   }
 
   const aiData = parsed.data;
+
+  // Risk-first guardrail: AI may NEVER override a blocked gate or volatility shock into an entry,
+  // and may cautiously downgrade a deterministic entry to WAIT.
+  let safeVerdict = aiData.verdict;
+  if (base.positionMetrics !== null) {
+    if (
+      safeVerdict !== 'HOLD_POSITION' &&
+      safeVerdict !== 'EXIT_PROFIT' &&
+      safeVerdict !== 'EXIT_INVALIDATED'
+    ) {
+      safeVerdict = base.verdict;
+    }
+  } else if (
+    (safeVerdict === 'ENTER_BUY' || safeVerdict === 'ENTER_SELL') &&
+    (!base.disciplineGate.approved ||
+      base.regime.volatilityState === 'CRITICAL_SHOCK' ||
+      base.verdict === 'WAIT')
+  ) {
+    safeVerdict = 'WAIT';
+  }
+
+  const safeHighlightAr = aiData.headlineAr.includes(aiData.headlineHighlightAr)
+    ? aiData.headlineHighlightAr
+    : '';
+  const safeHighlightEn = aiData.headlineEn.includes(aiData.headlineHighlightEn)
+    ? aiData.headlineHighlightEn
+    : '';
+
   const mergedSteps = aiData.steps
     ? base.steps.map((s) => {
         const override = aiData.steps?.find((o) => o.stepNumber === s.stepNumber);
@@ -243,12 +281,12 @@ function mergeAiOutput(
 
   return {
     ...base,
-    verdict: aiData.verdict,
+    verdict: safeVerdict,
     confidence: Math.round(aiData.confidence),
     headlineAr: aiData.headlineAr,
-    headlineHighlightAr: aiData.headlineHighlightAr,
+    headlineHighlightAr: safeHighlightAr,
     headlineEn: aiData.headlineEn,
-    headlineHighlightEn: aiData.headlineHighlightEn,
+    headlineHighlightEn: safeHighlightEn,
     actionTitleAr: aiData.actionTitleAr,
     actionTitleEn: aiData.actionTitleEn,
     instructionAr: aiData.instructionAr,

@@ -1,18 +1,29 @@
 import type { Candle } from '@/lib/market/types';
 import type { AsianSweepState, SessionName, SessionSnapshot } from './types';
 
+const formatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = formatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-GB', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      timeZone,
+    });
+    formatterCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
 function getHourAndMinute(unixSec: number, timeZone: string): {
   hour: number;
   minute: number;
   label: string;
 } {
   const date = new Date(unixSec * 1000);
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-    timeZone,
-  }).formatToParts(date);
+  const parts = getFormatter(timeZone).formatToParts(date);
 
   const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? 0) % 24;
   const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);

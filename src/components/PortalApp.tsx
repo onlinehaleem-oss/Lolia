@@ -86,6 +86,7 @@ export function PortalApp() {
   const chartHandleRef = useRef<InteractiveChartHandle>(null);
   const liveCandleRef = useRef<Candle | null>(null);
   const lastReactSyncRef = useRef<number>(0);
+  const lastTickerSyncRef = useRef<number>(0);
   const datasetSeqRef = useRef<number>(0);
   const marketCacheRef = useRef<
     Map<string, { data: MarketFeedResponse; cachedAt: number }>
@@ -450,17 +451,24 @@ export function PortalApp() {
               data: normalized,
               cachedAt: Date.now(),
             });
-            const nextId = ++datasetSeqRef.current;
             liveCandleRef.current = clean[clean.length - 1] ?? null;
-            setMarketData({
-              symbol,
-              timeframe,
-              datasetId: nextId,
-              candles: clean,
-              htfBias: data.htfBias ?? null,
-              feedLabel: data.feedLabel,
-              wsUrl: data.wsUrl,
-              loading: false,
+            // Preserve datasetId when refreshing warm cache for same (symbol, timeframe)
+            // so WebSocket stays connected and user zoom/pan never snaps back!
+            setMarketData((prev) => {
+              const sameActive =
+                prev.symbol === symbol &&
+                prev.timeframe === timeframe &&
+                prev.candles.length > 0;
+              return {
+                symbol,
+                timeframe,
+                datasetId: sameActive ? prev.datasetId : ++datasetSeqRef.current,
+                candles: clean,
+                htfBias: data.htfBias ?? null,
+                feedLabel: data.feedLabel,
+                wsUrl: data.wsUrl,
+                loading: false,
+              };
             });
             setTickers((prev) => ({
               ...prev,
@@ -673,7 +681,25 @@ export function PortalApp() {
                 liveCandleRef.current = updated;
                 chartHandleRef.current?.pushLiveTick(boundSymbol, updated);
 
-                if (now - lastReactSyncRef.current >= 1000) {
+                // Fast lightweight header ticker update (400ms) without cloning candles
+                if (now - lastTickerSyncRef.current >= 400) {
+                  lastTickerSyncRef.current = now;
+                  setTickers((prev) => {
+                    const existing = prev[boundSymbol];
+                    if (existing && existing.price === updated.close) return prev;
+                    return {
+                      ...prev,
+                      [boundSymbol]: {
+                        price: updated.close,
+                        changePercent: existing?.changePercent ?? 0,
+                        feedLabel: existing?.feedLabel ?? marketData.feedLabel,
+                      },
+                    };
+                  });
+                }
+
+                // Heavy SMC/React candle sync throttled to 2500ms (0ms on bar close/open below)
+                if (now - lastReactSyncRef.current >= 2500) {
                   lastReactSyncRef.current = now;
                   commitCandleToReact(updated);
                 }
@@ -705,7 +731,7 @@ export function PortalApp() {
               chartHandleRef.current?.pushLiveTick(boundSymbol, incoming);
 
               const isNewBar = incoming.time > prevTime;
-              if (k.x || isNewBar || now - lastReactSyncRef.current >= 1000) {
+              if (k.x || isNewBar || now - lastReactSyncRef.current >= 2500) {
                 lastReactSyncRef.current = now;
                 commitCandleToReact(incoming);
               }
@@ -793,13 +819,19 @@ export function PortalApp() {
     ],
   );
 
-  const effectiveAnalysis =
-    !isReplay &&
-    isMarketSynced &&
+  const aiMatchesVerdict = Boolean(
     aiOverride &&
-    aiOverride.verdict === deterministicAnalysis.verdict
+      (aiOverride.verdict === deterministicAnalysis.verdict ||
+        ((deterministicAnalysis.verdict === 'ENTER_BUY' ||
+          deterministicAnalysis.verdict === 'ENTER_SELL') &&
+          aiOverride.verdict === 'WAIT')),
+  );
+
+  const effectiveAnalysis =
+    !isReplay && isMarketSynced && aiOverride && aiMatchesVerdict
       ? {
           ...deterministicAnalysis,
+          verdict: aiOverride.verdict,
           headlineAr: aiOverride.headlineAr,
           headlineHighlightAr: aiOverride.headlineHighlightAr,
           headlineEn: aiOverride.headlineEn,
