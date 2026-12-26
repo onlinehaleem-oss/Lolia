@@ -5,7 +5,11 @@ import { getMarketCandles } from '@/lib/market/providers';
 import type { Candle } from '@/lib/market/types';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import { computeHtfBias } from '@/lib/strategy/goldPlaybook';
-import { createAdminSupabaseClient } from '@/lib/supabase/server';
+import type { StrategyModule } from '@/lib/knowledge/types';
+import {
+  createAdminSupabaseClient,
+  createServerSupabaseClient,
+} from '@/lib/supabase/server';
 
 const candleSchema = z.object({
   time: z.number(),
@@ -55,7 +59,7 @@ const bodySchema = z.object({
   candles: z.array(candleSchema).min(10).max(250).optional(),
   activePosition: activePositionSchema.nullable().optional(),
   htfBias: htfBiasSchema.nullable().optional(),
-  customStrategies: z.array(customStrategySchema).max(20).optional(),
+  customStrategies: z.array(customStrategySchema).max(40).optional(),
   provider: z
     .enum(['groq', 'nvidia', 'opencode', 'gemini', 'custom', 'deterministic'])
     .optional(),
@@ -106,13 +110,53 @@ export async function POST(request: Request) {
       htfBias,
     });
 
+    let customStrategies: StrategyModule[] =
+      parsed.data.customStrategies ?? [];
+
+    if (customStrategies.length === 0) {
+      try {
+        const supabase = await createServerSupabaseClient();
+        if (supabase) {
+          const {
+            data: { user },
+          } = await supabase.auth.getUser();
+          if (user) {
+            const { data: rows } = await supabase
+              .from('strategy_knowledge')
+              .select('*')
+              .eq('enabled', true)
+              .order('priority', { ascending: false })
+              .limit(20);
+            if (rows && rows.length > 0) {
+              customStrategies = rows.map((row) => ({
+                id: String(row.id),
+                title: String(row.title),
+                titleAr: String(row.title_ar || row.title),
+                sourceType: row.source_type as StrategyModule['sourceType'],
+                sourceRef: String(row.source_ref || 'Custom'),
+                assetScope: row.asset_scope as StrategyModule['assetScope'],
+                regimeScope: row.regime_scope as StrategyModule['regimeScope'],
+                rules: String(row.rules),
+                enabled: Boolean(row.enabled),
+                priority: Number(row.priority),
+                builtin: false,
+                createdAt: String(row.created_at),
+              }));
+            }
+          }
+        }
+      } catch {
+        // Ignore missing table / unauthenticated gracefully
+      }
+    }
+
     const response = await runGeminiAnalyst({
       symbol: parsed.data.symbol,
       timeframe: parsed.data.timeframe,
       candles,
       smc,
       activePosition: parsed.data.activePosition ?? null,
-      customStrategies: parsed.data.customStrategies,
+      customStrategies,
       provider: parsed.data.provider,
       model: parsed.data.model,
       forceRefresh: parsed.data.forceRefresh,

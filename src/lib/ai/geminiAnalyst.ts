@@ -154,6 +154,7 @@ const OPENAI_SYSTEM_PROMPT = [
   '  "citedStrategies": string[] (strategy IDs applied)',
   '}',
   'Optionally include "steps" (exact length 6: stepNumber 1..6 with titleAr, titleEn, bulletsAr[1..2], bulletsEn[1..2]) and "recap" (length 4: code "01".."04", labelAr, labelEn).',
+  'Honor all [USER LEARNED STRATEGY] modules in ACTIVE_STRATEGY_PLAYBOOK with top priority and cite their IDs in citedStrategies whenever relevant.',
   'NEVER invent prices outside MARKET_DATA. If volatility is CRITICAL_SHOCK and activePosition is null, verdict MUST be WAIT.',
 ].join('\n');
 
@@ -281,7 +282,7 @@ export async function runGeminiAnalyst(params: {
   const activeStrategies = selectActiveStrategies(allModules, {
     symbol: params.symbol,
     regime: params.smc.regime.regime,
-    maxCount: 6,
+    maxCount: 10,
   });
 
   const def = getDefaultSelection();

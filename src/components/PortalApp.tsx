@@ -285,11 +285,15 @@ export function PortalApp() {
       } catch {
         // Ignore
       }
+      setAiOverride(null);
+      lastAnalyzedKeyRef.current = '';
       return;
     }
 
     const next = customStrategies.map((c) => (c.id === id ? { ...c, enabled } : c));
     persistCustomStrategies(next);
+    setAiOverride(null);
+    lastAnalyzedKeyRef.current = '';
     void fetch('/api/knowledge', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -307,7 +311,17 @@ export function PortalApp() {
       builtin: false,
       createdAt: new Date().toISOString(),
     };
-    persistCustomStrategies([localItem, ...customStrategies]);
+    setCustomStrategies((prev) => {
+      const next = [localItem, ...prev];
+      try {
+        window.localStorage.setItem(STORAGE_CUSTOM_STRAT_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore quota errors
+      }
+      return next;
+    });
+    setAiOverride(null);
+    lastAnalyzedKeyRef.current = '';
 
     void fetch('/api/knowledge', {
       method: 'POST',
@@ -318,19 +332,30 @@ export function PortalApp() {
       .then((body: { dbReady?: boolean; item?: StrategyModule } | null) => {
         if (body?.dbReady && body.item) {
           setDbKnowledgeReady(true);
-          persistCustomStrategies([
-            body.item,
-            ...customStrategies.filter((c) => c.id !== localItem.id),
-          ]);
+          setCustomStrategies((prev) => {
+            const next = [
+              body.item as StrategyModule,
+              ...prev.filter((c) => c.id !== localItem.id),
+            ];
+            try {
+              window.localStorage.setItem(
+                STORAGE_CUSTOM_STRAT_KEY,
+                JSON.stringify(next),
+              );
+            } catch {
+              // Ignore quota errors
+            }
+            return next;
+          });
         }
       })
       .catch(() => {});
-
-    lastAnalyzedKeyRef.current = '';
   };
 
   const handleDeleteStrategy = (id: string) => {
     persistCustomStrategies(customStrategies.filter((c) => c.id !== id));
+    setAiOverride(null);
+    lastAnalyzedKeyRef.current = '';
     void fetch(`/api/knowledge?id=${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }).catch(() => {});
@@ -1148,6 +1173,7 @@ export function PortalApp() {
         lang={lang}
         dbReady={dbKnowledgeReady}
         strategies={allStrategies}
+        aiSelection={aiSelection}
         onToggleStrategy={handleToggleStrategy}
         onAddStrategy={handleAddStrategy}
         onDeleteStrategy={handleDeleteStrategy}
