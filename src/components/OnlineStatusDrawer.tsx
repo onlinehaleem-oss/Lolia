@@ -9,6 +9,8 @@ interface HealthData {
   services: {
     btcFeed: string;
     goldFeed: string;
+    groqAi?: string;
+    opencodeAi?: string;
     geminiAi: string;
     supabase: string;
     supabaseAdmin: string;
@@ -74,6 +76,34 @@ export function OnlineStatusDrawer({
           : isAr
             ? 'يعمل حالياً عبر PAXG 24/7 (أضف TWELVE_DATA_API_KEY للسبوت)'
             : 'Live via PAXG 24/7 (add TWELVE_DATA_API_KEY for Spot)',
+    },
+    {
+      icon: Sparkles,
+      title: isAr ? 'محلل Groq AI السريع' : 'Groq AI Fast Inference',
+      status: health?.services.groqAi ?? 'checking...',
+      ok: health?.services.groqAi === 'configured',
+      note:
+        health?.services.groqAi === 'configured'
+          ? isAr
+            ? 'مفعل (GPT-OSS 120B / Qwen 3.8 27B / ALLaM)'
+            : 'Active (GPT-OSS 120B / Qwen 3.8 27B / ALLaM)'
+          : isAr
+            ? 'غير مفعل — أضف GROQ_API_KEY'
+            : 'Add GROQ_API_KEY to activate',
+    },
+    {
+      icon: Sparkles,
+      title: isAr ? 'بوابة OpenCode AI' : 'OpenCode Console API',
+      status: health?.services.opencodeAi ?? 'checking...',
+      ok: health?.services.opencodeAi === 'configured',
+      note:
+        health?.services.opencodeAi === 'configured'
+          ? isAr
+            ? 'المفتاح موجود (الموديلات المجانية مقيدة بتطبيق OpenCode — الرصيد/BYOK يعمل خارجياً)'
+            : 'Key configured (free models app-gated; credits/BYOK work externally)'
+          : isAr
+            ? 'غير مفعل — أضف OPENCODE_API_KEY'
+            : 'Add OPENCODE_API_KEY to activate',
     },
     {
       icon: Sparkles,

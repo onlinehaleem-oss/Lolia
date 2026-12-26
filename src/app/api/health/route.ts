@@ -10,6 +10,8 @@ export async function GET() {
       goldFeed: process.env.TWELVE_DATA_API_KEY
         ? 'twelve-data-spot'
         : 'paxg-live-24x7',
+      groqAi: process.env.GROQ_API_KEY ? 'configured' : 'disabled',
+      opencodeAi: process.env.OPENCODE_API_KEY ? 'configured' : 'disabled',
       geminiAi: process.env.GEMINI_API_KEY
         ? 'configured'
         : 'deterministic-fallback',

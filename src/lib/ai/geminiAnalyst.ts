@@ -8,9 +8,18 @@ import {
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
+import {
+  callOpenAiCompatibleChat,
+  extractJsonObject,
+  getDefaultSelection,
+  type AiProviderId,
+} from './providers';
 
 export interface AiAnalysisResponse {
-  source: 'gemini-helium' | 'deterministic-smc';
+  source: string;
+  provider: AiProviderId;
+  model: string;
+  latencyMs: number;
   cached: boolean;
   generatedAt: number;
   analysis: SmcAnalysisResult;
@@ -51,7 +60,7 @@ const aiPayloadSchema = z.object({
   instructionEn: z.string(),
   invalidationAr: z.string(),
   invalidationEn: z.string(),
-  citedStrategies: z.array(z.string()).max(6).optional(),
+  citedStrategies: z.array(z.string()).max(8).optional(),
   steps: z.array(aiStepSchema).length(6).optional(),
   recap: z.array(aiRecapSchema).length(4).optional(),
 });
@@ -125,6 +134,29 @@ const AI_JSON_SCHEMA = {
   ],
 };
 
+const OPENAI_SYSTEM_PROMPT = [
+  'You are an institutional Gold (XAUUSD) & Bitcoin (BTCUSDT) Smart Money Concepts (SMC) analyst.',
+  'Reply with ONLY a single valid JSON object (no markdown fences, no commentary).',
+  'Exact required JSON keys:',
+  '{',
+  '  "verdict": "ENTER_BUY" | "ENTER_SELL" | "WAIT" | "HOLD_POSITION" | "EXIT_PROFIT" | "EXIT_INVALIDATED",',
+  '  "confidence": number (0-100),',
+  '  "headlineAr": string (crisp Egyptian/neutral trading Arabic),',
+  '  "headlineHighlightAr": string (exact substring of headlineAr),',
+  '  "headlineEn": string,',
+  '  "headlineHighlightEn": string (exact substring of headlineEn),',
+  '  "actionTitleAr": string,',
+  '  "actionTitleEn": string,',
+  '  "instructionAr": string (specific action using ONLY verified provided prices),',
+  '  "instructionEn": string,',
+  '  "invalidationAr": string,',
+  '  "invalidationEn": string,',
+  '  "citedStrategies": string[] (strategy IDs applied)',
+  '}',
+  'Optionally include "steps" (exact length 6: stepNumber 1..6 with titleAr, titleEn, bulletsAr[1..2], bulletsEn[1..2]) and "recap" (length 4: code "01".."04", labelAr, labelEn).',
+  'NEVER invent prices outside MARKET_DATA. If volatility is CRITICAL_SHOCK and activePosition is null, verdict MUST be WAIT.',
+].join('\n');
+
 interface CachedAi {
   response: AiAnalysisResponse;
   expiresAt: number;
@@ -132,7 +164,7 @@ interface CachedAi {
 
 const aiCache = new Map<string, CachedAi>();
 
-function buildPrompt(params: {
+function buildUserPrompt(params: {
   symbol: SymbolId;
   timeframe: Timeframe;
   candles: Candle[];
@@ -140,7 +172,7 @@ function buildPrompt(params: {
   activePosition?: ActivePosition | null;
   activeStrategies: StrategyModule[];
 }): string {
-  const recent = params.candles.slice(-18).map((c) => ({
+  const recent = params.candles.slice(-16).map((c) => ({
     t: c.time,
     o: c.open,
     h: c.high,
@@ -177,16 +209,58 @@ function buildPrompt(params: {
   };
 
   return [
-    'You are an institutional Gold (XAUUSD) & Bitcoin (BTCUSDT) Smart Money Concepts (SMC) analyst operating inside LOLIA.',
-    'STRICT RULE 1: Analyze ONLY the verified numbers in MARKET_DATA below. NEVER invent prices outside the provided setup/candles/levels.',
-    'STRICT RULE 2: Follow the ACTIVE_STRATEGY_PLAYBOOK strictly. Cite the strategy IDs you applied in `citedStrategies`.',
-    'STRICT RULE 3: Respect the 6-point Pre-Trade Discipline Gate and CRITICAL_SHOCK volatility circuit breaker. If volatility is CRITICAL_SHOCK and no position is open, verdict MUST be WAIT.',
-    'STRICT RULE 4: If activePosition is null, focus on ENTER_BUY / ENTER_SELL / WAIT. If activePosition is present, focus on EXIT_PROFIT / EXIT_INVALIDATED / HOLD_POSITION with breakeven/trailing guidance.',
-    'STRICT RULE 5: Write crisp, practical Egyptian/neutral trading Arabic (e.g. "لسه بدري على الشرا", "سحب سيولة آسيا", "انتظر إعادة اختبار FVG") AND concise English.',
-    'Return ONLY valid JSON matching the required schema (6 steps + 4 recap items).',
     `ACTIVE_STRATEGY_PLAYBOOK:\n${formatStrategiesForPrompt(params.activeStrategies)}`,
     `MARKET_DATA:\n${JSON.stringify(context)}`,
   ].join('\n\n');
+}
+
+function mergeAiOutput(
+  base: SmcAnalysisResult,
+  rawText: string,
+  activeStrategies: StrategyModule[],
+): SmcAnalysisResult {
+  const cleaned = extractJsonObject(rawText);
+  const parsed = aiPayloadSchema.safeParse(JSON.parse(cleaned));
+  if (!parsed.success) {
+    throw new Error('AI JSON failed schema validation');
+  }
+
+  const aiData = parsed.data;
+  const mergedSteps = aiData.steps
+    ? base.steps.map((s) => {
+        const override = aiData.steps?.find((o) => o.stepNumber === s.stepNumber);
+        if (!override) return s;
+        return {
+          ...s,
+          titleAr: override.titleAr,
+          titleEn: override.titleEn,
+          bulletsAr: override.bulletsAr,
+          bulletsEn: override.bulletsEn,
+        };
+      })
+    : base.steps;
+
+  return {
+    ...base,
+    verdict: aiData.verdict,
+    confidence: Math.round(aiData.confidence),
+    headlineAr: aiData.headlineAr,
+    headlineHighlightAr: aiData.headlineHighlightAr,
+    headlineEn: aiData.headlineEn,
+    headlineHighlightEn: aiData.headlineHighlightEn,
+    actionTitleAr: aiData.actionTitleAr,
+    actionTitleEn: aiData.actionTitleEn,
+    instructionAr: aiData.instructionAr,
+    instructionEn: aiData.instructionEn,
+    invalidationAr: aiData.invalidationAr,
+    invalidationEn: aiData.invalidationEn,
+    citedStrategies:
+      aiData.citedStrategies && aiData.citedStrategies.length > 0
+        ? aiData.citedStrategies
+        : activeStrategies.map((s) => s.id),
+    steps: mergedSteps,
+    recap: aiData.recap ?? base.recap,
+  };
 }
 
 export async function runGeminiAnalyst(params: {
@@ -196,6 +270,8 @@ export async function runGeminiAnalyst(params: {
   smc: SmcAnalysisResult;
   activePosition?: ActivePosition | null;
   customStrategies?: StrategyModule[];
+  provider?: AiProviderId;
+  model?: string;
   forceRefresh?: boolean;
 }): Promise<AiAnalysisResponse> {
   const allModules = [
@@ -208,25 +284,33 @@ export async function runGeminiAnalyst(params: {
     maxCount: 6,
   });
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    return {
-      source: 'deterministic-smc',
-      cached: false,
-      generatedAt: Date.now(),
-      analysis: {
-        ...params.smc,
-        citedStrategies: activeStrategies.map((s) => s.id),
-      },
-      modelNote: 'GEMINI_API_KEY not configured — using deterministic SMC engine',
-    };
+  const def = getDefaultSelection();
+  const provider: AiProviderId = params.provider ?? def.provider;
+  const model = params.model ?? (provider === def.provider ? def.model : def.model);
+
+  const deterministicFallback = (note?: string): AiAnalysisResponse => ({
+    source: 'deterministic-smc',
+    provider: 'deterministic',
+    model: 'smc-v2',
+    latencyMs: 0,
+    cached: false,
+    generatedAt: Date.now(),
+    analysis: {
+      ...params.smc,
+      citedStrategies: activeStrategies.map((s) => s.id),
+    },
+    modelNote: note,
+  });
+
+  if (provider === 'deterministic') {
+    return deterministicFallback();
   }
 
   const posSig = params.activePosition
     ? `${params.activePosition.side}:${params.activePosition.entryPrice}:${params.activePosition.stopLoss}`
     : 'none';
   const stratSig = activeStrategies.map((s) => s.id).join(',');
-  const cacheKey = `${params.symbol}:${params.timeframe}:${params.smc.lastCandleTime}:${params.smc.verdict}:${posSig}:${stratSig}`;
+  const cacheKey = `${provider}:${model}:${params.symbol}:${params.timeframe}:${params.smc.lastCandleTime}:${params.smc.verdict}:${posSig}:${stratSig}`;
 
   if (!params.forceRefresh) {
     const hit = aiCache.get(cacheKey);
@@ -235,19 +319,131 @@ export async function runGeminiAnalyst(params: {
     }
   }
 
+  const userPrompt = buildUserPrompt({ ...params, activeStrategies });
+
   try {
+    // 1. Groq (OpenAI-compatible fast inference — supports reasoning models)
+    if (provider === 'groq') {
+      const apiKey = process.env.GROQ_API_KEY;
+      if (!apiKey) {
+        return deterministicFallback('GROQ_API_KEY not configured');
+      }
+      const res = await callOpenAiCompatibleChat({
+        baseUrl: 'https://api.groq.com/openai/v1',
+        apiKey,
+        model,
+        systemPrompt: OPENAI_SYSTEM_PROMPT,
+        userPrompt,
+        maxCompletionTokens: 2400,
+        expectJson: model !== 'allam-2-7b',
+        useMaxCompletionTokensField: true,
+      });
+      if (!res.ok || !res.text) {
+        return deterministicFallback(`Groq error: ${res.errorMessage}`);
+      }
+      const merged = mergeAiOutput(params.smc, res.text, activeStrategies);
+      const out: AiAnalysisResponse = {
+        source: `groq:${model}`,
+        provider: 'groq',
+        model,
+        latencyMs: res.latencyMs,
+        cached: false,
+        generatedAt: Date.now(),
+        analysis: merged,
+      };
+      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
+      return out;
+    }
+
+    // 2. OpenCode Console API (official endpoint, standard Bearer auth)
+    if (provider === 'opencode') {
+      const apiKey = process.env.OPENCODE_API_KEY;
+      if (!apiKey) {
+        return deterministicFallback('OPENCODE_API_KEY not configured');
+      }
+      const res = await callOpenAiCompatibleChat({
+        baseUrl: 'https://opencode.ai/inference/openai/v1',
+        apiKey,
+        model,
+        systemPrompt: OPENAI_SYSTEM_PROMPT,
+        userPrompt,
+        maxCompletionTokens: 2000,
+        expectJson: false,
+        useMaxCompletionTokensField: false,
+      });
+      if (!res.ok || !res.text) {
+        const hint =
+          res.statusCode === 429
+            ? 'OpenCode free-tier models require the official OpenCode app (or credits/BYOK). Switch to Groq for live external inference.'
+            : res.errorMessage;
+        return deterministicFallback(`OpenCode: ${hint}`);
+      }
+      const merged = mergeAiOutput(params.smc, res.text, activeStrategies);
+      const out: AiAnalysisResponse = {
+        source: `opencode:${model}`,
+        provider: 'opencode',
+        model,
+        latencyMs: res.latencyMs,
+        cached: false,
+        generatedAt: Date.now(),
+        analysis: merged,
+      };
+      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
+      return out;
+    }
+
+    // 3. Custom OpenAI-compatible provider
+    if (provider === 'custom') {
+      const baseUrl = process.env.AI_CUSTOM_BASE_URL;
+      const apiKey = process.env.AI_CUSTOM_API_KEY;
+      if (!baseUrl || !apiKey) {
+        return deterministicFallback('AI_CUSTOM_BASE_URL / AI_CUSTOM_API_KEY not configured');
+      }
+      const res = await callOpenAiCompatibleChat({
+        baseUrl,
+        apiKey,
+        model,
+        systemPrompt: OPENAI_SYSTEM_PROMPT,
+        userPrompt,
+        maxCompletionTokens: 2200,
+        expectJson: true,
+        useMaxCompletionTokensField: false,
+      });
+      if (!res.ok || !res.text) {
+        return deterministicFallback(`Custom AI: ${res.errorMessage}`);
+      }
+      const merged = mergeAiOutput(params.smc, res.text, activeStrategies);
+      const out: AiAnalysisResponse = {
+        source: `custom:${model}`,
+        provider: 'custom',
+        model,
+        latencyMs: res.latencyMs,
+        cached: false,
+        generatedAt: Date.now(),
+        analysis: merged,
+      };
+      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
+      return out;
+    }
+
+    // 4. Google Gemini (@google/genai — supports AI Studio & Vertex Express AQ.*)
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return deterministicFallback('GEMINI_API_KEY not configured');
+    }
+    const start = Date.now();
     const useVertexExpress =
       apiKey.startsWith('AQ.') ||
       process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
 
-    const prompt = buildPrompt({ ...params, activeStrategies });
-
     let rawText: string | null | undefined;
+    const fullPrompt = `${OPENAI_SYSTEM_PROMPT}\n\n${userPrompt}`;
+
     if (useVertexExpress) {
       const ai = new GoogleGenAI({ vertexai: true, apiKey });
       const response = await ai.models.generateContent({
-        model: 'gemini-helium',
-        contents: prompt,
+        model,
+        contents: fullPrompt,
         config: {
           responseMimeType: 'application/json',
           responseJsonSchema: AI_JSON_SCHEMA,
@@ -257,8 +453,8 @@ export async function runGeminiAnalyst(params: {
     } else {
       const ai = new GoogleGenAI({ apiKey });
       const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        input: prompt,
+        model,
+        input: fullPrompt,
         response_format: {
           type: 'text',
           mime_type: 'application/json',
@@ -272,79 +468,20 @@ export async function runGeminiAnalyst(params: {
       throw new Error('Empty response from Gemini API');
     }
 
-    const cleaned = rawText
-      .trim()
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/, '');
-
-    const parsed = aiPayloadSchema.safeParse(JSON.parse(cleaned));
-    if (!parsed.success) {
-      throw new Error('Gemini JSON failed schema validation');
-    }
-
-    const aiData = parsed.data;
-    const mergedSteps = aiData.steps
-      ? params.smc.steps.map((base) => {
-          const override = aiData.steps?.find(
-            (s) => s.stepNumber === base.stepNumber,
-          );
-          if (!override) return base;
-          return {
-            ...base,
-            titleAr: override.titleAr,
-            titleEn: override.titleEn,
-            bulletsAr: override.bulletsAr,
-            bulletsEn: override.bulletsEn,
-          };
-        })
-      : params.smc.steps;
-
-    const mergedAnalysis: SmcAnalysisResult = {
-      ...params.smc,
-      verdict: aiData.verdict,
-      confidence: Math.round(aiData.confidence),
-      headlineAr: aiData.headlineAr,
-      headlineHighlightAr: aiData.headlineHighlightAr,
-      headlineEn: aiData.headlineEn,
-      headlineHighlightEn: aiData.headlineHighlightEn,
-      actionTitleAr: aiData.actionTitleAr,
-      actionTitleEn: aiData.actionTitleEn,
-      instructionAr: aiData.instructionAr,
-      instructionEn: aiData.instructionEn,
-      invalidationAr: aiData.invalidationAr,
-      invalidationEn: aiData.invalidationEn,
-      citedStrategies:
-        aiData.citedStrategies && aiData.citedStrategies.length > 0
-          ? aiData.citedStrategies
-          : activeStrategies.map((s) => s.id),
-      steps: mergedSteps,
-      recap: aiData.recap ?? params.smc.recap,
-    };
-
-    const result: AiAnalysisResponse = {
-      source: 'gemini-helium',
+    const merged = mergeAiOutput(params.smc, rawText, activeStrategies);
+    const out: AiAnalysisResponse = {
+      source: `gemini:${model}`,
+      provider: 'gemini',
+      model,
+      latencyMs: Date.now() - start,
       cached: false,
       generatedAt: Date.now(),
-      analysis: mergedAnalysis,
+      analysis: merged,
     };
-
-    aiCache.set(cacheKey, {
-      response: result,
-      expiresAt: Date.now() + 30_000,
-    });
-
-    return result;
+    aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
+    return out;
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Gemini call failed';
-    return {
-      source: 'deterministic-smc',
-      cached: false,
-      generatedAt: Date.now(),
-      analysis: {
-        ...params.smc,
-        citedStrategies: activeStrategies.map((s) => s.id),
-      },
-      modelNote: `Fallback to SMC engine: ${message}`,
-    };
+    const message = err instanceof Error ? err.message : 'AI call failed';
+    return deterministicFallback(`Fallback (${provider}/${model}): ${message}`);
   }
 }

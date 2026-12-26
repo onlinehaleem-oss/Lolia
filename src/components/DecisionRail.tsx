@@ -18,16 +18,33 @@ import {
   XCircle,
 } from 'lucide-react';
 import { BRAND, type Lang } from '@/config/brand';
+import { AI_MODEL_CATALOG, findModelOption, type AiProviderId } from '@/lib/ai/providers';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { SymbolId } from '@/lib/market/types';
 import type { ActivePosition, SignalVerdict, SmcAnalysisResult } from '@/lib/smc/types';
 import { calculatePositionSize } from '@/lib/strategy/positionSizer';
 
+interface AiTestResult {
+  ok: boolean;
+  provider: AiProviderId;
+  model: string;
+  statusCode: number;
+  latencyMs: number;
+  jsonValid: boolean;
+  preview: string | null;
+  errorDetail: string | null;
+}
+
 interface DecisionRailProps {
   lang: Lang;
   symbol: SymbolId;
   analysis: SmcAnalysisResult;
-  aiSource: 'gemini-helium' | 'deterministic-smc';
+  aiSource: string;
+  aiProvider: AiProviderId;
+  aiLatencyMs: number;
+  aiModelNote: string | null;
+  aiSelection: { provider: AiProviderId; model: string };
+  onChangeAiSelection: (next: { provider: AiProviderId; model: string }) => void;
   aiLoading: boolean;
   onRefreshAi: () => void;
   activeStep: number;
@@ -102,6 +119,11 @@ export function DecisionRail({
   symbol,
   analysis,
   aiSource,
+  aiProvider,
+  aiLatencyMs,
+  aiModelNote,
+  aiSelection,
+  onChangeAiSelection,
   aiLoading,
   onRefreshAi,
   activeStep,
@@ -117,6 +139,8 @@ export function DecisionRail({
   const VerdictIcon = style.icon;
 
   const [tab, setTab] = useState<RailTab>('setup');
+  const [testingApi, setTestingApi] = useState(false);
+  const [testResult, setTestResult] = useState<AiTestResult | null>(null);
   const [accountEquity, setAccountEquity] = useState<number>(1000);
   const [riskPercent, setRiskPercent] = useState<number>(1);
   const [showCustomEntry, setShowCustomEntry] = useState(false);
@@ -200,6 +224,44 @@ export function DecisionRail({
     setShowCustomEntry(false);
   };
 
+  const activeOption = findModelOption(
+    aiProvider,
+    aiSource.includes(':') ? aiSource.split(':').slice(1).join(':') : aiSource,
+  );
+  const sourceBadge =
+    aiProvider === 'deterministic'
+      ? isAr
+        ? 'SMC محلي'
+        : 'SMC'
+      : activeOption?.shortLabel ?? aiProvider.toUpperCase();
+
+  const handleTestApi = async () => {
+    setTestingApi(true);
+    setTestResult(null);
+    try {
+      const res = await fetch('/api/ai/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(aiSelection),
+      });
+      const data = (await res.json()) as AiTestResult;
+      setTestResult(data);
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        provider: aiSelection.provider,
+        model: aiSelection.model,
+        statusCode: 0,
+        latencyMs: 0,
+        jsonValid: false,
+        preview: null,
+        errorDetail: err instanceof Error ? err.message : 'Network error',
+      });
+    } finally {
+      setTestingApi(false);
+    }
+  };
+
   const renderHeadline = () => {
     const text = isAr ? analysis.headlineAr : analysis.headlineEn;
     const hl = isAr ? analysis.headlineHighlightAr : analysis.headlineHighlightEn;
@@ -232,7 +294,8 @@ export function DecisionRail({
           <div className="flex items-center gap-1.5">
             <span className="inline-flex items-center gap-1 rounded-md border border-[#26262b] bg-[#141416] px-2 py-0.5 font-mono text-[10px] text-[#a1a1aa]">
               <Bot className="h-3 w-3 text-[#F5B82E]" />
-              {aiSource === 'gemini-helium' ? 'AI' : 'SMC'}
+              {sourceBadge}
+              {aiLatencyMs > 0 ? ` · ${aiLatencyMs}ms` : ''}
             </span>
             <button
               type="button"
@@ -662,9 +725,117 @@ export function DecisionRail({
           </div>
         )}
 
-        {/* TAB 4: AI STRATEGY BRAIN BRIEF */}
+        {/* TAB 4: AI STRATEGY BRAIN BRIEF + MODEL SELECTOR & TESTER */}
         {tab === 'ai' && (
           <div className="space-y-3">
+            {/* Multi-Provider Model Selector & 1-Click Live Test */}
+            <div className="rounded-xl border border-[#F5B82E]/35 bg-[#0c0c0f] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#F5B82E]">
+                  <Bot className="h-3.5 w-3.5" />
+                  {isAr ? 'نموذج الذكاء الاصطناعي' : 'AI Provider & Model'}
+                </span>
+                <span className="font-mono text-[9px] text-[#71717a]" dir="ltr">
+                  {aiSelection.provider.toUpperCase()}
+                </span>
+              </div>
+
+              <select
+                value={`${aiSelection.provider}::${aiSelection.model}`}
+                onChange={(e) => {
+                  const [prov, ...rest] = e.target.value.split('::');
+                  setTestResult(null);
+                  onChangeAiSelection({
+                    provider: prov as AiProviderId,
+                    model: rest.join('::'),
+                  });
+                }}
+                className="w-full rounded-lg border border-[#2c2c32] bg-[#141416] px-2.5 py-2 font-mono text-[11px] text-white focus:border-[#F5B82E] focus:outline-none"
+              >
+                <optgroup label="Groq — Live Free (Fastest)">
+                  {AI_MODEL_CATALOG.filter((m) => m.provider === 'groq').map((m) => (
+                    <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
+                      {isAr ? m.labelAr : m.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="OpenCode — Free* (App-Gated) & Credits/BYOK">
+                  {AI_MODEL_CATALOG.filter((m) => m.provider === 'opencode').map((m) => (
+                    <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
+                      {isAr ? m.labelAr : m.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Google Gemini">
+                  {AI_MODEL_CATALOG.filter((m) => m.provider === 'gemini').map((m) => (
+                    <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
+                      {isAr ? m.labelAr : m.label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Local Engine">
+                  {AI_MODEL_CATALOG.filter((m) => m.provider === 'deterministic').map((m) => (
+                    <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
+                      {isAr ? m.labelAr : m.label}
+                    </option>
+                  ))}
+                </optgroup>
+              </select>
+
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleTestApi()}
+                  disabled={testingApi}
+                  className="flex-1 rounded-lg bg-[#F5B82E] py-1.5 text-[11px] font-extrabold text-[#060606] transition hover:bg-[#ffd059] disabled:opacity-60 cursor-pointer"
+                >
+                  {testingApi
+                    ? isAr
+                      ? 'جارٍ الاختبار...'
+                      : 'Testing...'
+                    : isAr
+                      ? 'اختبار API الآن'
+                      : 'Test API Live'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onRefreshAi}
+                  disabled={aiLoading}
+                  className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:border-[#F5B82E]/60 cursor-pointer disabled:opacity-50"
+                >
+                  {isAr ? 'تحليل' : 'Run'}
+                </button>
+              </div>
+
+              {testResult && (
+                <div
+                  className={`rounded-lg border p-2 text-[11px] ${
+                    testResult.ok
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                      : 'border-red-500/40 bg-red-500/10 text-red-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-mono text-[10px] font-bold" dir="ltr">
+                    <span>
+                      {testResult.ok ? 'PASS' : 'FAIL'} · HTTP {testResult.statusCode}
+                    </span>
+                    <span>
+                      {testResult.latencyMs}ms · {testResult.jsonValid ? 'JSON OK' : 'RAW'}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[10px] leading-relaxed">
+                    {testResult.ok ? testResult.preview : testResult.errorDetail}
+                  </div>
+                </div>
+              )}
+
+              {aiModelNote && !testResult && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2 text-[10px] text-amber-200 leading-relaxed">
+                  {aiModelNote}
+                </div>
+              )}
+            </div>
+
             <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-3">
               <div className="text-[11px] font-bold text-[#F5B82E]">
                 {isAr ? 'الاستراتيجية المُفعّلة حالياً' : 'Active Strategy Selection'}

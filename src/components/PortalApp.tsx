@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BRAND, type Lang } from '@/config/brand';
+import type { AiProviderId } from '@/lib/ai/providers';
 import { BUILTIN_STRATEGIES } from '@/lib/knowledge/builtinStrategies';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import { REPLAY_PRESET_CANDLES, REPLAY_STEP_REVEAL } from '@/lib/market/replayPreset';
@@ -24,6 +25,7 @@ import { TradingViewEmbed } from './TradingViewEmbed';
 const STORAGE_POS_KEY = 'trading-os:active-positions:v1';
 const STORAGE_CUSTOM_STRAT_KEY = 'lolia:custom-strategies:v1';
 const STORAGE_DISABLED_BUILTIN_KEY = 'lolia:disabled-builtins:v1';
+const STORAGE_AI_SELECTION_KEY = 'lolia:ai-selection:v1';
 
 function loadSavedPositions(): Partial<Record<SymbolId, ActivePosition>> {
   if (typeof window === 'undefined') return {};
@@ -75,12 +77,49 @@ export function PortalApp() {
   const activePosition = positions[symbol] ?? null;
 
   // AI enrichment state
+  const [aiSelection, setAiSelection] = useState<{
+    provider: AiProviderId;
+    model: string;
+  }>({ provider: 'groq', model: 'openai/gpt-oss-120b' });
   const [aiOverride, setAiOverride] = useState<SmcAnalysisResult | null>(null);
-  const [aiSource, setAiSource] = useState<'gemini-helium' | 'deterministic-smc'>(
-    'deterministic-smc',
-  );
+  const [aiSource, setAiSource] = useState<string>('deterministic-smc');
+  const [aiProvider, setAiProvider] = useState<AiProviderId>('deterministic');
+  const [aiLatencyMs, setAiLatencyMs] = useState<number>(0);
+  const [aiModelNote, setAiModelNote] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const lastAnalyzedCandleRef = useRef<number>(0);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_AI_SELECTION_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as {
+          provider?: AiProviderId;
+          model?: string;
+        };
+        if (parsed.provider && parsed.model) {
+          setAiSelection({ provider: parsed.provider, model: parsed.model });
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleChangeAiSelection = (next: {
+    provider: AiProviderId;
+    model: string;
+  }) => {
+    setAiSelection(next);
+    setAiOverride(null);
+    setAiModelNote(null);
+    lastAnalyzedCandleRef.current = 0;
+    try {
+      window.localStorage.setItem(STORAGE_AI_SELECTION_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   // Sync <html lang dir> and document title
   useEffect(() => {
@@ -543,15 +582,23 @@ export function PortalApp() {
             activePosition,
             htfBias,
             customStrategies: customStrategies.filter((s) => s.enabled),
+            provider: aiSelection.provider,
+            model: aiSelection.model,
             forceRefresh,
           }),
         });
         if (!res.ok) return;
         const data = (await res.json()) as {
-          source: 'gemini-helium' | 'deterministic-smc';
+          source: string;
+          provider: AiProviderId;
+          latencyMs: number;
+          modelNote?: string;
           analysis: SmcAnalysisResult;
         };
         setAiSource(data.source);
+        setAiProvider(data.provider ?? 'deterministic');
+        setAiLatencyMs(data.latencyMs ?? 0);
+        setAiModelNote(data.modelNote ?? null);
         setAiOverride(data.analysis);
         lastAnalyzedCandleRef.current = candles[candles.length - 1]?.time ?? 0;
       } catch {
@@ -560,7 +607,7 @@ export function PortalApp() {
         setAiLoading(false);
       }
     },
-    [symbol, timeframe, candles, activePosition, htfBias, customStrategies],
+    [symbol, timeframe, candles, activePosition, htfBias, customStrategies, aiSelection],
   );
 
   useEffect(() => {
@@ -727,6 +774,11 @@ export function PortalApp() {
               symbol={displaySymbol}
               analysis={effectiveAnalysis}
               aiSource={aiSource}
+              aiProvider={aiProvider}
+              aiLatencyMs={aiLatencyMs}
+              aiModelNote={aiModelNote}
+              aiSelection={aiSelection}
+              onChangeAiSelection={handleChangeAiSelection}
               aiLoading={aiLoading}
               onRefreshAi={() => void runAiRefresh(true)}
               activeStep={activeStep}
@@ -777,6 +829,11 @@ export function PortalApp() {
                 symbol={displaySymbol}
                 analysis={effectiveAnalysis}
                 aiSource={aiSource}
+                aiProvider={aiProvider}
+                aiLatencyMs={aiLatencyMs}
+                aiModelNote={aiModelNote}
+                aiSelection={aiSelection}
+                onChangeAiSelection={handleChangeAiSelection}
                 aiLoading={aiLoading}
                 onRefreshAi={() => void runAiRefresh(true)}
                 activeStep={activeStep}

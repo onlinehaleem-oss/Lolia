@@ -56,6 +56,10 @@ const bodySchema = z.object({
   activePosition: activePositionSchema.nullable().optional(),
   htfBias: htfBiasSchema.nullable().optional(),
   customStrategies: z.array(customStrategySchema).max(20).optional(),
+  provider: z
+    .enum(['groq', 'opencode', 'gemini', 'custom', 'deterministic'])
+    .optional(),
+  model: z.string().max(120).optional(),
   forceRefresh: z.boolean().optional(),
 });
 
@@ -109,6 +113,8 @@ export async function POST(request: Request) {
       smc,
       activePosition: parsed.data.activePosition ?? null,
       customStrategies: parsed.data.customStrategies,
+      provider: parsed.data.provider,
+      model: parsed.data.model,
       forceRefresh: parsed.data.forceRefresh,
     });
 
