@@ -3,6 +3,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BRAND, type Lang } from '@/config/brand';
 import type { AiProviderId } from '@/lib/ai/providers';
+import {
+  computeCandleChangePercent,
+  sanitizeCandles,
+} from '@/lib/chart/chartState';
 import { BUILTIN_STRATEGIES } from '@/lib/knowledge/builtinStrategies';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import { REPLAY_PRESET_CANDLES, REPLAY_STEP_REVEAL } from '@/lib/market/replayPreset';
@@ -37,6 +41,19 @@ function loadSavedPositions(): Partial<Record<SymbolId, ActivePosition>> {
   }
 }
 
+interface AtomicMarketState {
+  symbol: SymbolId;
+  timeframe: Timeframe;
+  datasetId: number;
+  candles: Candle[];
+  htfBias: HtfBiasSnapshot | null;
+  feedLabel: string;
+  wsUrl: string | null;
+  loading: boolean;
+}
+
+const MARKET_CACHE_TTL_MS = 20_000;
+
 export function PortalApp() {
   const [lang, setLang] = useState<Lang>('ar');
   const [symbol, setSymbol] = useState<SymbolId>('XAUUSD');
@@ -46,21 +63,31 @@ export function PortalApp() {
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
 
-  // Market data state
-  const [candles, setCandles] = useState<Candle[]>(REPLAY_PRESET_CANDLES);
-  const [htfBias, setHtfBias] = useState<HtfBiasSnapshot | null>(null);
-  const [feedLabel, setFeedLabel] = useState('XAUUSD · PAXG LIVE 24/7');
-  const [wsUrl, setWsUrl] = useState<string | null>(null);
+  // Atomic Market data state prevents cross-symbol bleed & WS races
+  const [marketData, setMarketData] = useState<AtomicMarketState>({
+    symbol: 'XAUUSD',
+    timeframe: '5m',
+    datasetId: 0,
+    candles: [],
+    htfBias: null,
+    feedLabel: 'XAUUSD · SYNCING...',
+    wsUrl: null,
+    loading: true,
+  });
   const [wsConnected, setWsConnected] = useState(false);
   const [tickers, setTickers] = useState<Record<SymbolId, AssetTicker | null>>({
     XAUUSD: null,
     BTCUSDT: null,
   });
 
-  // High-frequency 60 FPS live chart pipeline refs (avoids React re-render storm!)
+  // High-frequency 60 FPS live chart pipeline & warm cache refs
   const chartHandleRef = useRef<InteractiveChartHandle>(null);
   const liveCandleRef = useRef<Candle | null>(null);
   const lastReactSyncRef = useRef<number>(0);
+  const datasetSeqRef = useRef<number>(0);
+  const marketCacheRef = useRef<
+    Map<string, { data: MarketFeedResponse; cachedAt: number }>
+  >(new Map());
 
   // Replay state
   const [replaySource, setReplaySource] = useState<'preset' | 'live'>('preset');
@@ -87,7 +114,9 @@ export function PortalApp() {
   const [aiLatencyMs, setAiLatencyMs] = useState<number>(0);
   const [aiModelNote, setAiModelNote] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
-  const lastAnalyzedCandleRef = useRef<number>(0);
+  const lastAnalyzedKeyRef = useRef<string>('');
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const aiReqSeqRef = useRef<number>(0);
 
   useEffect(() => {
     try {
@@ -113,7 +142,7 @@ export function PortalApp() {
     setAiSelection(next);
     setAiOverride(null);
     setAiModelNote(null);
-    lastAnalyzedCandleRef.current = 0;
+    lastAnalyzedKeyRef.current = '';
     try {
       window.localStorage.setItem(STORAGE_AI_SELECTION_KEY, JSON.stringify(next));
     } catch {
@@ -295,7 +324,7 @@ export function PortalApp() {
       })
       .catch(() => {});
 
-    lastAnalyzedCandleRef.current = 0;
+    lastAnalyzedKeyRef.current = '';
   };
 
   const handleDeleteStrategy = (id: string) => {
@@ -305,70 +334,190 @@ export function PortalApp() {
     }).catch(() => {});
   };
 
-  // Fetch initial 180 candles + H1 HTF bias + secondary ticker
+  // Atomic fetch with AbortController, warm cache hydration & secondary pre-fetch
   useEffect(() => {
-    let cancelled = false;
-    setFeedLabel(
-      symbol === 'XAUUSD' ? 'XAUUSD · SYNCING...' : 'BTC/USDT · SYNCING...',
+    const controller = new AbortController();
+    const cacheKey = `${symbol}:${timeframe}`;
+    const otherSymbol: SymbolId = symbol === 'XAUUSD' ? 'BTCUSDT' : 'XAUUSD';
+    const otherCacheKey = `${otherSymbol}:${timeframe}`;
+    const cached = marketCacheRef.current.get(cacheKey);
+    const hasWarmCache = Boolean(cached && cached.data.candles.length > 0);
+    const isFreshCache = Boolean(
+      cached && Date.now() - cached.cachedAt < MARKET_CACHE_TTL_MS,
     );
+
+    setAiOverride(null);
+    lastAnalyzedKeyRef.current = '';
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+
+    if (cached && hasWarmCache) {
+      const clean = sanitizeCandles(cached.data.candles);
+      const nextId = ++datasetSeqRef.current;
+      liveCandleRef.current = clean[clean.length - 1] ?? null;
+      setMarketData({
+        symbol,
+        timeframe,
+        datasetId: nextId,
+        candles: clean,
+        htfBias: cached.data.htfBias ?? null,
+        feedLabel: cached.data.feedLabel,
+        wsUrl: cached.data.wsUrl,
+        loading: false,
+      });
+      setTickers((prev) => ({
+        ...prev,
+        [symbol]: {
+          price: cached.data.lastPrice,
+          changePercent: cached.data.changePercent,
+          feedLabel: cached.data.feedLabel,
+        },
+      }));
+    } else {
+      const nextId = ++datasetSeqRef.current;
+      liveCandleRef.current = null;
+      setMarketData({
+        symbol,
+        timeframe,
+        datasetId: nextId,
+        candles: [],
+        htfBias: null,
+        feedLabel:
+          symbol === 'XAUUSD' ? 'XAUUSD · SYNCING...' : 'BTC/USDT · SYNCING...',
+        wsUrl: null,
+        loading: true,
+      });
+    }
 
     const load = async () => {
       try {
+        const shouldRefreshActive = !isFreshCache;
+        const otherCached = marketCacheRef.current.get(otherCacheKey);
+        const shouldRefreshOther = !(
+          otherCached && Date.now() - otherCached.cachedAt < MARKET_CACHE_TTL_MS
+        );
+
         const [activeRes, otherRes] = await Promise.all([
-          fetch(
-            `/api/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=180&includeHtf=1`,
-          ),
-          fetch(
-            `/api/market/candles?symbol=${
-              symbol === 'XAUUSD' ? 'BTCUSDT' : 'XAUUSD'
-            }&timeframe=${timeframe}&limit=30`,
-          ),
+          shouldRefreshActive
+            ? fetch(
+                `/api/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=180&includeHtf=1`,
+                { signal: controller.signal },
+              )
+            : Promise.resolve(null),
+          shouldRefreshOther
+            ? fetch(
+                `/api/market/candles?symbol=${otherSymbol}&timeframe=${timeframe}&limit=180&includeHtf=1`,
+                { signal: controller.signal },
+              )
+            : Promise.resolve(null),
         ]);
 
-        if (activeRes.ok && !cancelled) {
+        if (activeRes && activeRes.ok && !controller.signal.aborted) {
           const data = (await activeRes.json()) as MarketFeedResponse;
-          setCandles(data.candles);
-          liveCandleRef.current = data.candles[data.candles.length - 1] ?? null;
-          setHtfBias(data.htfBias ?? null);
-          setFeedLabel(data.feedLabel);
-          setWsUrl(data.wsUrl);
-          setAiOverride(null);
-          lastAnalyzedCandleRef.current = 0;
-          setTickers((prev) => ({
-            ...prev,
-            [symbol]: {
-              price: data.lastPrice,
-              changePercent: data.changePercent,
+          const clean = sanitizeCandles(data.candles);
+          if (clean.length > 0) {
+            const normalized: MarketFeedResponse = { ...data, candles: clean };
+            marketCacheRef.current.set(cacheKey, {
+              data: normalized,
+              cachedAt: Date.now(),
+            });
+            const nextId = ++datasetSeqRef.current;
+            liveCandleRef.current = clean[clean.length - 1] ?? null;
+            setMarketData({
+              symbol,
+              timeframe,
+              datasetId: nextId,
+              candles: clean,
+              htfBias: data.htfBias ?? null,
               feedLabel: data.feedLabel,
-            },
-          }));
+              wsUrl: data.wsUrl,
+              loading: false,
+            });
+            setTickers((prev) => ({
+              ...prev,
+              [symbol]: {
+                price: data.lastPrice,
+                changePercent: computeCandleChangePercent(clean, data.lastPrice),
+                feedLabel: data.feedLabel,
+              },
+            }));
+          }
+        } else if (activeRes && !activeRes.ok && !controller.signal.aborted) {
+          setMarketData((prev) =>
+            prev.symbol === symbol && prev.timeframe === timeframe
+              ? {
+                  ...prev,
+                  loading: false,
+                  feedLabel:
+                    prev.candles.length > 0
+                      ? prev.feedLabel
+                      : `${symbol} · FEED ERROR`,
+                }
+              : prev,
+          );
         }
 
-        if (otherRes.ok && !cancelled) {
+        if (otherRes && otherRes.ok && !controller.signal.aborted) {
           const other = (await otherRes.json()) as MarketFeedResponse;
-          setTickers((prev) => ({
-            ...prev,
-            [other.symbol]: {
-              price: other.lastPrice,
-              changePercent: other.changePercent,
-              feedLabel: other.feedLabel,
-            },
-          }));
+          const cleanOther = sanitizeCandles(other.candles);
+          if (cleanOther.length > 0) {
+            marketCacheRef.current.set(`${other.symbol}:${timeframe}`, {
+              data: { ...other, candles: cleanOther },
+              cachedAt: Date.now(),
+            });
+            setTickers((prev) => ({
+              ...prev,
+              [other.symbol]: {
+                price: other.lastPrice,
+                changePercent: computeCandleChangePercent(
+                  cleanOther,
+                  other.lastPrice,
+                ),
+                feedLabel: other.feedLabel,
+              },
+            }));
+          }
         }
-      } catch {
-        // Keep previous candles on transient failure
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (!controller.signal.aborted) {
+          setMarketData((prev) =>
+            prev.symbol === symbol && prev.timeframe === timeframe
+              ? {
+                  ...prev,
+                  loading: false,
+                  feedLabel:
+                    prev.candles.length > 0
+                      ? prev.feedLabel
+                      : `${symbol} · RETRYING...`,
+                }
+              : prev,
+          );
+        }
       }
     };
 
     void load();
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [symbol, timeframe]);
 
-  // Combined @aggTrade + @kline WebSocket stream with 60 FPS direct push & auto-reconnect
+  // Strict symbol-bound @aggTrade + @kline WebSocket stream (never leaks across symbols)
   useEffect(() => {
-    if (!wsUrl || chartMode === 'replay') {
+    const boundSymbol = marketData.symbol;
+    const boundTimeframe = marketData.timeframe;
+    const boundDatasetId = marketData.datasetId;
+    const boundWsUrl = marketData.wsUrl;
+
+    if (
+      !boundWsUrl ||
+      chartMode === 'replay' ||
+      boundSymbol !== symbol ||
+      boundTimeframe !== timeframe
+    ) {
       setWsConnected(false);
       return;
     }
@@ -378,27 +527,57 @@ export function PortalApp() {
     let retryTimer: number | null = null;
 
     const commitCandleToReact = (incoming: Candle) => {
-      setCandles((prev) => {
-        if (prev.length === 0) return [incoming];
-        const last = prev[prev.length - 1];
-        if (incoming.time === last.time) {
-          const copy = [...prev];
-          copy[copy.length - 1] = incoming;
-          return copy;
+      if (closedByEffect) return;
+      let nextChangePct: number | null = null;
+
+      setMarketData((prev) => {
+        if (
+          prev.symbol !== boundSymbol ||
+          prev.timeframe !== boundTimeframe ||
+          prev.datasetId !== boundDatasetId
+        ) {
+          return prev;
         }
-        if (incoming.time > last.time) {
-          return [...prev.slice(-219), incoming];
+        let nextCandles: Candle[];
+        if (prev.candles.length === 0) {
+          nextCandles = [incoming];
+        } else {
+          const last = prev.candles[prev.candles.length - 1];
+          if (incoming.time === last.time) {
+            nextCandles = [...prev.candles];
+            nextCandles[nextCandles.length - 1] = incoming;
+          } else if (incoming.time > last.time) {
+            nextCandles = [...prev.candles.slice(-219), incoming];
+          } else {
+            return prev;
+          }
         }
-        return prev;
+        nextChangePct = computeCandleChangePercent(nextCandles, incoming.close);
+        const cacheKey = `${boundSymbol}:${boundTimeframe}`;
+        const existingCache = marketCacheRef.current.get(cacheKey);
+        if (existingCache) {
+          marketCacheRef.current.set(cacheKey, {
+            data: {
+              ...existingCache.data,
+              candles: nextCandles,
+              lastPrice: incoming.close,
+              changePercent: nextChangePct,
+              updatedAt: Date.now(),
+            },
+            cachedAt: Date.now(),
+          });
+        }
+        return { ...prev, candles: nextCandles };
       });
+
       setTickers((prev) => {
-        const existing = prev[symbol];
+        const existing = prev[boundSymbol];
         return {
           ...prev,
-          [symbol]: {
+          [boundSymbol]: {
             price: incoming.close,
-            changePercent: existing?.changePercent ?? 0,
-            feedLabel: existing?.feedLabel ?? feedLabel,
+            changePercent: nextChangePct ?? existing?.changePercent ?? 0,
+            feedLabel: existing?.feedLabel ?? marketData.feedLabel,
           },
         };
       });
@@ -407,16 +586,21 @@ export function PortalApp() {
     const connect = () => {
       if (closedByEffect) return;
       try {
-        ws = new WebSocket(wsUrl);
-        ws.onopen = () => setWsConnected(true);
-        ws.onerror = () => setWsConnected(false);
+        ws = new WebSocket(boundWsUrl);
+        ws.onopen = () => {
+          if (!closedByEffect) setWsConnected(true);
+        };
+        ws.onerror = () => {
+          if (!closedByEffect) setWsConnected(false);
+        };
         ws.onclose = () => {
-          setWsConnected(false);
           if (!closedByEffect) {
+            setWsConnected(false);
             retryTimer = window.setTimeout(connect, 3000);
           }
         };
         ws.onmessage = (evt) => {
+          if (closedByEffect) return;
           try {
             type WsPayload = {
               p?: string;
@@ -439,22 +623,28 @@ export function PortalApp() {
             const payload: WsPayload = raw.data ?? raw;
             const now = performance.now();
 
-            // 1. High-frequency @aggTrade -> direct 60 FPS push to chart (zero React jank!)
+            // 1. High-frequency @aggTrade -> direct 60 FPS push to chart
             if (payload.p && !payload.k) {
               const price = Number(payload.p);
               const qty = Number(payload.q ?? 0);
               const cur = liveCandleRef.current;
-              if (cur && Number.isFinite(price)) {
+              if (
+                cur &&
+                Number.isFinite(price) &&
+                price > 0 &&
+                cur.close > 0 &&
+                Math.abs(price - cur.close) / cur.close <= 0.3
+              ) {
                 const updated: Candle = {
                   time: cur.time,
                   open: cur.open,
                   high: Math.max(cur.high, price),
                   low: Math.min(cur.low, price),
                   close: price,
-                  volume: cur.volume + (Number.isFinite(qty) ? qty : 0),
+                  volume: cur.volume + (Number.isFinite(qty) && qty >= 0 ? qty : 0),
                 };
                 liveCandleRef.current = updated;
-                chartHandleRef.current?.pushLiveTick(updated);
+                chartHandleRef.current?.pushLiveTick(boundSymbol, updated);
 
                 if (now - lastReactSyncRef.current >= 1000) {
                   lastReactSyncRef.current = now;
@@ -475,9 +665,17 @@ export function PortalApp() {
                 close: Number(k.c),
                 volume: Number(k.v),
               };
-              const prevTime = liveCandleRef.current?.time ?? 0;
+              const cur = liveCandleRef.current;
+              if (
+                !Number.isFinite(incoming.close) ||
+                incoming.close <= 0 ||
+                (cur && incoming.time < cur.time)
+              ) {
+                return;
+              }
+              const prevTime = cur?.time ?? 0;
               liveCandleRef.current = incoming;
-              chartHandleRef.current?.pushLiveTick(incoming);
+              chartHandleRef.current?.pushLiveTick(boundSymbol, incoming);
 
               const isNewBar = incoming.time > prevTime;
               if (k.x || isNewBar || now - lastReactSyncRef.current >= 1000) {
@@ -502,7 +700,8 @@ export function PortalApp() {
       if (ws) ws.close();
       setWsConnected(false);
     };
-  }, [wsUrl, chartMode, symbol, feedLabel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [marketData.wsUrl, marketData.symbol, marketData.timeframe, marketData.datasetId, chartMode, symbol, timeframe]);
 
   // Replay playback timer
   useEffect(() => {
@@ -521,12 +720,22 @@ export function PortalApp() {
   }, [chartMode, isPlaying, speed]);
 
   const isReplay = chartMode === 'replay';
+  const isMarketSynced =
+    marketData.symbol === symbol &&
+    marketData.timeframe === timeframe &&
+    marketData.candles.length > 0;
   const displaySymbol: SymbolId =
     isReplay && replaySource === 'preset' ? 'XAUUSD' : symbol;
 
   const displayCandles = useMemo(() => {
     if (isReplay) {
-      const base = replaySource === 'preset' ? REPLAY_PRESET_CANDLES : candles;
+      const base =
+        replaySource === 'preset'
+          ? REPLAY_PRESET_CANDLES
+          : isMarketSynced
+            ? marketData.candles
+            : [];
+      if (base.length === 0) return [];
       if (replaySource === 'preset') {
         const reveal = REPLAY_STEP_REVEAL[activeStep] ?? base.length;
         return base.slice(0, Math.min(reveal, base.length));
@@ -534,20 +743,34 @@ export function PortalApp() {
       const ratio = Math.max(0.28, (activeStep + 1) / 8);
       return base.slice(0, Math.max(12, Math.floor(base.length * ratio)));
     }
-    return candles;
-  }, [isReplay, replaySource, candles, activeStep]);
+    return isMarketSynced ? marketData.candles : [];
+  }, [isReplay, replaySource, isMarketSynced, marketData.candles, activeStep]);
 
   const deterministicAnalysis = useMemo(
     () =>
-      analyzeMarketSmc(displayCandles, !isReplay ? activePosition : null, {
-        symbol: displaySymbol,
-        htfBias: !isReplay ? htfBias : null,
-      }),
-    [displayCandles, activePosition, isReplay, displaySymbol, htfBias],
+      analyzeMarketSmc(
+        displayCandles,
+        !isReplay && isMarketSynced ? activePosition : null,
+        {
+          symbol: displaySymbol,
+          htfBias: !isReplay && isMarketSynced ? marketData.htfBias : null,
+        },
+      ),
+    [
+      displayCandles,
+      activePosition,
+      isReplay,
+      isMarketSynced,
+      displaySymbol,
+      marketData.htfBias,
+    ],
   );
 
   const effectiveAnalysis =
-    !isReplay && aiOverride && aiOverride.verdict === deterministicAnalysis.verdict
+    !isReplay &&
+    isMarketSynced &&
+    aiOverride &&
+    aiOverride.verdict === deterministicAnalysis.verdict
       ? {
           ...deterministicAnalysis,
           headlineAr: aiOverride.headlineAr,
@@ -569,18 +792,31 @@ export function PortalApp() {
 
   const runAiRefresh = useCallback(
     async (forceRefresh = false) => {
-      if (candles.length < 10) return;
+      if (!isMarketSynced || marketData.candles.length < 10) return;
+
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      aiAbortRef.current = controller;
+      const reqSeq = ++aiReqSeqRef.current;
+      const reqSymbol = marketData.symbol;
+      const reqTf = marketData.timeframe;
+      const latestCandleTime =
+        marketData.candles[marketData.candles.length - 1]?.time ?? 0;
+
       setAiLoading(true);
       try {
         const res = await fetch('/api/ai/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
-            symbol,
-            timeframe,
-            candles: candles.slice(-120),
+            symbol: reqSymbol,
+            timeframe: reqTf,
+            candles: marketData.candles.slice(-120),
             activePosition,
-            htfBias,
+            htfBias: marketData.htfBias,
             customStrategies: customStrategies.filter((s) => s.enabled),
             provider: aiSelection.provider,
             model: aiSelection.model,
@@ -595,28 +831,52 @@ export function PortalApp() {
           modelNote?: string;
           analysis: SmcAnalysisResult;
         };
+        if (
+          controller.signal.aborted ||
+          reqSeq !== aiReqSeqRef.current ||
+          reqSymbol !== symbol ||
+          reqTf !== timeframe
+        ) {
+          return;
+        }
         setAiSource(data.source);
         setAiProvider(data.provider ?? 'deterministic');
         setAiLatencyMs(data.latencyMs ?? 0);
         setAiModelNote(data.modelNote ?? null);
         setAiOverride(data.analysis);
-        lastAnalyzedCandleRef.current = candles[candles.length - 1]?.time ?? 0;
-      } catch {
+        lastAnalyzedKeyRef.current = `${reqSymbol}:${reqTf}:${latestCandleTime}`;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
         // Stay gracefully on deterministic analysis
       } finally {
-        setAiLoading(false);
+        if (reqSeq === aiReqSeqRef.current) {
+          setAiLoading(false);
+        }
       }
     },
-    [symbol, timeframe, candles, activePosition, htfBias, customStrategies, aiSelection],
+    [
+      isMarketSynced,
+      marketData.candles,
+      marketData.symbol,
+      marketData.timeframe,
+      marketData.htfBias,
+      symbol,
+      timeframe,
+      activePosition,
+      customStrategies,
+      aiSelection,
+    ],
   );
 
   useEffect(() => {
-    if (isReplay || candles.length < 10) return;
-    const latestTime = candles[candles.length - 1]?.time ?? 0;
-    if (latestTime && latestTime !== lastAnalyzedCandleRef.current) {
+    if (isReplay || !isMarketSynced || marketData.candles.length < 10) return;
+    const latestTime =
+      marketData.candles[marketData.candles.length - 1]?.time ?? 0;
+    const key = `${symbol}:${timeframe}:${latestTime}`;
+    if (latestTime && key !== lastAnalyzedKeyRef.current) {
       void runAiRefresh(false);
     }
-  }, [isReplay, candles, runAiRefresh]);
+  }, [isReplay, isMarketSynced, marketData.candles, symbol, timeframe, runAiRefresh]);
 
   const handleTrackTrade = (custom?: {
     side: 'BUY' | 'SELL';
@@ -742,8 +1002,14 @@ export function PortalApp() {
               lang={lang}
               symbol={displaySymbol}
               timeframe={timeframe}
+              datasetId={
+                replaySource === 'preset' ? -1 : marketData.datasetId
+              }
+              loading={replaySource === 'live' && marketData.loading}
               feedLabel={
-                replaySource === 'preset' ? 'DB × FVG · PLAYBOOK PRESET' : feedLabel
+                replaySource === 'preset'
+                  ? 'DB × FVG · PLAYBOOK PRESET'
+                  : marketData.feedLabel
               }
               candles={displayCandles}
               analysis={effectiveAnalysis}
@@ -798,6 +1064,7 @@ export function PortalApp() {
             <div className="space-y-3 lg:col-span-8">
               {chartMode === 'tv' ? (
                 <TradingViewEmbed
+                  key={`${displaySymbol}:${timeframe}:${lang}`}
                   lang={lang}
                   symbol={displaySymbol}
                   timeframe={timeframe}
@@ -810,10 +1077,12 @@ export function PortalApp() {
                   lang={lang}
                   symbol={displaySymbol}
                   timeframe={timeframe}
-                  feedLabel={feedLabel}
+                  datasetId={marketData.datasetId}
+                  loading={marketData.loading}
+                  feedLabel={marketData.feedLabel}
                   candles={displayCandles}
                   analysis={effectiveAnalysis}
-                  activePosition={activePosition}
+                  activePosition={isMarketSynced ? activePosition : null}
                   chartMode="lolia"
                   wsConnected={wsConnected}
                   onSelectTimeframe={setTimeframe}

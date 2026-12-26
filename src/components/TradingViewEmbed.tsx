@@ -50,6 +50,7 @@ export function TradingViewEmbed({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    let cancelled = false;
     el.innerHTML = '';
 
     const widgetHost = document.createElement('div');
@@ -81,8 +82,11 @@ export function TradingViewEmbed({
       support_host: 'https://www.tradingview.com',
     });
 
-    el.appendChild(script);
+    if (!cancelled) {
+      el.appendChild(script);
+    }
     return () => {
+      cancelled = true;
       el.innerHTML = '';
     };
   }, [tvSymbol, tvInterval, locale]);

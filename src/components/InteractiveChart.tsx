@@ -48,6 +48,10 @@ import {
 } from 'lucide-react';
 import { BRAND, type Lang } from '@/config/brand';
 import {
+  isValidLiveTick,
+  sanitizeCandles,
+} from '@/lib/chart/chartState';
+import {
   easeOutCubic,
   formatCandleCountdown,
   toHeikinAshi,
@@ -61,13 +65,15 @@ export type ChartMode = 'lolia' | 'tv' | 'replay';
 type ChartStyle = 'candles' | 'ha' | 'area';
 
 export interface InteractiveChartHandle {
-  pushLiveTick: (rawCandle: Candle) => void;
+  pushLiveTick: (tickSymbol: SymbolId, rawCandle: Candle) => void;
 }
 
 interface InteractiveChartProps {
   lang: Lang;
   symbol: SymbolId;
   timeframe: Timeframe;
+  datasetId: number;
+  loading?: boolean;
   feedLabel: string;
   candles: Candle[];
   analysis: SmcAnalysisResult;
@@ -142,6 +148,8 @@ export const InteractiveChart = forwardRef<
     lang,
     symbol,
     timeframe,
+    datasetId,
+    loading = false,
     feedLabel,
     candles,
     analysis,
@@ -176,6 +184,10 @@ export const InteractiveChart = forwardRef<
   const primitiveRef = useRef<SmcOverlayPrimitive | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
   const customLinesRef = useRef<IPriceLine[]>([]);
+  const customLinePricesRef = useRef<Record<SymbolId, number[]>>({
+    XAUUSD: [],
+    BTCUSDT: [],
+  });
 
   // Zero-re-render DOM refs for OHLCV HUD
   const hudOpenRef = useRef<HTMLSpanElement>(null);
@@ -185,7 +197,12 @@ export const InteractiveChart = forwardRef<
   const hudTimeRef = useRef<HTMLSpanElement>(null);
 
   // Smooth interpolation & overlay cache refs
-  const seriesKeyRef = useRef<string>('');
+  const activeSymbolRef = useRef<SymbolId>(symbol);
+  const candlesByTimeRef = useRef<Map<number, Candle>>(new Map());
+  const lastRenderedTimeRef = useRef<number | null>(null);
+  const lastDatasetKeyRef = useRef<string>('');
+  const lastCameraKeyRef = useRef<string>('');
+  const lastEmaDatasetKeyRef = useRef<string>('');
   const lastMarkersSigRef = useRef<string>('');
   const lastLinesSigRef = useRef<string>('');
   const targetBarRef = useRef<Candle | null>(null);
@@ -196,6 +213,8 @@ export const InteractiveChart = forwardRef<
   const chartStyleRef = useRef<ChartStyle>('candles');
   const hoveringRef = useRef(false);
   const drawModeRef = useRef(false);
+
+  activeSymbolRef.current = symbol;
 
   const [chartStyle, setChartStyle] = useState<ChartStyle>('candles');
   const [showTrend, setShowTrend] = useState(true);
@@ -228,6 +247,45 @@ export const InteractiveChart = forwardRef<
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
+  const clearHudDom = () => {
+    if (hudOpenRef.current) hudOpenRef.current.textContent = '—';
+    if (hudHighRef.current) hudHighRef.current.textContent = '—';
+    if (hudLowRef.current) hudLowRef.current.textContent = '—';
+    if (hudCloseRef.current) {
+      hudCloseRef.current.textContent = '—';
+      hudCloseRef.current.style.color = '#F5B82E';
+    }
+    if (hudTimeRef.current) hudTimeRef.current.textContent = '';
+  };
+
+  const syncCustomLinesForSymbol = (sym: SymbolId) => {
+    const series = candleSeriesRef.current;
+    if (!series) return;
+    for (const line of customLinesRef.current) {
+      try {
+        series.removePriceLine(line);
+      } catch {
+        // Ignore stale handle
+      }
+    }
+    customLinesRef.current = [];
+    const prices = customLinePricesRef.current[sym] ?? [];
+    for (const price of prices) {
+      if (!Number.isFinite(price)) continue;
+      customLinesRef.current.push(
+        series.createPriceLine({
+          price,
+          color: '#ffd059',
+          lineWidth: 1,
+          lineStyle: LineStyle.LargeDashed,
+          axisLabelVisible: true,
+          title: 'S/R',
+        }),
+      );
+    }
+    setCustomLineCount(prices.length);
+  };
+
   const writeHudDom = (bar: Candle | null) => {
     if (!bar) return;
     if (hudOpenRef.current) hudOpenRef.current.textContent = fmtPrice(bar.open);
@@ -244,7 +302,8 @@ export const InteractiveChart = forwardRef<
   };
 
   // Single 60 FPS lerp step gliding live candle smoothly to target price
-  const scheduleLerp = () => {
+  const scheduleLerpRef = useRef<() => void>(() => {});
+  scheduleLerpRef.current = () => {
     if (lerpRafRef.current !== null) return;
 
     const tick = () => {
@@ -254,6 +313,14 @@ export const InteractiveChart = forwardRef<
       const volumeSeries = volumeSeriesRef.current;
 
       if (!target || !candleSeries || !areaSeries || !volumeSeries) {
+        lerpRafRef.current = null;
+        return;
+      }
+
+      if (
+        lastRenderedTimeRef.current !== null &&
+        target.time < lastRenderedTimeRef.current
+      ) {
         lerpRafRef.current = null;
         return;
       }
@@ -282,33 +349,40 @@ export const InteractiveChart = forwardRef<
         };
       }
 
-      displayBarRef.current = cur;
-
       const style = chartStyleRef.current;
       const renderBar =
         style === 'ha' ? toNextHeikinAshi(prevHaBarRef.current, cur) : cur;
 
-      candleSeries.update({
-        time: renderBar.time as UTCTimestamp,
-        open: renderBar.open,
-        high: renderBar.high,
-        low: renderBar.low,
-        close: renderBar.close,
-      });
+      try {
+        candleSeries.update({
+          time: renderBar.time as UTCTimestamp,
+          open: renderBar.open,
+          high: renderBar.high,
+          low: renderBar.low,
+          close: renderBar.close,
+        });
 
-      areaSeries.update({
-        time: cur.time as UTCTimestamp,
-        value: cur.close,
-      });
+        areaSeries.update({
+          time: cur.time as UTCTimestamp,
+          value: cur.close,
+        });
 
-      volumeSeries.update({
-        time: cur.time as UTCTimestamp,
-        value: cur.volume,
-        color:
-          cur.close >= cur.open
-            ? 'rgba(245, 184, 46, 0.28)'
-            : 'rgba(161, 161, 170, 0.20)',
-      });
+        volumeSeries.update({
+          time: cur.time as UTCTimestamp,
+          value: cur.volume,
+          color:
+            cur.close >= cur.open
+              ? 'rgba(245, 184, 46, 0.28)'
+              : 'rgba(161, 161, 170, 0.20)',
+        });
+      } catch {
+        lerpRafRef.current = null;
+        return;
+      }
+
+      displayBarRef.current = cur;
+      candlesByTimeRef.current.set(cur.time, cur);
+      lastRenderedTimeRef.current = cur.time;
 
       if (!hoveringRef.current) {
         writeHudDom(cur);
@@ -325,12 +399,26 @@ export const InteractiveChart = forwardRef<
     lerpRafRef.current = window.requestAnimationFrame(tick);
   };
 
-  useImperativeHandle(ref, () => ({
-    pushLiveTick(rawCandle: Candle) {
-      targetBarRef.current = rawCandle;
-      scheduleLerp();
-    },
-  }));
+  useImperativeHandle(
+    ref,
+    () => ({
+      pushLiveTick(tickSymbol: SymbolId, rawCandle: Candle) {
+        if (
+          !isValidLiveTick({
+            tickSymbol,
+            activeSymbol: activeSymbolRef.current,
+            tick: rawCandle,
+            lastRenderedTime: lastRenderedTimeRef.current,
+          })
+        ) {
+          return;
+        }
+        targetBarRef.current = rawCandle;
+        scheduleLerpRef.current();
+      },
+    }),
+    [],
+  );
 
   // Mount Lightweight Charts v5 with kinetic scroll & autoSize
   useEffect(() => {
@@ -468,6 +556,12 @@ export const InteractiveChart = forwardRef<
         writeHudDom(displayBarRef.current ?? targetBarRef.current);
         return;
       }
+      const rawBar = candlesByTimeRef.current.get(param.time);
+      if (rawBar) {
+        hoveringRef.current = true;
+        writeHudDom(rawBar);
+        return;
+      }
       const bar = param.seriesData.get(candleSeries) as
         | CandlestickData<Time>
         | undefined;
@@ -484,11 +578,16 @@ export const InteractiveChart = forwardRef<
       }
     });
 
-    // Click-to-place horizontal support/resistance line when draw mode active
+    // Click-to-place horizontal support/resistance line (scoped per symbol)
     chart.subscribeClick((param) => {
       if (!drawModeRef.current || !param.point) return;
       const price = candleSeries.coordinateToPrice(param.point.y);
-      if (price === null) return;
+      if (price === null || !Number.isFinite(price)) return;
+      const sym = activeSymbolRef.current;
+      customLinePricesRef.current[sym] = [
+        ...(customLinePricesRef.current[sym] ?? []),
+        price,
+      ];
       const line = candleSeries.createPriceLine({
         price,
         color: '#ffd059',
@@ -498,7 +597,7 @@ export const InteractiveChart = forwardRef<
         title: 'S/R',
       });
       customLinesRef.current.push(line);
-      setCustomLineCount(customLinesRef.current.length);
+      setCustomLineCount(customLinePricesRef.current[sym].length);
       setDrawMode(false);
     });
 
@@ -514,6 +613,8 @@ export const InteractiveChart = forwardRef<
     return () => {
       if (lerpRafRef.current !== null) cancelAnimationFrame(lerpRafRef.current);
       if (camRafRef.current !== null) cancelAnimationFrame(camRafRef.current);
+      lerpRafRef.current = null;
+      camRafRef.current = null;
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -523,40 +624,132 @@ export const InteractiveChart = forwardRef<
       ema50Ref.current = null;
       markersRef.current = null;
       primitiveRef.current = null;
-      seriesKeyRef.current = '';
+      priceLinesRef.current = [];
+      customLinesRef.current = [];
+      lastRenderedTimeRef.current = null;
+      lastDatasetKeyRef.current = '';
+      lastCameraKeyRef.current = '';
+      lastEmaDatasetKeyRef.current = '';
       lastMarkersSigRef.current = '';
       lastLinesSigRef.current = '';
     };
   }, []);
 
-  // Toggle series visibility cleanly when switching Candles / HA / Area / VOL
+  // Keep candleSeries ALWAYS visible so overlays, price lines, crosshair & click-to-draw work in Area mode too
   useEffect(() => {
-    candleSeriesRef.current?.applyOptions({
-      visible: chartStyle !== 'area',
-    });
+    const isArea = chartStyle === 'area';
+    candleSeriesRef.current?.applyOptions(
+      isArea
+        ? {
+            visible: true,
+            upColor: 'rgba(0,0,0,0)',
+            downColor: 'rgba(0,0,0,0)',
+            wickUpColor: 'rgba(0,0,0,0)',
+            wickDownColor: 'rgba(0,0,0,0)',
+            borderVisible: false,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+          }
+        : {
+            visible: true,
+            upColor: '#F5B82E',
+            downColor: '#E4E4E7',
+            wickUpColor: '#F5B82E',
+            wickDownColor: '#E4E4E7',
+            borderVisible: false,
+            priceLineVisible: true,
+            lastValueVisible: true,
+            priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
+          },
+    );
     areaSeriesRef.current?.applyOptions({
-      visible: chartStyle === 'area',
+      visible: isArea,
+      priceLineVisible: isArea,
+      lastValueVisible: isArea,
+      priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
     });
     volumeSeriesRef.current?.applyOptions({
       visible: showVol,
     });
-  }, [chartStyle, showVol]);
+  }, [chartStyle, showVol, symbol]);
 
-  // Populate initial/switched dataset cleanly without clobbering user zoom on live ticks
+  // Populate initial/switched dataset cleanly keyed by explicit datasetId
   useEffect(() => {
     const candleSeries = candleSeriesRef.current;
     const areaSeries = areaSeriesRef.current;
     const volumeSeries = volumeSeriesRef.current;
     const chart = chartRef.current;
-    if (!candleSeries || !areaSeries || !volumeSeries || !chart || candles.length === 0) {
+    if (!candleSeries || !areaSeries || !volumeSeries || !chart) return;
+
+    if (candles.length === 0) {
+      if (lerpRafRef.current !== null) {
+        cancelAnimationFrame(lerpRafRef.current);
+        lerpRafRef.current = null;
+      }
+      if (camRafRef.current !== null) {
+        cancelAnimationFrame(camRafRef.current);
+        camRafRef.current = null;
+      }
+      displayBarRef.current = null;
+      targetBarRef.current = null;
+      prevHaBarRef.current = null;
+      candlesByTimeRef.current.clear();
+      lastRenderedTimeRef.current = null;
+      lastDatasetKeyRef.current = '';
+      lastCameraKeyRef.current = '';
+      lastEmaDatasetKeyRef.current = '';
+      lastMarkersSigRef.current = '';
+      lastLinesSigRef.current = '';
+      candleSeries.setData([]);
+      areaSeries.setData([]);
+      volumeSeries.setData([]);
+      ema20Ref.current?.setData([]);
+      ema50Ref.current?.setData([]);
+      markersRef.current?.setMarkers([]);
+      for (const line of priceLinesRef.current) {
+        try {
+          candleSeries.removePriceLine(line);
+        } catch {
+          // Ignore
+        }
+      }
+      priceLinesRef.current = [];
+      for (const line of customLinesRef.current) {
+        try {
+          candleSeries.removePriceLine(line);
+        } catch {
+          // Ignore
+        }
+      }
+      customLinesRef.current = [];
+      clearHudDom();
       return;
     }
 
-    const key = `${symbol}:${timeframe}:${chartMode}:${replaySource}:${chartStyle}:${candles[0].time}`;
-    const isFullReset = key !== seriesKeyRef.current || candles.length <= 45;
+    const cleanCandles = sanitizeCandles(candles);
+    if (cleanCandles.length === 0) return;
+
+    const map = new Map<number, Candle>();
+    for (const c of cleanCandles) map.set(c.time, c);
+    candlesByTimeRef.current = map;
+
+    const datasetKey = `${datasetId}:${symbol}:${timeframe}:${chartMode}:${replaySource}:${chartStyle}`;
+    const cameraKey = `${datasetId}:${symbol}:${timeframe}:${chartMode}:${replaySource}`;
+    const isFullReset = datasetKey !== lastDatasetKeyRef.current || isReplay;
 
     if (isFullReset) {
-      const renderBars = chartStyle === 'ha' ? toHeikinAshi(candles) : candles;
+      if (lerpRafRef.current !== null) {
+        cancelAnimationFrame(lerpRafRef.current);
+        lerpRafRef.current = null;
+      }
+      if (camRafRef.current !== null) {
+        cancelAnimationFrame(camRafRef.current);
+        camRafRef.current = null;
+      }
+
+      const renderBars =
+        chartStyle === 'ha' ? toHeikinAshi(cleanCandles) : cleanCandles;
       prevHaBarRef.current =
         chartStyle === 'ha' && renderBars.length >= 2
           ? renderBars[renderBars.length - 2]
@@ -571,13 +764,13 @@ export const InteractiveChart = forwardRef<
       }));
       candleSeries.setData(cData);
 
-      const aData: AreaData<Time>[] = candles.map((c) => ({
+      const aData: AreaData<Time>[] = cleanCandles.map((c) => ({
         time: c.time as UTCTimestamp,
         value: c.close,
       }));
       areaSeries.setData(aData);
 
-      const vData: HistogramData<Time>[] = candles.map((c) => ({
+      const vData: HistogramData<Time>[] = cleanCandles.map((c) => ({
         time: c.time as UTCTimestamp,
         value: c.volume,
         color:
@@ -587,56 +780,95 @@ export const InteractiveChart = forwardRef<
       }));
       volumeSeries.setData(vData);
 
-      const lastRaw = candles[candles.length - 1];
+      const lastRaw = cleanCandles[cleanCandles.length - 1];
+      lastRenderedTimeRef.current = lastRaw.time;
       targetBarRef.current = lastRaw;
       displayBarRef.current = { ...lastRaw };
       writeHudDom(lastRaw);
 
-      const prevKeyBase = seriesKeyRef.current.split(':').slice(0, 4).join(':');
-      const nextKeyBase = key.split(':').slice(0, 4).join(':');
-      seriesKeyRef.current = key;
+      lastMarkersSigRef.current = '';
+      lastLinesSigRef.current = '';
+      lastEmaDatasetKeyRef.current = '';
+      syncCustomLinesForSymbol(symbol);
 
-      if (prevKeyBase !== nextKeyBase || candles.length <= 45) {
+      if (cameraKey !== lastCameraKeyRef.current) {
+        chart.priceScale('right').applyOptions({ autoScale: true });
         if (isReplay) {
           chart.timeScale().fitContent();
         } else {
-          const len = candles.length;
+          const len = cleanCandles.length;
           chart.timeScale().setVisibleLogicalRange({
             from: Math.max(0, len - 78),
             to: len + 10,
           });
         }
+        lastCameraKeyRef.current = cameraKey;
       }
+
+      lastDatasetKeyRef.current = datasetKey;
     } else {
       // Incremental sync from React state without resetting zoom
-      const last = candles[candles.length - 1];
-      targetBarRef.current = last;
-      scheduleLerp();
+      const last = cleanCandles[cleanCandles.length - 1];
+      if (
+        isValidLiveTick({
+          tickSymbol: symbol,
+          activeSymbol: activeSymbolRef.current,
+          tick: last,
+          lastRenderedTime: lastRenderedTimeRef.current,
+        })
+      ) {
+        targetBarRef.current = last;
+        scheduleLerpRef.current();
+      }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candles, symbol, timeframe, chartMode, replaySource, chartStyle, isReplay]);
+  }, [candles, datasetId, symbol, timeframe, chartMode, replaySource, chartStyle, isReplay]);
 
-  // Update EMA 20 / 50 overlays
+  // Update EMA 20 / 50 overlays (incremental update on live ticks, full setData on reset)
   useEffect(() => {
     const e20 = ema20Ref.current;
     const e50 = ema50Ref.current;
     if (!e20 || !e50) return;
-    if (!showEma) {
+
+    const emaKey = `${datasetId}:${symbol}:${timeframe}:${chartMode}:${replaySource}:${showEma ? 1 : 0}`;
+    if (!showEma || candles.length === 0) {
       e20.setData([]);
       e50.setData([]);
+      lastEmaDatasetKeyRef.current = emaKey;
       return;
     }
-    const d20: LineData<Time>[] = analysis.ema20.map((p) => ({
-      time: p.time as UTCTimestamp,
-      value: p.value,
-    }));
-    const d50: LineData<Time>[] = analysis.ema50.map((p) => ({
-      time: p.time as UTCTimestamp,
-      value: p.value,
-    }));
-    e20.setData(d20);
-    e50.setData(d50);
-  }, [analysis.ema20, analysis.ema50, showEma]);
+
+    const sortDedup = (pts: { time: number; value: number }[]): LineData<Time>[] => {
+      const m = new Map<number, number>();
+      for (const p of pts) {
+        if (Number.isFinite(p.time) && Number.isFinite(p.value) && p.time > 0) {
+          m.set(p.time, p.value);
+        }
+      }
+      return Array.from(m.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([t, v]) => ({ time: t as UTCTimestamp, value: v }));
+    };
+
+    const d20 = sortDedup(analysis.ema20);
+    const d50 = sortDedup(analysis.ema50);
+
+    if (emaKey !== lastEmaDatasetKeyRef.current || isReplay) {
+      e20.setData(d20);
+      e50.setData(d50);
+      lastEmaDatasetKeyRef.current = emaKey;
+      return;
+    }
+
+    try {
+      const last20 = d20[d20.length - 1];
+      const last50 = d50[d50.length - 1];
+      if (last20) e20.update(last20);
+      if (last50) e50.update(last50);
+    } catch {
+      e20.setData(d20);
+      e50.setData(d50);
+    }
+  }, [analysis.ema20, analysis.ema50, showEma, datasetId, symbol, timeframe, chartMode, replaySource, isReplay, candles.length]);
 
   // Update SMC markers ONLY when their signature changes (zero flicker)
   useEffect(() => {
@@ -644,9 +876,10 @@ export const InteractiveChart = forwardRef<
     if (!plugin) return;
 
     if (!showMarkers || candles.length === 0) {
-      if (lastMarkersSigRef.current !== 'empty') {
+      const emptySig = `${datasetId}:${symbol}:empty`;
+      if (lastMarkersSigRef.current !== emptySig) {
         plugin.setMarkers([]);
-        lastMarkersSigRef.current = 'empty';
+        lastMarkersSigRef.current = emptySig;
       }
       return;
     }
@@ -655,6 +888,8 @@ export const InteractiveChart = forwardRef<
     const dp = analysis.structure.doublePattern;
     const brkIdx = showTrend ? analysis.structure.trendline?.breakIndex ?? null : null;
     const sig = JSON.stringify({
+      id: datasetId,
+      sym: symbol,
       b: breaks.map((x) => `${x.type}:${x.breakIndex}`),
       d: dp ? `${dp.type}:${dp.firstIndex}:${dp.secondIndex}` : null,
       t: brkIdx,
@@ -710,12 +945,25 @@ export const InteractiveChart = forwardRef<
     }
     markers.sort((a, b) => Number(a.time) - Number(b.time));
     plugin.setMarkers(markers);
-  }, [analysis.structure, candles, showMarkers, showTrend]);
+  }, [analysis.structure, candles, datasetId, symbol, showMarkers, showTrend]);
 
   // Update Price Lines ONLY when values change (zero flicker on ticks)
   useEffect(() => {
     const series = candleSeriesRef.current;
     if (!series) return;
+
+    if (candles.length === 0) {
+      for (const line of priceLinesRef.current) {
+        try {
+          series.removePriceLine(line);
+        } catch {
+          // Ignore
+        }
+      }
+      priceLinesRef.current = [];
+      lastLinesSigRef.current = `${datasetId}:${symbol}:empty`;
+      return;
+    }
 
     const levels = activePosition
       ? {
@@ -727,6 +975,8 @@ export const InteractiveChart = forwardRef<
       : analysis.setup;
 
     const sig = JSON.stringify({
+      id: datasetId,
+      sym: symbol,
       showLevels,
       showAsian,
       levels,
@@ -737,7 +987,11 @@ export const InteractiveChart = forwardRef<
     lastLinesSigRef.current = sig;
 
     for (const line of priceLinesRef.current) {
-      series.removePriceLine(line);
+      try {
+        series.removePriceLine(line);
+      } catch {
+        // Ignore
+      }
     }
     priceLinesRef.current = [];
 
@@ -801,6 +1055,9 @@ export const InteractiveChart = forwardRef<
     }
     priceLinesRef.current = created;
   }, [
+    candles.length,
+    datasetId,
+    symbol,
     analysis.setup,
     analysis.session.asianHigh,
     analysis.session.asianLow,
@@ -814,6 +1071,7 @@ export const InteractiveChart = forwardRef<
     const primitive = primitiveRef.current;
     if (!primitive) return;
 
+    const cleanCandles = sanitizeCandles(candles);
     const levels = activePosition
       ? {
           side: activePosition.side,
@@ -825,7 +1083,7 @@ export const InteractiveChart = forwardRef<
       : analysis.setup;
 
     primitive.updateData({
-      candles,
+      candles: cleanCandles,
       fvgs: analysis.structure.fvgs,
       trendline: analysis.structure.trendline,
       levels,
@@ -883,11 +1141,13 @@ export const InteractiveChart = forwardRef<
 
   const smoothFitAll = () => {
     if (candles.length === 0) return;
+    chartRef.current?.priceScale('right').applyOptions({ autoScale: true });
     animateLogicalRange(-2, candles.length + 10);
   };
 
   const smoothFollowLive = () => {
     if (candles.length === 0) return;
+    chartRef.current?.priceScale('right').applyOptions({ autoScale: true });
     const ts = chartRef.current?.timeScale();
     const r = ts?.getVisibleLogicalRange();
     const span = r ? Math.max(30, r.to - r.from) : 85;
@@ -896,9 +1156,15 @@ export const InteractiveChart = forwardRef<
 
   const clearCustomLines = () => {
     const series = candleSeriesRef.current;
-    if (!series) return;
-    for (const line of customLinesRef.current) {
-      series.removePriceLine(line);
+    customLinePricesRef.current[activeSymbolRef.current] = [];
+    if (series) {
+      for (const line of customLinesRef.current) {
+        try {
+          series.removePriceLine(line);
+        } catch {
+          // Ignore
+        }
+      }
     }
     customLinesRef.current = [];
     setCustomLineCount(0);
@@ -1142,6 +1408,18 @@ export const InteractiveChart = forwardRef<
             <span className="rounded-full border border-[#F5B82E] bg-[#0a0a0c]/95 px-3 py-1 text-[11px] font-bold text-[#F5B82E]">
               {isAr ? 'انقر على الشارت لوضع خط دعم/مقاومة أفقي' : 'Click anywhere on chart to place H-Line'}
             </span>
+          </div>
+        )}
+        {loading && candles.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#070709]/80 backdrop-blur-[2px]">
+            <div className="flex items-center gap-2.5 rounded-full border border-[#F5B82E]/40 bg-[#0d0d10]/95 px-4 py-2 text-xs font-semibold text-[#F5B82E] shadow-[0_0_24px_rgba(245,184,46,0.12)]">
+              <span className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-[#F5B82E] border-t-transparent" />
+              <span>
+                {isAr
+                  ? `جاري تحميل بيانات ${symbol}...`
+                  : `Loading ${symbol} live feed...`}
+              </span>
+            </div>
           </div>
         )}
         <div

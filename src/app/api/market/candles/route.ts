@@ -27,11 +27,12 @@ export async function GET(request: Request) {
   }
 
   try {
-    const data = await getMarketCandles(
+    const rawData = await getMarketCandles(
       parsed.data.symbol,
       parsed.data.timeframe,
       parsed.data.limit,
     );
+    const responsePayload = { ...rawData };
 
     if (parsed.data.includeHtf === '1') {
       const htfTf: '1h' | '4h' =
@@ -40,13 +41,13 @@ export async function GET(request: Request) {
           : '1h';
       try {
         const htfFeed = await getMarketCandles(parsed.data.symbol, htfTf, 80);
-        data.htfBias = computeHtfBias(htfFeed.candles, htfTf);
+        responsePayload.htfBias = computeHtfBias(htfFeed.candles, htfTf);
       } catch {
-        data.htfBias = null;
+        responsePayload.htfBias = null;
       }
     }
 
-    return NextResponse.json(data, {
+    return NextResponse.json(responsePayload, {
       headers: {
         'Cache-Control': 'no-store',
       },

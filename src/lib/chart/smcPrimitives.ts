@@ -3,6 +3,7 @@ import type {
   ISeriesPrimitive,
   IPrimitivePaneRenderer,
   IPrimitivePaneView,
+  Logical,
   SeriesAttachedParameter,
   Time,
   UTCTimestamp,
@@ -42,6 +43,19 @@ function roundRectPath(
   ctx.closePath();
 }
 
+function indexToX(
+  timeScale: ReturnType<SeriesAttachedParameter<Time>['chart']['timeScale']>,
+  candles: Candle[],
+  index: number,
+): number | null {
+  const logicalX = timeScale.logicalToCoordinate(index as Logical);
+  if (logicalX !== null && Number.isFinite(logicalX)) return logicalX;
+  const c = candles[index];
+  if (!c) return null;
+  const tX = timeScale.timeToCoordinate(c.time as UTCTimestamp);
+  return tX !== null && Number.isFinite(tX) ? tX : null;
+}
+
 class SmcOverlayRenderer implements IPrimitivePaneRenderer {
   constructor(private readonly source: SmcOverlayPrimitive) {}
 
@@ -67,6 +81,8 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
         const hpr = horizontalPixelRatio;
         const vpr = verticalPixelRatio;
         const rightEdge = bitmapSize.width;
+        const bottomEdge = bitmapSize.height;
+        if (rightEdge <= 0 || bottomEdge <= 0) return;
 
         ctx.save();
 
@@ -75,31 +91,39 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
           const yEntry = series.priceToCoordinate(data.levels.entry);
           const yTp2 = series.priceToCoordinate(data.levels.tp2);
           const ySl = series.priceToCoordinate(data.levels.stopLoss);
-          if (yEntry !== null && yTp2 !== null && ySl !== null) {
+          if (
+            yEntry !== null &&
+            yTp2 !== null &&
+            ySl !== null &&
+            Number.isFinite(yEntry) &&
+            Number.isFinite(yTp2) &&
+            Number.isFinite(ySl)
+          ) {
             const anchorIdx = Math.max(0, data.candles.length - 16);
-            const anchorTime = data.candles[anchorIdx].time as UTCTimestamp;
-            const rawX = timeScale.timeToCoordinate(anchorTime);
+            const rawX = indexToX(timeScale, data.candles, anchorIdx);
             const startX =
               rawX !== null
-                ? Math.max(0, rawX * hpr)
+                ? Math.max(0, Math.min(rightEdge - 40 * hpr, rawX * hpr))
                 : Math.max(0, rightEdge * 0.65);
-            const boxW = Math.max(40 * hpr, rightEdge - startX);
+            const boxW = Math.max(2, rightEdge - startX);
 
-            const profitTop = Math.min(yEntry, yTp2) * vpr;
-            const profitH = Math.max(Math.abs(yTp2 - yEntry) * vpr, 2);
-            const pGrad = ctx.createLinearGradient(startX, 0, rightEdge, 0);
-            pGrad.addColorStop(0, 'rgba(16, 185, 129, 0.03)');
-            pGrad.addColorStop(1, 'rgba(16, 185, 129, 0.13)');
-            ctx.fillStyle = pGrad;
-            ctx.fillRect(startX, profitTop, boxW, profitH);
+            if (startX < rightEdge && boxW > 0) {
+              const profitTop = Math.min(yEntry, yTp2) * vpr;
+              const profitH = Math.max(Math.abs(yTp2 - yEntry) * vpr, 2);
+              const pGrad = ctx.createLinearGradient(startX, 0, rightEdge, 0);
+              pGrad.addColorStop(0, 'rgba(16, 185, 129, 0.03)');
+              pGrad.addColorStop(1, 'rgba(16, 185, 129, 0.13)');
+              ctx.fillStyle = pGrad;
+              ctx.fillRect(startX, profitTop, boxW, profitH);
 
-            const lossTop = Math.min(yEntry, ySl) * vpr;
-            const lossH = Math.max(Math.abs(ySl - yEntry) * vpr, 2);
-            const lGrad = ctx.createLinearGradient(startX, 0, rightEdge, 0);
-            lGrad.addColorStop(0, 'rgba(239, 68, 68, 0.03)');
-            lGrad.addColorStop(1, 'rgba(239, 68, 68, 0.13)');
-            ctx.fillStyle = lGrad;
-            ctx.fillRect(startX, lossTop, boxW, lossH);
+              const lossTop = Math.min(yEntry, ySl) * vpr;
+              const lossH = Math.max(Math.abs(ySl - yEntry) * vpr, 2);
+              const lGrad = ctx.createLinearGradient(startX, 0, rightEdge, 0);
+              lGrad.addColorStop(0, 'rgba(239, 68, 68, 0.03)');
+              lGrad.addColorStop(1, 'rgba(239, 68, 68, 0.13)');
+              ctx.fillStyle = lGrad;
+              ctx.fillRect(startX, lossTop, boxW, lossH);
+            }
           }
         }
 
@@ -107,19 +131,26 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
         if (data.showFvg) {
           const activeFvgs = data.fvgs.filter((f) => !f.mitigated).slice(-3);
           for (const fvg of activeFvgs) {
-            const startCandle = data.candles[fvg.startIndex];
-            if (!startCandle) continue;
-            const xCoord = timeScale.timeToCoordinate(
-              startCandle.time as UTCTimestamp,
-            );
+            const rawX = indexToX(timeScale, data.candles, fvg.startIndex);
             const yTop = series.priceToCoordinate(fvg.top);
             const yBot = series.priceToCoordinate(fvg.bottom);
-            if (xCoord === null || yTop === null || yBot === null) continue;
+            if (
+              rawX === null ||
+              yTop === null ||
+              yBot === null ||
+              !Number.isFinite(yTop) ||
+              !Number.isFinite(yBot)
+            ) {
+              continue;
+            }
+            if (rawX * hpr >= rightEdge) continue;
 
-            const x = xCoord * hpr;
+            const x = Math.max(0, rawX * hpr);
+            const wPx = Math.max(2, rightEdge - x);
+            if (wPx <= 0 || x >= rightEdge) continue;
+
             const topPx = Math.min(yTop, yBot) * vpr;
             const hPx = Math.max(Math.abs(yBot - yTop) * vpr, 5 * vpr);
-            const wPx = Math.max(34 * hpr, rightEdge - x);
             const isBull = fvg.type === 'BULLISH';
 
             const fGrad = ctx.createLinearGradient(x, 0, rightEdge, 0);
@@ -152,7 +183,10 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
               4 * hpr,
               Math.min(rightEdge - badgeW - 6 * hpr, x + 6 * hpr),
             );
-            const badgeY = Math.max(4 * vpr, topPx + 3 * vpr);
+            const badgeY = Math.max(
+              4 * vpr,
+              Math.min(bottomEdge - badgeH - 4 * vpr, topPx + 3 * vpr),
+            );
 
             roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 4 * vpr);
             ctx.fillStyle = isBull
@@ -186,15 +220,23 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
               data.candles.length - 1,
               tl.breakIndex !== null ? tl.breakIndex + 4 : tl.endIndex + 8,
             );
-            const cExt = data.candles[extIdx];
             const pExt = tl.startPrice + slope * (extIdx - tl.startIndex);
 
-            const x1 = timeScale.timeToCoordinate(c1.time as UTCTimestamp);
+            const x1 = indexToX(timeScale, data.candles, tl.startIndex);
             const y1 = series.priceToCoordinate(tl.startPrice);
-            const x2 = timeScale.timeToCoordinate(cExt.time as UTCTimestamp);
+            const x2 = indexToX(timeScale, data.candles, extIdx);
             const y2 = series.priceToCoordinate(pExt);
 
-            if (x1 !== null && y1 !== null && x2 !== null && y2 !== null) {
+            if (
+              x1 !== null &&
+              y1 !== null &&
+              x2 !== null &&
+              y2 !== null &&
+              Number.isFinite(x1) &&
+              Number.isFinite(y1) &&
+              Number.isFinite(x2) &&
+              Number.isFinite(y2)
+            ) {
               ctx.beginPath();
               ctx.strokeStyle = 'rgba(96, 165, 250, 0.9)';
               ctx.lineWidth = Math.max(1.8 * hpr, 1.5);
