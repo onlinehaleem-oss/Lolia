@@ -68,11 +68,6 @@ export function PortalApp() {
         : 'LOLIA — Live AI Gold & Bitcoin SMC Radar';
   }, [lang]);
 
-  // Load saved positions once on client
-  useEffect(() => {
-    setPositions(loadSavedPositions());
-  }, []);
-
   // Persist positions locally whenever changed
   const persistPositions = useCallback(
     (next: Partial<Record<SymbolId, ActivePosition>>) => {
@@ -85,6 +80,53 @@ export function PortalApp() {
     },
     [],
   );
+
+  // Load saved positions locally first, then hydrate open rows from Supabase if present
+  useEffect(() => {
+    const local = loadSavedPositions();
+    setPositions(local);
+
+    void fetch('/api/positions')
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          body: {
+            persisted?: boolean;
+            positions?: Array<{
+              id: number | string;
+              symbol: SymbolId;
+              timeframe: Timeframe;
+              side: 'BUY' | 'SELL';
+              entry_price: number | string;
+              stop_loss: number | string;
+              tp1: number | string;
+              tp2: number | string;
+              opened_at: string;
+            }>;
+          } | null,
+        ) => {
+          if (!body?.persisted || !body.positions?.length) return;
+          const merged: Partial<Record<SymbolId, ActivePosition>> = { ...local };
+          for (const row of body.positions) {
+            if (!merged[row.symbol]) {
+              merged[row.symbol] = {
+                id: String(row.id),
+                symbol: row.symbol,
+                timeframe: row.timeframe,
+                side: row.side,
+                entryPrice: Number(row.entry_price),
+                stopLoss: Number(row.stop_loss),
+                tp1: Number(row.tp1),
+                tp2: Number(row.tp2),
+                openedAt: new Date(row.opened_at).getTime(),
+              };
+            }
+          }
+          persistPositions(merged);
+        },
+      )
+      .catch(() => {});
+  }, [persistPositions]);
 
   // Fetch initial candles for active symbol + secondary ticker price
   useEffect(() => {
@@ -359,14 +401,43 @@ export function PortalApp() {
         tp1: src.tp1,
         tp2: src.tp2,
       }),
-    }).catch(() => {});
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body: { persisted?: boolean; position?: { id: number | string } } | null) => {
+        if (body?.persisted && body.position?.id !== undefined) {
+          persistPositions({
+            ...next,
+            [symbol]: { ...pos, id: String(body.position.id) },
+          });
+        }
+      })
+      .catch(() => {});
   };
 
   const handleCloseTrade = () => {
+    const existing = positions[symbol];
     const next = { ...positions };
     delete next[symbol];
     persistPositions(next);
     setAiOverride(null);
+
+    if (existing && /^\d+$/.test(existing.id)) {
+      const currentPrice = tickers[symbol]?.price;
+      void fetch('/api/positions', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: Number(existing.id),
+          status: 'CLOSED_MANUAL',
+          exitPrice: currentPrice && currentPrice > 0 ? currentPrice : undefined,
+        }),
+      }).catch(() => {});
+    }
+  };
+
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
+    window.location.assign('/login');
   };
 
   const displaySymbol: SymbolId =
@@ -435,6 +506,7 @@ export function PortalApp() {
         tickers={tickers}
         wsConnected={wsConnected}
         onOpenStatus={() => setStatusOpen(true)}
+        onLogout={() => void handleLogout()}
       />
 
       <main

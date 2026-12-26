@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { Activity, Globe, Play, Radio, ShieldCheck } from 'lucide-react';
+import { Activity, Globe, LogOut, Play, Radio, ShieldCheck } from 'lucide-react';
 import { BRAND, type Lang } from '@/config/brand';
 import type { SymbolId, Timeframe } from '@/lib/market/types';
 
@@ -27,6 +27,7 @@ interface HeaderBarProps {
   tickers: Record<SymbolId, AssetTicker | null>;
   wsConnected: boolean;
   onOpenStatus: () => void;
+  onLogout: () => void;
 }
 
 const TIMEFRAMES: Timeframe[] = ['1m', '5m', '15m', '1h', '4h'];
@@ -71,6 +72,7 @@ export function HeaderBar({
   tickers,
   wsConnected,
   onOpenStatus,
+  onLogout,
 }: HeaderBarProps) {
   const isAr = lang === 'ar';
   const progressPercent = mode === 'live' ? 100 : Math.round((activeStep / 7) * 100);
@@ -163,6 +165,20 @@ export function HeaderBar({
               >
                 <Globe className="h-3.5 w-3.5" />
                 <span>{isAr ? 'EN' : 'AR'}</span>
+              </button>
+
+              {/* Sign Out */}
+              <button
+                type="button"
+                onClick={onLogout}
+                className="flex items-center gap-1.5 rounded-lg border border-[#26262b] bg-[#0d0d0d] px-2.5 py-1.5 text-xs font-medium text-[#d4d4d8] transition hover:border-red-500/50 hover:text-red-300 cursor-pointer"
+                title={isAr ? 'تسجيل الخروج' : 'Sign Out'}
+                aria-label={isAr ? 'تسجيل الخروج' : 'Sign Out'}
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">
+                  {isAr ? 'خروج' : 'Sign Out'}
+                </span>
               </button>
             </div>
           </div>
