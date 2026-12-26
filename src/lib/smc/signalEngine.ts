@@ -1,0 +1,606 @@
+import type { Candle } from '@/lib/market/types';
+import { detectSmcStructure } from './detector';
+import type {
+  ActivePosition,
+  PlaybookStep,
+  PositionMetrics,
+  RecapItem,
+  SignalVerdict,
+  SmcAnalysisResult,
+  TradeSetup,
+} from './types';
+
+function roundPrice(value: number): number {
+  if (value >= 1000) return Number(value.toFixed(2));
+  if (value >= 10) return Number(value.toFixed(2));
+  return Number(value.toFixed(4));
+}
+
+function fmt(value: number): string {
+  return value.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+export function analyzeMarketSmc(
+  candles: Candle[],
+  activePosition?: ActivePosition | null,
+): SmcAnalysisResult {
+  const structure = detectSmcStructure(candles);
+  const lastCandle = candles[candles.length - 1];
+  const lastPrice = lastCandle ? lastCandle.close : 0;
+  const lastCandleTime = lastCandle ? lastCandle.time : 0;
+  const atr = structure.atr || 1;
+
+  const lastChoch = [...structure.breaks]
+    .reverse()
+    .find((b) => b.type === 'CHoCH');
+  const hasDoubleBottom = structure.doublePattern?.type === 'DOUBLE_BOTTOM';
+  const hasDoubleTop = structure.doublePattern?.type === 'DOUBLE_TOP';
+  const trendBroken = structure.trendline?.breakIndex !== null && structure.trendline?.breakIndex !== undefined;
+
+  // Determine preferred direction from CHoCH, double pattern, or bias
+  const direction: 'BUY' | 'SELL' =
+    hasDoubleBottom && (!hasDoubleTop || (lastChoch?.direction !== 'BEARISH'))
+      ? 'BUY'
+      : hasDoubleTop && (!hasDoubleBottom || (lastChoch?.direction !== 'BULLISH'))
+        ? 'SELL'
+        : lastChoch?.direction === 'BEARISH'
+          ? 'SELL'
+          : lastChoch?.direction === 'BULLISH'
+            ? 'BUY'
+            : structure.bias === 'BEARISH'
+              ? 'SELL'
+              : 'BUY';
+
+  const matchingFvg =
+    [...structure.fvgs]
+      .reverse()
+      .find(
+        (f) =>
+          !f.mitigated &&
+          f.type === (direction === 'BUY' ? 'BULLISH' : 'BEARISH'),
+      ) ?? null;
+
+  const fvgNearOrRetested = Boolean(
+    matchingFvg &&
+      ((matchingFvg.retestIndex !== null &&
+        candles.length - 1 - matchingFvg.retestIndex <= 8) ||
+        (lastPrice >= matchingFvg.bottom - atr * 0.45 &&
+          lastPrice <= matchingFvg.top + atr * 0.65)),
+  );
+
+  // Build candidate trade setup
+  let setup: TradeSetup | null = null;
+  if (candles.length >= 10) {
+    if (direction === 'BUY') {
+      const entry = roundPrice(matchingFvg ? matchingFvg.top : lastPrice);
+      const patternLow =
+        structure.doublePattern?.type === 'DOUBLE_BOTTOM'
+          ? structure.doublePattern.level
+          : Math.min(...candles.slice(-15).map((c) => c.low));
+      const rawSl = Math.min(patternLow - atr * 0.3, entry - atr * 0.8);
+      const stopLoss = roundPrice(rawSl);
+      const risk = Math.max(entry - stopLoss, atr * 0.5);
+      const tp1 = roundPrice(entry + risk);
+      const priorHigh = Math.max(...candles.slice(0, -1).map((c) => c.high));
+      const tp2 = roundPrice(Math.max(priorHigh, entry + risk * 1.8));
+      const riskReward = Number(((tp2 - entry) / risk).toFixed(1));
+
+      setup = {
+        side: 'BUY',
+        entry,
+        stopLoss,
+        tp1,
+        tp2,
+        riskReward,
+        entryRationaleEn: matchingFvg ? 'FVG RETEST' : 'STRUCTURE ENTRY',
+        entryRationaleAr: matchingFvg ? 'إعادة اختبار الفجوة FVG' : 'دخول هيكل السوق',
+        stopRationaleEn: hasDoubleBottom ? 'BELOW BOTTOMS' : 'BELOW SWING LOW',
+        stopRationaleAr: hasDoubleBottom ? 'تحت القاع المزدوج' : 'تحت آخر قاع',
+        tp1RationaleEn: '1 : 1',
+        tp1RationaleAr: '1 : 1 تأمين جزئي',
+        tp2RationaleEn: 'PREVIOUS HIGH',
+        tp2RationaleAr: 'القمة السابقة',
+      };
+    } else {
+      const entry = roundPrice(matchingFvg ? matchingFvg.bottom : lastPrice);
+      const patternHigh =
+        structure.doublePattern?.type === 'DOUBLE_TOP'
+          ? structure.doublePattern.level
+          : Math.max(...candles.slice(-15).map((c) => c.high));
+      const rawSl = Math.max(patternHigh + atr * 0.3, entry + atr * 0.8);
+      const stopLoss = roundPrice(rawSl);
+      const risk = Math.max(stopLoss - entry, atr * 0.5);
+      const tp1 = roundPrice(entry - risk);
+      const priorLow = Math.min(...candles.slice(0, -1).map((c) => c.low));
+      const tp2 = roundPrice(Math.min(priorLow, entry - risk * 1.8));
+      const riskReward = Number(((entry - tp2) / risk).toFixed(1));
+
+      setup = {
+        side: 'SELL',
+        entry,
+        stopLoss,
+        tp1,
+        tp2,
+        riskReward,
+        entryRationaleEn: matchingFvg ? 'FVG RETEST' : 'STRUCTURE ENTRY',
+        entryRationaleAr: matchingFvg ? 'إعادة اختبار الفجوة FVG' : 'دخول هيكل السوق',
+        stopRationaleEn: hasDoubleTop ? 'ABOVE TOPS' : 'ABOVE SWING HIGH',
+        stopRationaleAr: hasDoubleTop ? 'فوق القمة المزدوجة' : 'فوق آخر قمة',
+        tp1RationaleEn: '1 : 1',
+        tp1RationaleAr: '1 : 1 تأمين جزئي',
+        tp2RationaleEn: 'PREVIOUS LOW',
+        tp2RationaleAr: 'القاع السابق',
+      };
+    }
+  }
+
+  // Confluence checklist
+  const completedChecks: string[] = [];
+  const missingChecks: string[] = [];
+  let confluence = 0;
+
+  if (structure.doublePattern) {
+    confluence += 25;
+    completedChecks.push(
+      structure.doublePattern.type === 'DOUBLE_BOTTOM'
+        ? 'DOUBLE_BOTTOM'
+        : 'DOUBLE_TOP',
+    );
+  } else {
+    missingChecks.push(direction === 'BUY' ? 'DOUBLE_BOTTOM' : 'DOUBLE_TOP');
+  }
+
+  if (trendBroken) {
+    confluence += 25;
+    completedChecks.push('TREND_BREAK');
+  } else {
+    missingChecks.push('TREND_BREAK');
+  }
+
+  if (
+    lastChoch &&
+    lastChoch.direction === (direction === 'BUY' ? 'BULLISH' : 'BEARISH')
+  ) {
+    confluence += 25;
+    completedChecks.push('CHoCH');
+  } else {
+    missingChecks.push('CHoCH');
+  }
+
+  if (matchingFvg && fvgNearOrRetested) {
+    confluence += 25;
+    completedChecks.push('FVG_RETEST');
+  } else if (matchingFvg) {
+    confluence += 10;
+    missingChecks.push('FVG_RETEST');
+  } else {
+    missingChecks.push('FVG');
+  }
+
+  const bosCount = structure.breaks.filter((b) => b.type === 'BOS').length;
+
+  const steps: PlaybookStep[] = [
+    {
+      stepNumber: 1,
+      code: '01',
+      eyebrowEn: 'STEP 01 · CONTEXT · THE STRUCTURE',
+      eyebrowAr: 'الخطوة 01 · السياق · هيكل السوق',
+      titleEn: `Current structure bias: ${structure.bias}`,
+      titleAr:
+        structure.bias === 'BEARISH'
+          ? 'الاتجاه العام هابط مع كسر هياكل BOS'
+          : structure.bias === 'BULLISH'
+            ? 'الاتجاه العام تحوّل إلى صاعد'
+            : 'السوق في منطقة تجميع عرضية',
+      bulletsEn: [
+        `Detected ${bosCount} BOS continuation break(s).`,
+        'Wait for price to reach liquidity before countering trend.',
+      ],
+      bulletsAr: [
+        `تم رصد ${bosCount} كسر هيكل استمراري (BOS).`,
+        'لا تعاكس الاتجاه قبل وصول السعر لمنطقة سيولة واضحة.',
+      ],
+      completed: structure.breaks.length > 0,
+    },
+    {
+      stepNumber: 2,
+      code: '02',
+      eyebrowEn: 'STEP 02 · ZONE · THE FLOOR',
+      eyebrowAr: 'الخطوة 02 · المنطقة · القاع / القمة',
+      titleEn: structure.doublePattern
+        ? structure.doublePattern.type === 'DOUBLE_BOTTOM'
+          ? `Double Bottom near ${fmt(structure.doublePattern.level)}`
+          : `Double Top near ${fmt(structure.doublePattern.level)}`
+        : 'Scanning for Double Bottom / Top zone',
+      titleAr: structure.doublePattern
+        ? structure.doublePattern.type === 'DOUBLE_BOTTOM'
+          ? `قاع مزدوج عند ${fmt(structure.doublePattern.level)}`
+          : `قمة مزدوجة عند ${fmt(structure.doublePattern.level)}`
+        : 'انتظار تكوّن قاع أو قمة مزدوجة واضحة',
+      bulletsEn: structure.doublePattern
+        ? [
+            'Two defended swings show liquidity absorption.',
+            'Double pattern alone is NOT an entry signal yet.',
+          ]
+        : [
+            'No confirmed double pattern inside current ATR tolerance.',
+            'Wait patiently for sellers or buyers to exhaust.',
+          ],
+      bulletsAr: structure.doublePattern
+        ? [
+            'ردّة فعل مرتين عند نفس المستوى تعني دفاع عن السيولة.',
+            'القاع المزدوج وحده مش كفاية للدخول — لسه بدري.',
+          ]
+        : [
+            'لم يتكون نموذج مزدوج مكتمل حتى الآن.',
+            'انتظر اختبار نفس المنطقة مرتين قبل التفكير في الانعكاس.',
+          ],
+      completed: Boolean(structure.doublePattern),
+    },
+    {
+      stepNumber: 3,
+      code: '03',
+      eyebrowEn: 'STEP 03 · SIGNAL 01 · TRENDLINE',
+      eyebrowAr: 'الخطوة 03 · الإشارة الأولى · كسر الترند',
+      titleEn: trendBroken
+        ? 'Trendline broken with candle close'
+        : 'Waiting for trendline breakout',
+      titleAr: trendBroken
+        ? 'أول إشارة: تم كسر خط الترند'
+        : 'بانتظار كسر خط الترند بإغلاق واضح',
+      bulletsEn: trendBroken
+        ? ['Momentum shifted past the opposing trendline.', 'Still require CHoCH confirmation.']
+        : ['Price remains inside the active trendline.', 'Do not pre-emptively enter.'],
+      bulletsAr: trendBroken
+        ? ['تم إغلاق شمعة خارج خط الترند بنجاح.', 'ننتظر تأكيد CHoCH للإشارة الثانية.']
+        : ['السعر ما زال أسفل/داخل خط الترند.', 'ممنوع الدخول المبكر قبل الكسر.'],
+      completed: trendBroken,
+    },
+    {
+      stepNumber: 4,
+      code: '04',
+      eyebrowEn: 'STEP 04 · SIGNAL 02 · CHoCH',
+      eyebrowAr: 'الخطوة 04 · الإشارة الثانية · CHoCH',
+      titleEn: lastChoch
+        ? `CHoCH confirmed at ${fmt(lastChoch.price)}`
+        : 'Waiting for Change of Character (CHoCH)',
+      titleAr: lastChoch
+        ? `تأكيد تغير السلوك CHoCH عند ${fmt(lastChoch.price)}`
+        : 'بانتظار إغلاق CHoCH لتأكيد الانعكاس',
+      bulletsEn: lastChoch
+        ? ['Internal structure flipped direction.', 'Watch for Fair Value Gap imbalance left behind.']
+        : ['No opposing swing close yet.', 'Stay sidelined until structure shifts.'],
+      bulletsAr: lastChoch
+        ? ['الهيكل الداخلي تغير فعلياً لصالح الاتجاه الجديد.', 'راقب فجوة القيمة العادلة FVG الناتجة عن الحركة.']
+        : ['لم يحدث إغلاق فوق آخر قمة / تحت آخر قاع.', 'الالتزام بالانتظار يحميك من الفخاخ.'],
+      completed: Boolean(lastChoch),
+    },
+    {
+      stepNumber: 5,
+      code: '05',
+      eyebrowEn: 'STEP 05 · SIGNAL 03 · FVG RETEST',
+      eyebrowAr: 'الخطوة 05 · الإشارة الثالثة · إعادة اختبار FVG',
+      titleEn: matchingFvg
+        ? `FVG zone: ${fmt(matchingFvg.bottom)} – ${fmt(matchingFvg.top)}`
+        : 'No unmitigated FVG zone yet',
+      titleAr: matchingFvg
+        ? `فجوة FVG نشطة: ${fmt(matchingFvg.bottom)} – ${fmt(matchingFvg.top)}`
+        : 'لا توجد فجوة قيمة عادلة FVG نشطة حالياً',
+      bulletsEn: matchingFvg
+        ? [
+            fvgNearOrRetested
+              ? 'Price is actively retesting/rejecting inside the FVG.'
+              : 'Wait for a controlled pullback into the FVG zone.',
+            'Rejection wick confirms institutional entry.',
+          ]
+        : ['Wait for an impulsive candle to create a 3-candle FVG.'],
+      bulletsAr: matchingFvg
+        ? [
+            fvgNearOrRetested
+              ? 'السعر يعيد اختبار الفجوة مع رفض سعري واضح.'
+              : 'انتظر رجوع السعر بهدوء لمنطقة الفجوة قبل الدخول.',
+            'ذيل الرفض يؤكد دخول السيولة الذكية.',
+          ]
+        : ['انتظر شمعة اندفاعية تصنع فجوة FVG من 3 شموع.'],
+      completed: Boolean(matchingFvg && fvgNearOrRetested),
+    },
+    {
+      stepNumber: 6,
+      code: '06',
+      eyebrowEn: 'STEP 06 · RISK · THE TRADE',
+      eyebrowAr: 'الخطوة 06 · إدارة المخاطر · الصفقة',
+      titleEn: setup
+        ? `${setup.side} @ ${fmt(setup.entry)} · R:R 1 : ${setup.riskReward}`
+        : 'Risk plan pending confirmed setup',
+      titleAr: setup
+        ? `الستوب ${setup.side === 'BUY' ? 'تحت القاع' : 'فوق القمة'} · R:R 1 : ${setup.riskReward}`
+        : 'خطة المخاطر جاهزة فور اكتمال التأكيدات',
+      bulletsEn: setup
+        ? [
+            `Entry ${fmt(setup.entry)} · Stop ${fmt(setup.stopLoss)}`,
+            `TP1 ${fmt(setup.tp1)} (1:1) · TP2 ${fmt(setup.tp2)}`,
+          ]
+        : ['Risk max 1% per trade.'],
+      bulletsAr: setup
+        ? [
+            `دخول ${fmt(setup.entry)} · وقف خسارة ${fmt(setup.stopLoss)}`,
+            `هدف أول ${fmt(setup.tp1)} · هدف ثاني ${fmt(setup.tp2)}`,
+          ]
+        : ['لا تخاطر بأكثر من 1% في الصفقة الواحدة.'],
+      completed: confluence >= 75,
+    },
+  ];
+
+  const recap: RecapItem[] = [
+    {
+      code: '01',
+      labelAr: 'القاع المزدوج = المنطقة',
+      labelEn: 'Double Bottom / Top = The Zone',
+    },
+    {
+      code: '02',
+      labelAr: 'كسر خط الترند = الإشارة الأولى',
+      labelEn: 'Trendline Break = Signal 01',
+    },
+    {
+      code: '03',
+      labelAr: 'CHoCH = الإشارة الثانية',
+      labelEn: 'CHoCH = Signal 02',
+    },
+    {
+      code: '04',
+      labelAr: 'اختبار الفجوة FVG = الدخول',
+      labelEn: 'FVG Retest = The Entry',
+    },
+  ];
+
+  // Active Position Monitoring -> EXIT / HOLD decisions take priority!
+  if (activePosition) {
+    const isBuy = activePosition.side === 'BUY';
+    const rawPnlPct = isBuy
+      ? ((lastPrice - activePosition.entryPrice) / activePosition.entryPrice) * 100
+      : ((activePosition.entryPrice - lastPrice) / activePosition.entryPrice) * 100;
+    const tp1Hit = isBuy
+      ? lastPrice >= activePosition.tp1
+      : lastPrice <= activePosition.tp1;
+    const tp2Hit = isBuy
+      ? lastPrice >= activePosition.tp2
+      : lastPrice <= activePosition.tp2;
+    const slHit = isBuy
+      ? lastPrice <= activePosition.stopLoss
+      : lastPrice >= activePosition.stopLoss;
+    const opposingChoch = Boolean(
+      lastChoch &&
+        lastChoch.direction === (isBuy ? 'BEARISH' : 'BULLISH') &&
+        lastChoch.breakIndex >= candles.length - 5,
+    );
+
+    const distanceToSlPercent = Number(
+      (Math.abs(lastPrice - activePosition.stopLoss) / lastPrice * 100).toFixed(2),
+    );
+    const distanceToTp2Percent = Number(
+      (Math.abs(activePosition.tp2 - lastPrice) / lastPrice * 100).toFixed(2),
+    );
+
+    const positionMetrics: PositionMetrics = {
+      unrealizedPercent: Number(rawPnlPct.toFixed(2)),
+      tp1Hit,
+      tp2Hit,
+      slHit,
+      breakevenRecommended: tp1Hit && !tp2Hit && !slHit,
+      distanceToSlPercent,
+      distanceToTp2Percent,
+    };
+
+    if (tp2Hit || (tp1Hit && opposingChoch)) {
+      return {
+        lastPrice,
+        lastCandleTime,
+        structure,
+        verdict: 'EXIT_PROFIT',
+        confidence: 92,
+        setup,
+        positionMetrics,
+        headlineAr: 'الهدف تحقق — اخرج بجني الأرباح',
+        headlineHighlightAr: 'اخرج بجني الأرباح',
+        headlineEn: 'Target hit — Exit and lock profit',
+        headlineHighlightEn: 'Exit and lock profit',
+        actionTitleAr: 'خروج · جني أرباح (EXIT)',
+        actionTitleEn: 'EXIT · TAKE PROFIT',
+        instructionAr: tp2Hit
+          ? `تم الوصول للهدف الثاني (${fmt(activePosition.tp2)}). أغلق الصفقة بالكامل الآن لحماية الربح.`
+          : `تحقق الهدف الأول مع ظهور CHoCH معاكس. أغلق الصفقة الآن لجني الأرباح.`,
+        instructionEn: tp2Hit
+          ? `TP2 (${fmt(activePosition.tp2)}) reached. Close the full position now to lock in profit.`
+          : `TP1 hit with an opposing CHoCH warning. Close now to secure gains.`,
+        invalidationAr: `سعر الدخول كان ${fmt(activePosition.entryPrice)} · صافي الحركة ${rawPnlPct.toFixed(2)}%`,
+        invalidationEn: `Entry was ${fmt(activePosition.entryPrice)} · Move ${rawPnlPct.toFixed(2)}%`,
+        steps,
+        recap,
+        completedChecks,
+        missingChecks,
+      };
+    }
+
+    if (slHit || opposingChoch) {
+      return {
+        lastPrice,
+        lastCandleTime,
+        structure,
+        verdict: 'EXIT_INVALIDATED',
+        confidence: 90,
+        setup,
+        positionMetrics,
+        headlineAr: 'تم كسر الاستراتيجية — اخرج فوراً',
+        headlineHighlightAr: 'اخرج فوراً',
+        headlineEn: 'Setup invalidated — Exit immediately',
+        headlineHighlightEn: 'Exit immediately',
+        actionTitleAr: 'خروج فوري · كسر وقف الخسارة',
+        actionTitleEn: 'EXIT · INVALIDATED',
+        instructionAr: slHit
+          ? `السعر كسر وقف الخسارة (${fmt(activePosition.stopLoss)}). التزم بالخطة واخرج فوراً بدون تحريك الستوب.`
+          : `ظهر كسر هيكلي CHoCH معاكس لصفقتك. الخروج الآن يقلل المخاطرة ويحمي رأس المال.`,
+        instructionEn: slHit
+          ? `Price breached stop loss (${fmt(activePosition.stopLoss)}). Respect risk and exit immediately.`
+          : `Opposing CHoCH detected against your position. Exit now to protect capital.`,
+        invalidationAr: `الالتزام بوقف الخسارة ${fmt(activePosition.stopLoss)} أهم من أي صفقة.`,
+        invalidationEn: `Honoring stop loss ${fmt(activePosition.stopLoss)} protects your account.`,
+        steps,
+        recap,
+        completedChecks,
+        missingChecks,
+      };
+    }
+
+    return {
+      lastPrice,
+      lastCandleTime,
+      structure,
+      verdict: 'HOLD_POSITION',
+      confidence: tp1Hit ? 78 : 68,
+      setup,
+      positionMetrics,
+      headlineAr: tp1Hit
+        ? 'الهدف الأول تحقق — انقل الستوب للدخول'
+        : 'صفقتك مفتوحة — احتفظ والتزم بالخطة',
+      headlineHighlightAr: tp1Hit ? 'انقل الستوب للدخول' : 'احتفظ والتزم بالخطة',
+      headlineEn: tp1Hit
+        ? 'TP1 hit — Move SL to breakeven'
+        : 'Position active — Hold with plan',
+      headlineHighlightEn: tp1Hit ? 'Move SL to breakeven' : 'Hold with plan',
+      actionTitleAr: tp1Hit ? 'احتفاظ · أمّن الصفقة (BE)' : 'احتفاظ · راقب الأهداف',
+      actionTitleEn: tp1Hit ? 'HOLD · MOVE SL TO BE' : 'HOLD POSITION',
+      instructionAr: tp1Hit
+        ? `تم لمس TP1 (${fmt(activePosition.tp1)}). احجز جزء من الربح وانقل وقف الخسارة إلى نقطة الدخول (${fmt(activePosition.entryPrice)}) وانتظر TP2 (${fmt(activePosition.tp2)}).`
+        : `السعر يتحرك داخل خطة الصفقة (${rawPnlPct >= 0 ? '+' : ''}${rawPnlPct.toFixed(2)}%). لا تخرج مبكراً طالما الستوب ${fmt(activePosition.stopLoss)} لم يُكسر.`,
+      instructionEn: tp1Hit
+        ? `TP1 (${fmt(activePosition.tp1)}) hit. Secure partials, move stop to breakeven (${fmt(activePosition.entryPrice)}), and hold for TP2 (${fmt(activePosition.tp2)}).`
+        : `Trade is active (${rawPnlPct >= 0 ? '+' : ''}${rawPnlPct.toFixed(2)}%). Stay patient while SL ${fmt(activePosition.stopLoss)} holds.`,
+      invalidationAr: `اخرج فوراً إذا أغلق السعر عند ${fmt(activePosition.stopLoss)}`,
+      invalidationEn: `Exit immediately if price breaks ${fmt(activePosition.stopLoss)}`,
+      steps,
+      recap,
+      completedChecks,
+      missingChecks,
+    };
+  }
+
+  // No open position -> ENTER_BUY / ENTER_SELL / WAIT
+  let verdict: SignalVerdict = 'WAIT';
+  if (
+    setup &&
+    confluence >= 75 &&
+    setup.riskReward >= 1.4 &&
+    fvgNearOrRetested
+  ) {
+    verdict = setup.side === 'BUY' ? 'ENTER_BUY' : 'ENTER_SELL';
+  }
+
+  if (verdict === 'ENTER_BUY' && setup) {
+    return {
+      lastPrice,
+      lastCandleTime,
+      structure,
+      verdict,
+      confidence: Math.min(92, confluence),
+      setup,
+      positionMetrics: null,
+      headlineAr: 'التأكيدات مكتملة — فرصة شراء على FVG',
+      headlineHighlightAr: 'فرصة شراء على FVG',
+      headlineEn: 'Confluence aligned — Buy on FVG retest',
+      headlineHighlightEn: 'Buy on FVG retest',
+      actionTitleAr: 'ادخل شراء الآن (ENTER BUY)',
+      actionTitleEn: 'ENTER BUY',
+      instructionAr: `اكتملت التأكيدات: دخول عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionEn: `All SMC signals aligned: Enter BUY at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      invalidationAr: `تُلغى الفكرة فوراً بإغلاق شمعة أسفل ${fmt(setup.stopLoss)}.`,
+      invalidationEn: `Setup invalidated on candle close below ${fmt(setup.stopLoss)}.`,
+      steps,
+      recap,
+      completedChecks,
+      missingChecks,
+    };
+  }
+
+  if (verdict === 'ENTER_SELL' && setup) {
+    return {
+      lastPrice,
+      lastCandleTime,
+      structure,
+      verdict,
+      confidence: Math.min(92, confluence),
+      setup,
+      positionMetrics: null,
+      headlineAr: 'التأكيدات مكتملة — فرصة بيع على FVG',
+      headlineHighlightAr: 'فرصة بيع على FVG',
+      headlineEn: 'Confluence aligned — Sell on FVG retest',
+      headlineHighlightEn: 'Sell on FVG retest',
+      actionTitleAr: 'ادخل بيع الآن (ENTER SELL)',
+      actionTitleEn: 'ENTER SELL',
+      instructionAr: `اكتملت التأكيدات: دخول بيع عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionEn: `All SMC signals aligned: Enter SELL at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      invalidationAr: `تُلغى الفكرة فوراً بإغلاق شمعة أعلى ${fmt(setup.stopLoss)}.`,
+      invalidationEn: `Setup invalidated on candle close above ${fmt(setup.stopLoss)}.`,
+      steps,
+      recap,
+      completedChecks,
+      missingChecks,
+    };
+  }
+
+  const missingAr = missingChecks
+    .map((m) =>
+      m === 'DOUBLE_BOTTOM'
+        ? 'قاع مزدوج'
+        : m === 'DOUBLE_TOP'
+          ? 'قمة مزدوجة'
+          : m === 'TREND_BREAK'
+            ? 'كسر الترند'
+            : m === 'CHoCH'
+              ? 'CHoCH'
+              : 'إعادة اختبار FVG',
+    )
+    .join(' + ');
+
+  return {
+    lastPrice,
+    lastCandleTime,
+    structure,
+    verdict: 'WAIT',
+    confidence: Math.max(25, confluence),
+    setup,
+    positionMetrics: null,
+    headlineAr: structure.doublePattern
+      ? 'قاع مزدوج؟ لسه بدري على الدخول'
+      : 'انتظر التأكيدات قبل ما تدخل',
+    headlineHighlightAr: structure.doublePattern
+      ? 'لسه بدري على الدخول'
+      : 'قبل ما تدخل',
+    headlineEn: structure.doublePattern
+      ? 'Double zone forming? Wait for confirmation'
+      : 'Wait for SMC confirmation before entry',
+    headlineHighlightEn: 'Wait for confirmation',
+    actionTitleAr: 'انتظر · لا تدخل الآن (WAIT)',
+    actionTitleEn: 'WAIT · NO ENTRY YET',
+    instructionAr: missingAr
+      ? `لا تتسرع في الدخول. بانتظار اكتمال: ${missingAr}.`
+      : `العائد للمخاطرة أو موقع السعر الحالي غير مناسب للدخول. انتظر إعادة اختبار FVG.`,
+    instructionEn:
+      missingChecks.length > 0
+        ? `Stay patient. Waiting for: ${missingChecks.join(' + ')}.`
+        : `Price location or R:R is not optimal yet. Wait for clean FVG retest.`,
+    invalidationAr: setup
+      ? `مراقبة مستوى وقف الخسارة المقترح: ${fmt(setup.stopLoss)}`
+      : 'لا توجد صفقة نشطة حالياً — رأس مالك في أمان.',
+    invalidationEn: setup
+      ? `Monitoring proposed invalidation level: ${fmt(setup.stopLoss)}`
+      : 'No active trade yet — capital stays protected.',
+    steps,
+    recap,
+    completedChecks,
+    missingChecks,
+  };
+}
