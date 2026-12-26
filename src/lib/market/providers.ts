@@ -78,7 +78,8 @@ export async function fetchBinanceVisionCandles(
   }
 
   const lastPrice = candles[candles.length - 1].close;
-  const wsUrl = `wss://data-stream.binance.vision/ws/${pair.toLowerCase()}@kline_${timeframe}`;
+  const streamPair = pair.toLowerCase();
+  const wsUrl = `wss://data-stream.binance.vision/stream?streams=${streamPair}@aggTrade/${streamPair}@kline_${timeframe}`;
 
   return {
     symbol,

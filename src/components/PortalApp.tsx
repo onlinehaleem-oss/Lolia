@@ -11,10 +11,15 @@ import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 import type { HtfBiasSnapshot } from '@/lib/strategy/types';
 import { DecisionRail } from './DecisionRail';
 import { HeaderBar, type AssetTicker } from './HeaderBar';
-import { InteractiveChart } from './InteractiveChart';
+import {
+  InteractiveChart,
+  type ChartMode,
+  type InteractiveChartHandle,
+} from './InteractiveChart';
 import { MarketIntelStrip } from './MarketIntelStrip';
 import { OnlineStatusDrawer } from './OnlineStatusDrawer';
 import { StrategyBrainDrawer } from './StrategyBrainDrawer';
+import { TradingViewEmbed } from './TradingViewEmbed';
 
 const STORAGE_POS_KEY = 'trading-os:active-positions:v1';
 const STORAGE_CUSTOM_STRAT_KEY = 'lolia:custom-strategies:v1';
@@ -34,7 +39,7 @@ export function PortalApp() {
   const [lang, setLang] = useState<Lang>('ar');
   const [symbol, setSymbol] = useState<SymbolId>('XAUUSD');
   const [timeframe, setTimeframe] = useState<Timeframe>('5m');
-  const [mode, setMode] = useState<'live' | 'replay'>('live');
+  const [chartMode, setChartMode] = useState<ChartMode>('lolia');
   const [activeStep, setActiveStep] = useState<number>(6);
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
@@ -49,6 +54,11 @@ export function PortalApp() {
     XAUUSD: null,
     BTCUSDT: null,
   });
+
+  // High-frequency 60 FPS live chart pipeline refs (avoids React re-render storm!)
+  const chartHandleRef = useRef<InteractiveChartHandle>(null);
+  const liveCandleRef = useRef<Candle | null>(null);
+  const lastReactSyncRef = useRef<number>(0);
 
   // Replay state
   const [replaySource, setReplaySource] = useState<'preset' | 'live'>('preset');
@@ -142,7 +152,7 @@ export function PortalApp() {
       .catch(() => {});
   }, [persistPositions]);
 
-  // Load Strategy Knowledge Brain from API (Supabase if migrated) + localStorage fallback
+  // Load Strategy Knowledge Brain from API + localStorage fallback
   useEffect(() => {
     try {
       const savedCustom = window.localStorage.getItem(STORAGE_CUSTOM_STRAT_KEY);
@@ -279,6 +289,7 @@ export function PortalApp() {
         if (activeRes.ok && !cancelled) {
           const data = (await activeRes.json()) as MarketFeedResponse;
           setCandles(data.candles);
+          liveCandleRef.current = data.candles[data.candles.length - 1] ?? null;
           setHtfBias(data.htfBias ?? null);
           setFeedLabel(data.feedLabel);
           setWsUrl(data.wsUrl);
@@ -316,77 +327,147 @@ export function PortalApp() {
     };
   }, [symbol, timeframe]);
 
-  // Live WebSocket stream updating forming candle smoothly
+  // Combined @aggTrade + @kline WebSocket stream with 60 FPS direct push & auto-reconnect
   useEffect(() => {
-    if (!wsUrl || mode !== 'live') {
+    if (!wsUrl || chartMode === 'replay') {
       setWsConnected(false);
       return;
     }
 
+    let closedByEffect = false;
     let ws: WebSocket | null = null;
-    try {
-      ws = new WebSocket(wsUrl);
-      ws.onopen = () => setWsConnected(true);
-      ws.onclose = () => setWsConnected(false);
-      ws.onerror = () => setWsConnected(false);
-      ws.onmessage = (evt) => {
-        try {
-          const payload = JSON.parse(evt.data as string) as {
-            k?: { t: number; o: string; h: string; l: string; c: string; v: string };
-          };
-          if (!payload.k) return;
-          const k = payload.k;
-          const incoming: Candle = {
-            time: Math.floor(k.t / 1000),
-            open: Number(k.o),
-            high: Number(k.h),
-            low: Number(k.l),
-            close: Number(k.c),
-            volume: Number(k.v),
-          };
+    let retryTimer: number | null = null;
 
-          setCandles((prev) => {
-            if (prev.length === 0) return [incoming];
-            const last = prev[prev.length - 1];
-            if (incoming.time === last.time) {
-              const copy = [...prev];
-              copy[copy.length - 1] = incoming;
-              return copy;
-            }
-            if (incoming.time > last.time) {
-              return [...prev.slice(-219), incoming];
-            }
-            return prev;
-          });
-
-          setTickers((prev) => {
-            const existing = prev[symbol];
-            return {
-              ...prev,
-              [symbol]: {
-                price: incoming.close,
-                changePercent: existing?.changePercent ?? 0,
-                feedLabel: existing?.feedLabel ?? feedLabel,
-              },
-            };
-          });
-        } catch {
-          // Ignore malformed WS frame
+    const commitCandleToReact = (incoming: Candle) => {
+      setCandles((prev) => {
+        if (prev.length === 0) return [incoming];
+        const last = prev[prev.length - 1];
+        if (incoming.time === last.time) {
+          const copy = [...prev];
+          copy[copy.length - 1] = incoming;
+          return copy;
         }
-      };
-    } catch {
-      setWsConnected(false);
-    }
+        if (incoming.time > last.time) {
+          return [...prev.slice(-219), incoming];
+        }
+        return prev;
+      });
+      setTickers((prev) => {
+        const existing = prev[symbol];
+        return {
+          ...prev,
+          [symbol]: {
+            price: incoming.close,
+            changePercent: existing?.changePercent ?? 0,
+            feedLabel: existing?.feedLabel ?? feedLabel,
+          },
+        };
+      });
+    };
+
+    const connect = () => {
+      if (closedByEffect) return;
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.onopen = () => setWsConnected(true);
+        ws.onerror = () => setWsConnected(false);
+        ws.onclose = () => {
+          setWsConnected(false);
+          if (!closedByEffect) {
+            retryTimer = window.setTimeout(connect, 3000);
+          }
+        };
+        ws.onmessage = (evt) => {
+          try {
+            type WsPayload = {
+              p?: string;
+              q?: string;
+              k?: {
+                t: number;
+                o: string;
+                h: string;
+                l: string;
+                c: string;
+                v: string;
+                x?: boolean;
+              };
+            };
+            const raw = JSON.parse(evt.data as string) as {
+              stream?: string;
+              data?: WsPayload;
+            } & WsPayload;
+
+            const payload: WsPayload = raw.data ?? raw;
+            const now = performance.now();
+
+            // 1. High-frequency @aggTrade -> direct 60 FPS push to chart (zero React jank!)
+            if (payload.p && !payload.k) {
+              const price = Number(payload.p);
+              const qty = Number(payload.q ?? 0);
+              const cur = liveCandleRef.current;
+              if (cur && Number.isFinite(price)) {
+                const updated: Candle = {
+                  time: cur.time,
+                  open: cur.open,
+                  high: Math.max(cur.high, price),
+                  low: Math.min(cur.low, price),
+                  close: price,
+                  volume: cur.volume + (Number.isFinite(qty) ? qty : 0),
+                };
+                liveCandleRef.current = updated;
+                chartHandleRef.current?.pushLiveTick(updated);
+
+                if (now - lastReactSyncRef.current >= 1000) {
+                  lastReactSyncRef.current = now;
+                  commitCandleToReact(updated);
+                }
+              }
+              return;
+            }
+
+            // 2. Authoritative @kline update
+            if (payload.k) {
+              const k = payload.k;
+              const incoming: Candle = {
+                time: Math.floor(k.t / 1000),
+                open: Number(k.o),
+                high: Number(k.h),
+                low: Number(k.l),
+                close: Number(k.c),
+                volume: Number(k.v),
+              };
+              const prevTime = liveCandleRef.current?.time ?? 0;
+              liveCandleRef.current = incoming;
+              chartHandleRef.current?.pushLiveTick(incoming);
+
+              const isNewBar = incoming.time > prevTime;
+              if (k.x || isNewBar || now - lastReactSyncRef.current >= 1000) {
+                lastReactSyncRef.current = now;
+                commitCandleToReact(incoming);
+              }
+            }
+          } catch {
+            // Ignore malformed frame
+          }
+        };
+      } catch {
+        setWsConnected(false);
+      }
+    };
+
+    connect();
 
     return () => {
+      closedByEffect = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (ws) ws.close();
       setWsConnected(false);
     };
-  }, [wsUrl, mode, symbol, feedLabel]);
+  }, [wsUrl, chartMode, symbol, feedLabel]);
 
   // Replay playback timer
   useEffect(() => {
-    if (mode !== 'replay' || !isPlaying) return;
+    if (chartMode !== 'replay' || !isPlaying) return;
     const ms = speed === 2 ? 1700 : 3200;
     const id = window.setInterval(() => {
       setActiveStep((prev) => {
@@ -398,13 +479,14 @@ export function PortalApp() {
       });
     }, ms);
     return () => window.clearInterval(id);
-  }, [mode, isPlaying, speed]);
+  }, [chartMode, isPlaying, speed]);
 
+  const isReplay = chartMode === 'replay';
   const displaySymbol: SymbolId =
-    mode === 'replay' && replaySource === 'preset' ? 'XAUUSD' : symbol;
+    isReplay && replaySource === 'preset' ? 'XAUUSD' : symbol;
 
   const displayCandles = useMemo(() => {
-    if (mode === 'replay') {
+    if (isReplay) {
       const base = replaySource === 'preset' ? REPLAY_PRESET_CANDLES : candles;
       if (replaySource === 'preset') {
         const reveal = REPLAY_STEP_REVEAL[activeStep] ?? base.length;
@@ -414,19 +496,19 @@ export function PortalApp() {
       return base.slice(0, Math.max(12, Math.floor(base.length * ratio)));
     }
     return candles;
-  }, [mode, replaySource, candles, activeStep]);
+  }, [isReplay, replaySource, candles, activeStep]);
 
   const deterministicAnalysis = useMemo(
     () =>
-      analyzeMarketSmc(displayCandles, mode === 'live' ? activePosition : null, {
+      analyzeMarketSmc(displayCandles, !isReplay ? activePosition : null, {
         symbol: displaySymbol,
-        htfBias: mode === 'live' ? htfBias : null,
+        htfBias: !isReplay ? htfBias : null,
       }),
-    [displayCandles, activePosition, mode, displaySymbol, htfBias],
+    [displayCandles, activePosition, isReplay, displaySymbol, htfBias],
   );
 
   const effectiveAnalysis =
-    mode === 'live' && aiOverride && aiOverride.verdict === deterministicAnalysis.verdict
+    !isReplay && aiOverride && aiOverride.verdict === deterministicAnalysis.verdict
       ? {
           ...deterministicAnalysis,
           headlineAr: aiOverride.headlineAr,
@@ -482,12 +564,12 @@ export function PortalApp() {
   );
 
   useEffect(() => {
-    if (mode !== 'live' || candles.length < 10) return;
+    if (isReplay || candles.length < 10) return;
     const latestTime = candles[candles.length - 1]?.time ?? 0;
     if (latestTime && latestTime !== lastAnalyzedCandleRef.current) {
       void runAiRefresh(false);
     }
-  }, [mode, candles, runAiRefresh]);
+  }, [isReplay, candles, runAiRefresh]);
 
   const handleTrackTrade = (custom?: {
     side: 'BUY' | 'SELL';
@@ -576,6 +658,16 @@ export function PortalApp() {
     window.location.assign('/login');
   };
 
+  const handleSelectChartMode = (m: ChartMode) => {
+    setChartMode(m);
+    if (m === 'replay') {
+      setActiveStep(0);
+      setIsPlaying(true);
+    } else {
+      setIsPlaying(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#060606] flex flex-col">
       <HeaderBar
@@ -584,7 +676,7 @@ export function PortalApp() {
         symbol={symbol}
         onSelectSymbol={(s) => {
           setSymbol(s);
-          setMode('live');
+          if (chartMode === 'replay') setChartMode('lolia');
         }}
         tickers={tickers}
         session={effectiveAnalysis.session}
@@ -596,9 +688,10 @@ export function PortalApp() {
       />
 
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 sm:px-5">
-        {mode === 'replay' ? (
+        {isReplay ? (
           <div className="mx-auto max-w-[580px] space-y-3.5">
             <InteractiveChart
+              ref={chartHandleRef}
               lang={lang}
               symbol={displaySymbol}
               timeframe={timeframe}
@@ -608,13 +701,10 @@ export function PortalApp() {
               candles={displayCandles}
               analysis={effectiveAnalysis}
               activePosition={null}
-              mode="replay"
+              chartMode="replay"
               wsConnected={false}
               onSelectTimeframe={setTimeframe}
-              onSelectMode={(m) => {
-                setMode(m);
-                setIsPlaying(false);
-              }}
+              onSelectChartMode={handleSelectChartMode}
               isPlaying={isPlaying}
               onTogglePlay={() => setIsPlaying((v) => !v)}
               onStepPrev={() => setActiveStep((s) => Math.max(0, s - 1))}
@@ -653,31 +743,34 @@ export function PortalApp() {
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
-            {/* Main Interactive Chart + Market Intel Strip */}
             <div className="space-y-3 lg:col-span-8">
-              <InteractiveChart
-                lang={lang}
-                symbol={displaySymbol}
-                timeframe={timeframe}
-                feedLabel={feedLabel}
-                candles={displayCandles}
-                analysis={effectiveAnalysis}
-                activePosition={activePosition}
-                mode="live"
-                wsConnected={wsConnected}
-                onSelectTimeframe={setTimeframe}
-                onSelectMode={(m) => {
-                  setMode(m);
-                  if (m === 'replay') {
-                    setActiveStep(0);
-                    setIsPlaying(true);
-                  }
-                }}
-              />
+              {chartMode === 'tv' ? (
+                <TradingViewEmbed
+                  lang={lang}
+                  symbol={displaySymbol}
+                  timeframe={timeframe}
+                  onSelectTimeframe={setTimeframe}
+                  onSelectChartMode={handleSelectChartMode}
+                />
+              ) : (
+                <InteractiveChart
+                  ref={chartHandleRef}
+                  lang={lang}
+                  symbol={displaySymbol}
+                  timeframe={timeframe}
+                  feedLabel={feedLabel}
+                  candles={displayCandles}
+                  analysis={effectiveAnalysis}
+                  activePosition={activePosition}
+                  chartMode="lolia"
+                  wsConnected={wsConnected}
+                  onSelectTimeframe={setTimeframe}
+                  onSelectChartMode={handleSelectChartMode}
+                />
+              )}
               <MarketIntelStrip lang={lang} analysis={effectiveAnalysis} />
             </div>
 
-            {/* Sticky Decision Cockpit Rail */}
             <div className="lg:col-span-4">
               <DecisionRail
                 lang={lang}
