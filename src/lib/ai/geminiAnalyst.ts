@@ -204,23 +204,46 @@ export async function runGeminiAnalyst(params: {
   }
 
   try {
-    const ai = new GoogleGenAI({ apiKey });
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: buildPrompt(params),
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: AI_JSON_SCHEMA,
-      },
-    });
+    const useVertexExpress =
+      apiKey.startsWith('AQ.') ||
+      process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
 
-    const rawText = interaction.output_text;
-    if (!rawText) {
-      throw new Error('Empty response from Gemini Interactions API');
+    let rawText: string | null | undefined;
+    if (useVertexExpress) {
+      const ai = new GoogleGenAI({ vertexai: true, apiKey });
+      const response = await ai.models.generateContent({
+        model: 'gemini-helium',
+        contents: buildPrompt(params),
+        config: {
+          responseMimeType: 'application/json',
+          responseJsonSchema: AI_JSON_SCHEMA,
+        },
+      });
+      rawText = response.text;
+    } else {
+      const ai = new GoogleGenAI({ apiKey });
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: buildPrompt(params),
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: AI_JSON_SCHEMA,
+        },
+      });
+      rawText = interaction.output_text;
     }
 
-    const parsed = aiPayloadSchema.safeParse(JSON.parse(rawText));
+    if (!rawText) {
+      throw new Error('Empty response from Gemini API');
+    }
+
+    const cleaned = rawText
+      .trim()
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/, '');
+
+    const parsed = aiPayloadSchema.safeParse(JSON.parse(cleaned));
     if (!parsed.success) {
       throw new Error('Gemini JSON failed schema validation');
     }
