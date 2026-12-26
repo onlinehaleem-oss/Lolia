@@ -10,6 +10,7 @@ interface HealthData {
     btcFeed: string;
     goldFeed: string;
     groqAi?: string;
+    nvidiaAi?: string;
     opencodeAi?: string;
     geminiAi: string;
     supabase: string;
@@ -90,6 +91,20 @@ export function OnlineStatusDrawer({
           : isAr
             ? 'غير مفعل — أضف GROQ_API_KEY'
             : 'Add GROQ_API_KEY to activate',
+    },
+    {
+      icon: Sparkles,
+      title: isAr ? 'بوابة NVIDIA NIM AI' : 'NVIDIA NIM AI Inference',
+      status: health?.services.nvidiaAi ?? 'checking...',
+      ok: health?.services.nvidiaAi === 'configured',
+      note:
+        health?.services.nvidiaAi === 'configured'
+          ? isAr
+            ? 'مفعل (Nemotron 3.5 120B / Lightning 30B / GLM 5.3 / Qwen4)'
+            : 'Active (Nemotron 3.5 120B / Lightning 30B / GLM 5.3 / Qwen4)'
+          : isAr
+            ? 'غير مفعل — أضف NVIDIA_API_KEY'
+            : 'Add NVIDIA_API_KEY to activate',
     },
     {
       icon: Sparkles,

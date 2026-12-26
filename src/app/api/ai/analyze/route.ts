@@ -57,7 +57,7 @@ const bodySchema = z.object({
   htfBias: htfBiasSchema.nullable().optional(),
   customStrategies: z.array(customStrategySchema).max(20).optional(),
   provider: z
-    .enum(['groq', 'opencode', 'gemini', 'custom', 'deterministic'])
+    .enum(['groq', 'nvidia', 'opencode', 'gemini', 'custom', 'deterministic'])
     .optional(),
   model: z.string().max(120).optional(),
   forceRefresh: z.boolean().optional(),

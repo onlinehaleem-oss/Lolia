@@ -10,7 +10,14 @@ import {
 } from '@/lib/ai/providers';
 
 const testSchema = z.object({
-  provider: z.enum(['groq', 'opencode', 'gemini', 'custom', 'deterministic']),
+  provider: z.enum([
+    'groq',
+    'nvidia',
+    'opencode',
+    'gemini',
+    'custom',
+    'deterministic',
+  ]),
   model: z.string().min(1).max(120),
 });
 
@@ -51,19 +58,28 @@ export async function POST(request: Request) {
     });
   }
 
-  if (provider === 'groq' || provider === 'opencode' || provider === 'custom') {
+  if (
+    provider === 'groq' ||
+    provider === 'nvidia' ||
+    provider === 'opencode' ||
+    provider === 'custom'
+  ) {
     const apiKey =
       provider === 'groq'
         ? process.env.GROQ_API_KEY
-        : provider === 'opencode'
-          ? process.env.OPENCODE_API_KEY
-          : process.env.AI_CUSTOM_API_KEY;
+        : provider === 'nvidia'
+          ? process.env.NVIDIA_API_KEY
+          : provider === 'opencode'
+            ? process.env.OPENCODE_API_KEY
+            : process.env.AI_CUSTOM_API_KEY;
     const baseUrl =
       provider === 'groq'
         ? 'https://api.groq.com/openai/v1'
-        : provider === 'opencode'
-          ? 'https://opencode.ai/inference/openai/v1'
-          : process.env.AI_CUSTOM_BASE_URL;
+        : provider === 'nvidia'
+          ? 'https://integrate.api.nvidia.com/v1'
+          : provider === 'opencode'
+            ? 'https://opencode.ai/inference/openai/v1'
+            : process.env.AI_CUSTOM_BASE_URL;
 
     if (!apiKey || !baseUrl) {
       return NextResponse.json({
@@ -87,13 +103,24 @@ export async function POST(request: Request) {
       maxCompletionTokens: 600,
       expectJson: provider === 'groq' && model !== 'allam-2-7b',
       useMaxCompletionTokensField: provider === 'groq',
+      extraBody:
+        provider === 'nvidia' && model.startsWith('nvidia/')
+          ? { chat_template_kwargs: { enable_thinking: false } }
+          : undefined,
+      timeoutMs: provider === 'nvidia' ? 22_000 : 25_000,
     });
 
     if (!res.ok || !res.text) {
+      const isNvidiaTimeout =
+        provider === 'nvidia' &&
+        res.statusCode === 0 &&
+        /abort|timeout/i.test(res.errorMessage ?? '');
       const hint =
         provider === 'opencode' && res.statusCode === 429
           ? 'HTTP 429 — OpenCode free-tier models are gated to the official OpenCode app. Add OpenCode credits/BYOK, or select Groq (live & free).'
-          : res.errorMessage;
+          : isNvidiaTimeout
+            ? 'NVIDIA preview model timed out (cold/queued on NVIDIA NIM). Try Nemotron 3.5 Super 120B or Nemotron 3.5 Lightning 30B (live ~1–2s).'
+            : res.errorMessage;
       return NextResponse.json({
         ok: false,
         provider,

@@ -19,12 +19,23 @@ describe('AI multi-provider utilities', () => {
     });
   });
 
-  it('includes live Groq flagship model and all OpenCode free models', () => {
+  it('includes live Groq, NVIDIA NIM, Gemini, and OpenCode models', () => {
     expect(findModelOption('groq', 'openai/gpt-oss-120b')).toBeDefined();
     expect(findModelOption('groq', 'qwen/qwen3.8-27b')).toBeDefined();
+    expect(
+      findModelOption('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
+    ).toBeDefined();
+    expect(
+      findModelOption('nvidia', 'nvidia/nemotron-3.5-lightning-30b-a3b'),
+    ).toBeDefined();
+    expect(
+      findModelOption('nvidia', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'),
+    ).toBeDefined();
+    expect(findModelOption('nvidia', 'z-ai/glm-5.3-flash')).toBeDefined();
+    expect(findModelOption('nvidia', 'qwen/qwen4-35b-a3b')).toBeDefined();
     expect(findModelOption('opencode', 'deepseek-v4.1-flash-free')).toBeDefined();
     expect(findModelOption('opencode', 'big-pickle')).toBeDefined();
     expect(findModelOption('gemini', 'gemini-helium')).toBeDefined();
-    expect(AI_MODEL_CATALOG.length).toBeGreaterThanOrEqual(15);
+    expect(AI_MODEL_CATALOG.length).toBeGreaterThanOrEqual(24);
   });
 });

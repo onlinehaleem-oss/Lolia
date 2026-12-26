@@ -11,6 +11,7 @@ export async function GET() {
         ? 'twelve-data-spot'
         : 'paxg-live-24x7',
       groqAi: process.env.GROQ_API_KEY ? 'configured' : 'disabled',
+      nvidiaAi: process.env.NVIDIA_API_KEY ? 'configured' : 'disabled',
       opencodeAi: process.env.OPENCODE_API_KEY ? 'configured' : 'disabled',
       geminiAi: process.env.GEMINI_API_KEY
         ? 'configured'

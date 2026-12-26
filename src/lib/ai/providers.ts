@@ -1,5 +1,6 @@
 export type AiProviderId =
   | 'groq'
+  | 'nvidia'
   | 'opencode'
   | 'gemini'
   | 'custom'
@@ -51,6 +52,89 @@ export const AI_MODEL_CATALOG: AiModelOption[] = [
     labelAr: 'ALLaM 2 7B · Groq (متخصص عربي)',
     shortLabel: 'ALLaM 7B',
     badge: 'ARABIC',
+    tier: 'free',
+  },
+
+  // NVIDIA NIM (Verified live free external API inference)
+  {
+    provider: 'nvidia',
+    model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    label: 'Nemotron 3.5 Super 120B (NVIDIA)',
+    labelAr: 'Nemotron 3.5 Super 120B · NVIDIA (مجاني وسريع)',
+    shortLabel: 'NV 120B',
+    badge: 'LIVE · FREE',
+    tier: 'free',
+  },
+  {
+    provider: 'nvidia',
+    model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+    label: 'Nemotron 3.5 Lightning 30B (NVIDIA)',
+    labelAr: 'Nemotron 3.5 Lightning 30B · NVIDIA (سريع)',
+    shortLabel: 'NV 30B',
+    badge: 'FAST',
+    tier: 'free',
+  },
+  {
+    provider: 'nvidia',
+    model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    label: 'Nemotron 3 Nano Omni 30B (NVIDIA)',
+    labelAr: 'Nemotron 3 Nano 30B · NVIDIA (استدلال سريع)',
+    shortLabel: 'NV Nano',
+    badge: 'FAST',
+    tier: 'free',
+  },
+  {
+    provider: 'nvidia',
+    model: 'z-ai/glm-5.3-flash',
+    label: 'GLM 5.3 Flash (NVIDIA NIM)',
+    labelAr: 'GLM 5.3 Flash · NVIDIA (معاينة مجانية)',
+    shortLabel: 'GLM 5.3',
+    badge: 'NIM',
+    tier: 'free',
+  },
+  {
+    provider: 'nvidia',
+    model: 'qwen/qwen4-35b-a3b',
+    label: 'Qwen 4 35B (NVIDIA NIM)',
+    labelAr: 'Qwen 4 35B · NVIDIA (معاينة مجانية)',
+    shortLabel: 'Qwen 4',
+    badge: 'NIM',
+    tier: 'free',
+  },
+  {
+    provider: 'nvidia',
+    model: 'moonshotai/kimi-k3.1-pro',
+    label: 'Kimi K3.1 Pro (NVIDIA NIM)',
+    labelAr: 'Kimi K3.1 Pro · NVIDIA (معاينة مجانية)',
+    shortLabel: 'Kimi K3.1',
+    badge: 'NIM',
+    tier: 'free',
+  },
+  {
+    provider: 'nvidia',
+    model: 'minimaxai/minimax-m3.1-flash',
+    label: 'MiniMax M3.1 Flash (NVIDIA NIM)',
+    labelAr: 'MiniMax M3.1 Flash · NVIDIA (معاينة مجانية)',
+    shortLabel: 'MiniMax',
+    badge: 'NIM',
+    tier: 'free',
+  },
+  {
+    provider: 'nvidia',
+    model: 'nvidia/nemotron-3.5-bolt-e4b',
+    label: 'Nemotron 3.5 Bolt E4B (NVIDIA NIM)',
+    labelAr: 'Nemotron 3.5 Bolt E4B · NVIDIA',
+    shortLabel: 'NV Bolt',
+    badge: 'NIM',
+    tier: 'free',
+  },
+  {
+    provider: 'nvidia',
+    model: 'stepfun-ai/step-5-preview',
+    label: 'Step 5 Preview (NVIDIA NIM)',
+    labelAr: 'Step 5 Preview · NVIDIA (معاينة)',
+    shortLabel: 'Step 5',
+    badge: 'NIM',
     tier: 'free',
   },
 
@@ -219,6 +303,7 @@ export function findModelOption(
 export function getConfiguredProviders() {
   return {
     groq: Boolean(process.env.GROQ_API_KEY),
+    nvidia: Boolean(process.env.NVIDIA_API_KEY),
     opencode: Boolean(process.env.OPENCODE_API_KEY),
     gemini: Boolean(process.env.GEMINI_API_KEY),
     custom: Boolean(
@@ -233,6 +318,12 @@ export function getDefaultSelection(): {
 } {
   if (process.env.GROQ_API_KEY) {
     return { provider: 'groq', model: 'openai/gpt-oss-120b' };
+  }
+  if (process.env.NVIDIA_API_KEY) {
+    return {
+      provider: 'nvidia',
+      model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+    };
   }
   if (process.env.GEMINI_API_KEY) {
     return { provider: 'gemini', model: 'gemini-helium' };
@@ -280,6 +371,8 @@ export async function callOpenAiCompatibleChat(params: {
   maxCompletionTokens?: number;
   expectJson?: boolean;
   useMaxCompletionTokensField?: boolean;
+  extraBody?: Record<string, unknown>;
+  timeoutMs?: number;
 }): Promise<OpenAiChatResult> {
   const start = Date.now();
   const endpoint = `${params.baseUrl.replace(/\/+$/, '')}/chat/completions`;
@@ -292,6 +385,7 @@ export async function callOpenAiCompatibleChat(params: {
       { role: 'user', content: params.userPrompt },
     ],
     temperature: 0.2,
+    ...(params.extraBody ?? {}),
   };
 
   if (params.useMaxCompletionTokensField) {
@@ -312,7 +406,7 @@ export async function callOpenAiCompatibleChat(params: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(25_000),
+      signal: AbortSignal.timeout(params.timeoutMs ?? 25_000),
       cache: 'no-store',
     });
 
@@ -341,9 +435,15 @@ export async function callOpenAiCompatibleChat(params: {
     }
 
     const body = (await res.json()) as {
-      choices?: Array<{ message?: { content?: string | null } }>;
+      choices?: Array<{
+        message?: { content?: string | null; reasoning_content?: string | null };
+      }>;
     };
-    const content = body.choices?.[0]?.message?.content ?? null;
+    const msg = body.choices?.[0]?.message;
+    const rawContent = msg?.content?.trim() ?? '';
+    const reasoningFallback = msg?.reasoning_content?.trim() ?? '';
+    const content =
+      rawContent || (reasoningFallback.includes('{') ? reasoningFallback : null);
 
     if (!content) {
       return {

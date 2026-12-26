@@ -355,6 +355,49 @@ export async function runGeminiAnalyst(params: {
       return out;
     }
 
+    // 1b. NVIDIA NIM (OpenAI-compatible — Nemotron 3.5 / GLM / Qwen4 / Kimi / MiniMax)
+    if (provider === 'nvidia') {
+      const apiKey = process.env.NVIDIA_API_KEY;
+      if (!apiKey) {
+        return deterministicFallback('NVIDIA_API_KEY not configured');
+      }
+      const res = await callOpenAiCompatibleChat({
+        baseUrl: 'https://integrate.api.nvidia.com/v1',
+        apiKey,
+        model,
+        systemPrompt: OPENAI_SYSTEM_PROMPT,
+        userPrompt,
+        maxCompletionTokens: 2400,
+        expectJson: false,
+        useMaxCompletionTokensField: false,
+        extraBody: model.startsWith('nvidia/')
+          ? { chat_template_kwargs: { enable_thinking: false } }
+          : undefined,
+        timeoutMs: 30_000,
+      });
+      if (!res.ok || !res.text) {
+        const isTimeout =
+          res.statusCode === 0 &&
+          /abort|timeout/i.test(res.errorMessage ?? '');
+        const hint = isTimeout
+          ? 'Preview model timed out (cold/queued on NVIDIA NIM). Try Nemotron 3.5 Super 120B or Nemotron 3.5 Lightning 30B (~1–2s).'
+          : res.errorMessage;
+        return deterministicFallback(`NVIDIA NIM (${model}): ${hint}`);
+      }
+      const merged = mergeAiOutput(params.smc, res.text, activeStrategies);
+      const out: AiAnalysisResponse = {
+        source: `nvidia:${model}`,
+        provider: 'nvidia',
+        model,
+        latencyMs: res.latencyMs,
+        cached: false,
+        generatedAt: Date.now(),
+        analysis: merged,
+      };
+      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
+      return out;
+    }
+
     // 2. OpenCode Console API (official endpoint, standard Bearer auth)
     if (provider === 'opencode') {
       const apiKey = process.env.OPENCODE_API_KEY;

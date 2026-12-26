@@ -759,6 +759,13 @@ export function DecisionRail({
                     </option>
                   ))}
                 </optgroup>
+                <optgroup label="NVIDIA NIM — Live Free (Nemotron 120B / GLM / Qwen4)">
+                  {AI_MODEL_CATALOG.filter((m) => m.provider === 'nvidia').map((m) => (
+                    <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
+                      {isAr ? m.labelAr : m.label}
+                    </option>
+                  ))}
+                </optgroup>
                 <optgroup label="OpenCode — Free* (App-Gated) & Credits/BYOK">
                   {AI_MODEL_CATALOG.filter((m) => m.provider === 'opencode').map((m) => (
                     <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
