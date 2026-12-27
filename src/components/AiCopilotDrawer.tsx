@@ -267,7 +267,7 @@ export function AiCopilotDrawer({
       }}
       className="status-dialog m-auto max-w-2xl"
     >
-      <div className="flex h-[82vh] max-h-[720px] flex-col p-4 sm:p-5">
+      <div className="flex h-[88dvh] max-h-[760px] flex-col p-3.5 sm:p-5">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#1e1e22] pb-3">
           <div className="flex items-center gap-2.5">

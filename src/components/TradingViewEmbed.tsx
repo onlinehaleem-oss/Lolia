@@ -172,8 +172,11 @@ export function TradingViewEmbed({
       <div
         ref={containerRef}
         dir="ltr"
-        className="tradingview-widget-container w-full bg-[#070709]"
-        style={{ height: fullscreen ? 'calc(100vh - 88px)' : '550px' }}
+        className={`tradingview-widget-container w-full bg-[#070709] ${
+          fullscreen
+            ? 'h-[calc(100dvh-88px)]'
+            : 'h-[380px] sm:h-[460px] lg:h-[550px]'
+        }`}
       />
     </div>
   );

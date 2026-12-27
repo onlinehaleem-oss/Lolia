@@ -19,6 +19,9 @@
     },
     "src/app/api/market/radar/route.ts": {
       "maxDuration": 30
+    },
+    "src/app/api/backtest/studio/route.ts": {
+      "maxDuration": 30
     }
   }
 }

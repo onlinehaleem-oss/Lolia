@@ -1,6 +1,13 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Brain,
+  CandlestickChart,
+  Compass,
+  FlaskConical,
+  MessageSquareText,
+} from 'lucide-react';
 import { BRAND, type Lang } from '@/config/brand';
 import type { AiProviderId } from '@/lib/ai/providers';
 import {
@@ -34,6 +41,7 @@ import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 import type { HtfBiasSnapshot } from '@/lib/strategy/types';
 import { AiCopilotDrawer } from './AiCopilotDrawer';
+import { BacktestStudioDrawer } from './BacktestStudioDrawer';
 import { DecisionRail } from './DecisionRail';
 import { HeaderBar, type AssetTicker } from './HeaderBar';
 import {
@@ -98,6 +106,8 @@ export function PortalApp({
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
   const [journalOpen, setJournalOpen] = useState(false);
+  const [backtestOpen, setBacktestOpen] = useState(false);
+  const [backtestStrategyId, setBacktestStrategyId] = useState<string | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [macroIntel, setMacroIntel] = useState<MacroIntelResponse | null>(null);
   const [radarData, setRadarData] = useState<RadarScanResponse | null>(null);
@@ -1239,7 +1249,7 @@ export function PortalApp({
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (statusOpen || brainOpen || journalOpen || copilotOpen) return;
+      if (statusOpen || brainOpen || journalOpen || backtestOpen || copilotOpen) return;
 
       const k = e.key.toLowerCase();
       if (k === 'g') {
@@ -1255,14 +1265,17 @@ export function PortalApp({
       else if (k === '5') setTimeframe('4h');
       else if (k === 'r') void runAiRefresh(true);
       else if (k === 'j') setJournalOpen(true);
-      else if (k === 'k') setBrainOpen(true);
+      else if (k === 't') {
+        setBacktestStrategyId(null);
+        setBacktestOpen(true);
+      } else if (k === 'k') setBrainOpen(true);
       else if (k === 'c') setCopilotOpen(true);
       else if (k === 'm') handleToggleAlerts();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [statusOpen, brainOpen, journalOpen, copilotOpen, chartMode, runAiRefresh, alertsEnabled]);
+  }, [statusOpen, brainOpen, journalOpen, backtestOpen, copilotOpen, chartMode, runAiRefresh, alertsEnabled]);
 
   const handleTrackTrade = (custom?: {
     side: 'BUY' | 'SELL';
@@ -1420,6 +1433,10 @@ export function PortalApp({
         alertsEnabled={alertsEnabled}
         onToggleAlerts={handleToggleAlerts}
         dailyLossLocked={dailyLossLocked}
+        onOpenBacktest={() => {
+          setBacktestStrategyId(null);
+          setBacktestOpen(true);
+        }}
         onOpenJournal={() => setJournalOpen(true)}
         onOpenCopilot={() => setCopilotOpen(true)}
         onOpenBrain={() => setBrainOpen(true)}
@@ -1526,7 +1543,7 @@ export function PortalApp({
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
-            <div className="space-y-3 lg:col-span-8">
+            <div id="section-chart" className="min-w-0 space-y-3 lg:col-span-8">
               {chartMode === 'tv' ? (
                 <TradingViewEmbed
                   key={`${displaySymbol}:${timeframe}:${lang}`}
@@ -1571,7 +1588,7 @@ export function PortalApp({
               />
             </div>
 
-            <div className="lg:col-span-4">
+            <div id="section-decision" className="min-w-0 lg:col-span-4">
               <DecisionRail
                 lang={lang}
                 symbol={displaySymbol}
@@ -1598,7 +1615,7 @@ export function PortalApp({
         )}
       </main>
 
-      <footer className="mx-auto w-full max-w-[1440px] border-t border-[#16161a] px-4 py-3.5 sm:px-5">
+      <footer className="mx-auto w-full max-w-[1440px] border-t border-[#16161a] px-4 pb-20 pt-3.5 sm:px-5 lg:pb-4">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
           <div className="flex flex-wrap items-center gap-3">
             <span className="font-mono font-semibold tracking-wider text-[#71717a]">
@@ -1606,8 +1623,8 @@ export function PortalApp({
             </span>
             <span className="hidden md:inline font-mono text-[10px] text-[#71717a]">
               {lang === 'ar'
-                ? 'G ذهب · B بيتكوين · 1-5 فريم · C اسأل AI · J السجل · K عقل الذكاء · M تنبيهات · R تحديث AI'
-                : 'G Gold · B BTC · 1-5 TF · C Ask AI · J Journal · K Brain · M Alerts · R AI'}
+                ? 'G ذهب · B بيتكوين · 1-5 فريم · T المختبر · C اسأل AI · J السجل · K عقل الذكاء · M تنبيهات · R تحديث AI'
+                : 'G Gold · B BTC · 1-5 TF · T Studio · C Ask AI · J Journal · K Brain · M Alerts · R AI'}
             </span>
           </div>
           <span className="text-[#a1a1aa]">
@@ -1615,6 +1632,65 @@ export function PortalApp({
           </span>
         </div>
       </footer>
+
+      {/* Mobile & Tablet Sticky Bottom Navigation Bar (5 Equal Touch Targets) */}
+      <nav
+        aria-label={lang === 'ar' ? 'التنقل السريع' : 'Quick Navigation'}
+        className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-[#1e1e22] bg-[#08080b]/95 backdrop-blur-md lg:hidden"
+      >
+        <div className="grid grid-cols-5 gap-1 px-1.5 pt-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              document.getElementById('section-chart')?.scrollIntoView({ behavior: 'smooth' });
+            }}
+            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-[#d4d4d8] hover:text-[#F5B82E] cursor-pointer"
+          >
+            <CandlestickChart className="h-4 w-4 text-[#F5B82E]" />
+            <span>{lang === 'ar' ? 'الشارت' : 'Chart'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              document.getElementById('section-decision')?.scrollIntoView({ behavior: 'smooth' });
+            }}
+            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-[#d4d4d8] hover:text-[#F5B82E] cursor-pointer"
+          >
+            <Compass className="h-4 w-4 text-emerald-300" />
+            <span>{lang === 'ar' ? 'القرار' : 'Decision'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setBacktestStrategyId(null);
+              setBacktestOpen(true);
+            }}
+            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-emerald-300 cursor-pointer"
+          >
+            <FlaskConical className="h-4 w-4" />
+            <span>{lang === 'ar' ? 'المختبر' : 'Studio'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCopilotOpen(true)}
+            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-sky-300 cursor-pointer"
+          >
+            <MessageSquareText className="h-4 w-4" />
+            <span>{lang === 'ar' ? 'اسأل AI' : 'Ask AI'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setBrainOpen(true)}
+            className="relative flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-[#F5B82E] cursor-pointer"
+          >
+            <Brain className="h-4 w-4" />
+            <span>{lang === 'ar' ? 'العقل' : 'Brain'}</span>
+            <span className="absolute end-2 top-1 rounded-full bg-[#F5B82E] px-1 font-mono text-[8px] font-extrabold leading-tight text-[#060606]">
+              {allStrategies.filter((s) => s.enabled).length}
+            </span>
+          </button>
+        </div>
+      </nav>
 
       <OnlineStatusDrawer
         open={statusOpen}
@@ -1646,6 +1722,19 @@ export function PortalApp({
         stats={journalStats}
         killSwitchBypassed={killSwitchBypassed}
         onToggleBypassKillSwitch={() => setKillSwitchBypassed((v) => !v)}
+        onOpenStudio={() => {
+          setBacktestStrategyId(null);
+          setBacktestOpen(true);
+        }}
+      />
+      <BacktestStudioDrawer
+        open={backtestOpen}
+        onClose={() => setBacktestOpen(false)}
+        lang={lang}
+        symbol={displaySymbol}
+        timeframe={timeframe}
+        strategies={allStrategies}
+        initialStrategyId={backtestStrategyId}
       />
       <StrategyBrainDrawer
         open={brainOpen}
@@ -1657,6 +1746,11 @@ export function PortalApp({
         onToggleStrategy={handleToggleStrategy}
         onAddStrategy={handleAddStrategy}
         onDeleteStrategy={handleDeleteStrategy}
+        onTestStrategy={(id) => {
+          setBrainOpen(false);
+          setBacktestStrategyId(id);
+          setBacktestOpen(true);
+        }}
       />
     </div>
   );

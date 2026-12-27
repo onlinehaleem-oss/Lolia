@@ -6,7 +6,7 @@ import { computeHtfBias } from '@/lib/strategy/goldPlaybook';
 const querySchema = z.object({
   symbol: z.enum(['XAUUSD', 'BTCUSDT']).default('XAUUSD'),
   timeframe: z.enum(['1m', '5m', '15m', '1h', '4h']).default('5m'),
-  limit: z.coerce.number().int().min(30).max(250).default(180),
+  limit: z.coerce.number().int().min(30).max(1000).default(180),
   includeHtf: z.enum(['0', '1']).optional(),
 });
 

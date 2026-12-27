@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
+  FlaskConical,
   History,
   Play,
   ShieldAlert,
@@ -33,6 +34,7 @@ interface JournalBacktestDrawerProps {
   stats: JournalStats;
   killSwitchBypassed: boolean;
   onToggleBypassKillSwitch: () => void;
+  onOpenStudio?: () => void;
 }
 
 function fmt(v: number): string {
@@ -108,6 +110,7 @@ export function JournalBacktestDrawer({
   stats,
   killSwitchBypassed,
   onToggleBypassKillSwitch,
+  onOpenStudio,
 }: JournalBacktestDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -411,6 +414,24 @@ export function JournalBacktestDrawer({
                 {isAr ? 'تشغيل الاختبار الآن' : 'Run Backtest'}
               </button>
             </div>
+
+            {onOpenStudio && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenStudio();
+                }}
+                className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/10 px-4 py-2 text-xs font-extrabold text-emerald-300 transition hover:bg-emerald-500/20 cursor-pointer"
+              >
+                <FlaskConical className="h-4 w-4" />
+                <span>
+                  {isAr
+                    ? 'فتح مختبر الاختبار المتقدّم (500–1000 شمعة + فلاتر الاستراتيجيات)'
+                    : 'Open Advanced Backtest Studio (500–1000 bars + Filters)'}
+                </span>
+              </button>
+            )}
 
             {btResult && (
               <>

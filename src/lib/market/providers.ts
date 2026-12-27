@@ -169,10 +169,11 @@ export async function getMarketCandles(
   timeframe: Timeframe,
   limit = 180,
 ): Promise<MarketFeedResponse> {
-  const safeLimit = Math.min(Math.max(limit, 30), 250);
+  const safeLimit = Math.min(Math.max(limit, 30), 1000);
   const cacheKey = `${symbol}:${timeframe}:${safeLimit}`;
   const cached = getCached(cacheKey);
   if (cached) return cached;
+  const binanceTtl = safeLimit > 250 ? 60_000 : 5_000;
 
   if (symbol === 'BTCUSDT') {
     const data = await fetchBinanceVisionCandles(
@@ -181,7 +182,7 @@ export async function getMarketCandles(
       timeframe,
       safeLimit,
     );
-    setCached(cacheKey, data, 5_000);
+    setCached(cacheKey, data, binanceTtl);
     return data;
   }
 
@@ -189,7 +190,7 @@ export async function getMarketCandles(
   if (process.env.TWELVE_DATA_API_KEY) {
     try {
       const spot = await fetchTwelveDataGoldCandles(timeframe, safeLimit);
-      setCached(cacheKey, spot, 30_000);
+      setCached(cacheKey, spot, safeLimit > 250 ? 60_000 : 30_000);
       return spot;
     } catch {
       const fallback = await fetchBinanceVisionCandles(
@@ -199,7 +200,7 @@ export async function getMarketCandles(
         safeLimit,
         'XAUUSD · PAXG LIVE 24/7 (Fallback)',
       );
-      setCached(cacheKey, fallback, 5_000);
+      setCached(cacheKey, fallback, binanceTtl);
       return fallback;
     }
   }
@@ -210,6 +211,6 @@ export async function getMarketCandles(
     timeframe,
     safeLimit,
   );
-  setCached(cacheKey, gold, 5_000);
+  setCached(cacheKey, gold, binanceTtl);
   return gold;
 }

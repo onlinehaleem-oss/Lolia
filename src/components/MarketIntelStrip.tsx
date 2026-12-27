@@ -107,7 +107,7 @@ export function MarketIntelStrip({
     <div className="space-y-2.5">
       {/* Institutional Macro, News Shield, Order Flow & MTF Ribbon */}
       {(macroIntel || pd) && (
-        <div className="card-luxury flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px]">
+        <div className="card-luxury flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[11px]">
           {/* MTF Matrix */}
           {mtfMatrix.length > 0 && (
             <div className="flex items-center gap-1" dir="ltr">
@@ -250,9 +250,9 @@ export function MarketIntelStrip({
       )}
 
       {/* 4 Core KPI Cards */}
-      <div className="grid grid-cols-2 gap-2.5 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         {/* 1. Regime & ADX */}
-        <div className="card-luxury rounded-xl p-3">
+        <div className="card-luxury flex h-full min-w-0 flex-col justify-between rounded-xl p-3">
           <div className="flex items-center justify-between text-[11px] text-[#a1a1aa]">
             <span className="inline-flex items-center gap-1.5 font-medium">
               <Activity className="h-3.5 w-3.5 text-[#F5B82E]" />
@@ -277,7 +277,7 @@ export function MarketIntelStrip({
         </div>
 
         {/* 2. Higher Timeframe Bias */}
-        <div className="card-luxury rounded-xl p-3">
+        <div className="card-luxury flex h-full min-w-0 flex-col justify-between rounded-xl p-3">
           <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#a1a1aa]">
             <Compass className="h-3.5 w-3.5 text-sky-400" />
             {isAr ? 'الفريم الأكبر' : 'HTF Bias'}
@@ -299,7 +299,7 @@ export function MarketIntelStrip({
         </div>
 
         {/* 3. Gold Killzone & Asian Sweep */}
-        <div className="card-luxury rounded-xl p-3">
+        <div className="card-luxury flex h-full min-w-0 flex-col justify-between rounded-xl p-3">
           <div className="flex items-center justify-between text-[11px] text-[#a1a1aa]">
             <span className="inline-flex items-center gap-1.5 font-medium">
               <Timer className="h-3.5 w-3.5 text-violet-400" />
@@ -324,7 +324,7 @@ export function MarketIntelStrip({
         </div>
 
         {/* 4. Pre-Trade Discipline Gate Score */}
-        <div className="card-luxury rounded-xl p-3">
+        <div className="card-luxury flex h-full min-w-0 flex-col justify-between rounded-xl p-3">
           <div className="flex items-center justify-between text-[11px] text-[#a1a1aa]">
             <span className="inline-flex items-center gap-1.5 font-medium">
               <ShieldCheck className="h-3.5 w-3.5 text-[#F5B82E]" />

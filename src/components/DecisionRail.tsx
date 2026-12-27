@@ -422,7 +422,7 @@ export function DecisionRail({
             key={t.id}
             type="button"
             onClick={() => setTab(t.id)}
-            className={`relative py-2.5 text-center transition cursor-pointer ${
+            className={`relative min-h-[40px] px-1 py-2.5 text-center transition cursor-pointer ${
               tab === t.id
                 ? 'bg-[#121215] text-[#F5B82E]'
                 : 'text-[#a1a1aa] hover:text-white'
@@ -522,7 +522,7 @@ export function DecisionRail({
                   )}
                 </div>
 
-                <div className="mt-2.5 grid grid-cols-2 gap-2">
+                <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
                     <label className="mb-1 block text-[10px] text-[#a1a1aa]">
                       {isAr ? 'رأس المال ($)' : 'Account ($)'}

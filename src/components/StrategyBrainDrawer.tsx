@@ -10,6 +10,7 @@ import {
   Copy,
   ExternalLink,
   FileUp,
+  FlaskConical,
   Link2,
   Loader2,
   Plus,
@@ -42,6 +43,7 @@ interface StrategyBrainDrawerProps {
   onToggleStrategy: (id: string, enabled: boolean) => void;
   onAddStrategy: (item: Omit<StrategyModule, 'id' | 'enabled' | 'builtin'>) => void;
   onDeleteStrategy: (id: string) => void;
+  onTestStrategy?: (strategyId: string) => void;
 }
 
 interface AnalyzeUrlResponse {
@@ -120,6 +122,7 @@ export function StrategyBrainDrawer({
   onToggleStrategy,
   onAddStrategy,
   onDeleteStrategy,
+  onTestStrategy,
 }: StrategyBrainDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -775,6 +778,17 @@ export function StrategyBrainDrawer({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {onTestStrategy && (
+                      <button
+                        type="button"
+                        onClick={() => onTestStrategy(s.id)}
+                        className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] font-bold text-emerald-300 transition hover:bg-emerald-500/20 cursor-pointer"
+                        title={isAr ? 'اختبار هذه القاعدة في Backtest Studio' : 'Test in Backtest Studio'}
+                      >
+                        <FlaskConical className="h-3 w-3" />
+                        <span>{isAr ? 'اختبار' : 'Test'}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onToggleStrategy(s.id, !s.enabled)}

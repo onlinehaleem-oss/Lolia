@@ -1221,11 +1221,11 @@ export const InteractiveChart = forwardRef<
     onCustomLinesChangeRef.current?.(activeSymbolRef.current, []);
   };
 
-  const chartHeight = fullscreen
-    ? 'calc(100vh - 118px)'
+  const chartHeightClass = fullscreen
+    ? 'h-[calc(100dvh-138px)] sm:h-[calc(100dvh-114px)]'
     : isReplay
-      ? '360px'
-      : '485px';
+      ? 'h-[310px] sm:h-[370px]'
+      : 'h-[340px] sm:h-[430px] lg:h-[500px] xl:h-[540px]';
 
   return (
     <div
@@ -1235,17 +1235,18 @@ export const InteractiveChart = forwardRef<
           : 'card-luxury overflow-hidden rounded-2xl'
       }
     >
-      {/* Top Chart Ribbon */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e1e22] bg-[#0a0a0c] px-3 py-2 sm:px-4 rounded-t-2xl">
-        <div className="flex flex-wrap items-center gap-1.5">
+      {/* Top Chart Ribbon (Symmetrical 2-row on Mobile, Single row on Desktop) */}
+      <div className="flex flex-col gap-2 rounded-t-2xl border-b border-[#1e1e22] bg-[#0a0a0c] px-2.5 py-2 sm:px-4 lg:flex-row lg:items-center lg:justify-between">
+        {/* Row 1: Timeframes + Mode */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 sm:justify-start">
           {/* Timeframes */}
-          <div className="flex items-center gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5">
+          <div className="flex flex-1 items-center justify-between gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5 sm:flex-none">
             {TIMEFRAMES.map((tf) => (
               <button
                 key={tf}
                 type="button"
                 onClick={() => onSelectTimeframe(tf)}
-                className={`rounded-md px-2 py-1 font-mono text-[11px] font-bold uppercase transition cursor-pointer ${
+                className={`min-h-[30px] flex-1 rounded-md px-2 py-1 font-mono text-[11px] font-bold uppercase transition cursor-pointer sm:flex-none ${
                   timeframe === tf
                     ? 'bg-[#F5B82E] text-[#060606]'
                     : 'text-[#a1a1aa] hover:text-white'
@@ -1267,25 +1268,28 @@ export const InteractiveChart = forwardRef<
           {/* Chart Engine Mode: LOLIA Pro | TradingView | 9:16 */}
           <div className="flex items-center gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5">
             {[
-              { id: 'lolia' as ChartMode, label: isAr ? 'LOLIA برو' : 'LOLIA Pro' },
-              { id: 'tv' as ChartMode, label: 'TradingView' },
-              { id: 'replay' as ChartMode, label: isAr ? 'إعادة 9:16' : '9:16' },
+              { id: 'lolia' as ChartMode, label: isAr ? 'LOLIA' : 'LOLIA' },
+              { id: 'tv' as ChartMode, label: 'TV' },
+              { id: 'replay' as ChartMode, label: isAr ? '9:16' : '9:16' },
             ].map((m) => (
               <button
                 key={m.id}
                 type="button"
                 onClick={() => onSelectChartMode(m.id)}
-                className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                className={`min-h-[30px] rounded-md px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
                   chartMode === m.id
                     ? 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/40'
                     : 'text-[#a1a1aa] hover:text-white'
                 }`}
               >
-                {m.label}
+                {m.id === 'lolia' && !isAr ? 'LOLIA Pro' : m.id === 'tv' ? 'TradingView' : m.label}
               </button>
             ))}
           </div>
+        </div>
 
+        {/* Row 2: Series Style + Camera & Draw Tools */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 lg:justify-end">
           {/* Series Style Switch: Candles | HA | Area */}
           <div className="flex items-center gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5 font-mono text-[10px]">
             {[
@@ -1297,7 +1301,7 @@ export const InteractiveChart = forwardRef<
                 key={st.id}
                 type="button"
                 onClick={() => setChartStyle(st.id)}
-                className={`rounded px-2 py-1 font-bold transition cursor-pointer ${
+                className={`min-h-[30px] rounded px-2 py-1 font-bold transition cursor-pointer ${
                   chartStyle === st.id
                     ? 'bg-[#232329] text-[#F5B82E]'
                     : 'text-[#71717a] hover:text-white'
@@ -1307,93 +1311,92 @@ export const InteractiveChart = forwardRef<
               </button>
             ))}
           </div>
-        </div>
 
-        {/* Camera & Draw Tools */}
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setDrawMode((v) => !v)}
-            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1.5 font-mono text-[10px] font-bold transition cursor-pointer ${
-              drawMode
-                ? 'border-[#F5B82E] bg-[#F5B82E] text-[#060606]'
-                : 'border-[#242429] bg-[#111114] text-[#d4d4d8] hover:border-[#F5B82E]/50'
-            }`}
-            title={isAr ? 'رسم خط دعم/مقاومة أفقي' : 'Click chart to draw H-Line'}
-          >
-            <Minus className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">H-Line</span>
-          </button>
-          {customLineCount > 0 && (
+          <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={clearCustomLines}
-              className="rounded-lg border border-red-500/40 bg-red-500/10 p-1.5 text-red-300 hover:bg-red-500/20 cursor-pointer"
-              title={isAr ? 'مسح الخطوط' : 'Clear H-Lines'}
-              aria-label="Clear H-Lines"
+              onClick={() => setDrawMode((v) => !v)}
+              className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2 py-1.5 font-mono text-[10px] font-bold transition cursor-pointer ${
+                drawMode
+                  ? 'border-[#F5B82E] bg-[#F5B82E] text-[#060606]'
+                  : 'border-[#242429] bg-[#111114] text-[#d4d4d8] hover:border-[#F5B82E]/50'
+              }`}
+              title={isAr ? 'رسم خط دعم/مقاومة أفقي' : 'Click chart to draw H-Line'}
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Minus className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">H-Line</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => smoothZoom(0.72)}
-            className="rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-            title={isAr ? 'تكبير' : 'Zoom In'}
-            aria-label="Zoom In"
-          >
-            <ZoomIn className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => smoothZoom(1.38)}
-            className="rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-            title={isAr ? 'تصغير' : 'Zoom Out'}
-            aria-label="Zoom Out"
-          >
-            <ZoomOut className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={smoothFitAll}
-            className="rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-            title={isAr ? 'عرض الكل' : 'Fit All'}
-            aria-label="Fit All"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={smoothFollowLive}
-            className="rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#F5B82E] transition hover:border-[#F5B82E]/60 cursor-pointer"
-            title={isAr ? 'متابعة السعر الحي' : 'Follow Live'}
-            aria-label="Follow Live"
-          >
-            <Crosshair className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setFullscreen((v) => !v)}
-            className="rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-white cursor-pointer"
-            title={fullscreen ? (isAr ? 'خروج من ملء الشاشة' : 'Exit Fullscreen') : isAr ? 'ملء الشاشة' : 'Fullscreen'}
-            aria-label="Toggle Fullscreen"
-          >
-            {fullscreen ? (
-              <Minimize2 className="h-3.5 w-3.5" />
-            ) : (
-              <Expand className="h-3.5 w-3.5" />
+            {customLineCount > 0 && (
+              <button
+                type="button"
+                onClick={clearCustomLines}
+                className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-red-500/40 bg-red-500/10 p-1.5 text-red-300 hover:bg-red-500/20 cursor-pointer"
+                title={isAr ? 'مسح الخطوط' : 'Clear H-Lines'}
+                aria-label="Clear H-Lines"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
             )}
-          </button>
+            <button
+              type="button"
+              onClick={() => smoothZoom(0.72)}
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
+              title={isAr ? 'تكبير' : 'Zoom In'}
+              aria-label="Zoom In"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => smoothZoom(1.38)}
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
+              title={isAr ? 'تصغير' : 'Zoom Out'}
+              aria-label="Zoom Out"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={smoothFitAll}
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
+              title={isAr ? 'عرض الكل' : 'Fit All'}
+              aria-label="Fit All"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={smoothFollowLive}
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#F5B82E] transition hover:border-[#F5B82E]/60 cursor-pointer"
+              title={isAr ? 'متابعة السعر الحي' : 'Follow Live'}
+              aria-label="Follow Live"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFullscreen((v) => !v)}
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-white cursor-pointer"
+              title={fullscreen ? (isAr ? 'خروج من ملء الشاشة' : 'Exit Fullscreen') : isAr ? 'ملء الشاشة' : 'Fullscreen'}
+              aria-label="Toggle Fullscreen"
+            >
+              {fullscreen ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Expand className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Zero-Re-Render Live OHLCV HUD + Layer Chips */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#16161a] bg-[#08080a] px-3 py-1.5 sm:px-4">
+      <div className="flex flex-col gap-1.5 border-b border-[#16161a] bg-[#08080a] px-2.5 py-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4">
         <div
-          className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums"
+          className="no-scrollbar flex items-center gap-2.5 overflow-x-auto whitespace-nowrap font-mono text-[11px] tabular-nums"
           dir="ltr"
         >
-          <span className="inline-flex items-center gap-1.5 font-bold text-white">
+          <span className="inline-flex shrink-0 items-center gap-1.5 font-bold text-white">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 !isReplay && wsConnected
@@ -1420,7 +1423,7 @@ export const InteractiveChart = forwardRef<
           <span ref={hudTimeRef} className="hidden md:inline text-[10px] text-[#71717a]" />
         </div>
 
-        <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+        <div className="no-scrollbar flex items-center gap-1 overflow-x-auto font-mono text-[10px] sm:flex-wrap">
           {[
             { label: 'SMC', active: showMarkers, toggle: () => setShowMarkers((v) => !v), cls: 'border-[#F5B82E]/50 bg-[#F5B82E]/10 text-[#F5B82E]' },
             { label: 'FVG', active: showFvg, toggle: () => setShowFvg((v) => !v), cls: 'border-sky-400/50 bg-sky-400/10 text-sky-300' },
@@ -1434,7 +1437,7 @@ export const InteractiveChart = forwardRef<
               key={chip.label}
               type="button"
               onClick={chip.toggle}
-              className={`rounded border px-1.5 py-0.5 font-semibold transition cursor-pointer ${
+              className={`shrink-0 rounded border px-2 py-0.5 font-semibold transition cursor-pointer ${
                 chip.active ? chip.cls : 'border-[#242429] text-[#52525b]'
               }`}
             >
@@ -1445,7 +1448,7 @@ export const InteractiveChart = forwardRef<
       </div>
 
       {/* Chart Canvas with Subtle Institutional Watermark */}
-      <div className="relative w-full bg-[#070709]" style={{ height: chartHeight }}>
+      <div className={`relative w-full bg-[#070709] ${chartHeightClass}`}>
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center select-none"
@@ -1552,11 +1555,16 @@ export const InteractiveChart = forwardRef<
           </div>
         </div>
       ) : (
-        <div className="flex items-center justify-between border-t border-[#16161a] bg-[#08080a] px-3.5 py-1.5 text-[10px] text-[#71717a]">
-          <span>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#16161a] bg-[#08080a] px-3 py-1.5 text-[10px] text-[#71717a] sm:px-3.5">
+          <span className="hidden sm:inline">
             {isAr
               ? 'حركة سلسة 60 FPS · اسحب للتمرير الحر · عجلة الماوس للتكبير · انقر مرتين على محور السعر للضبط'
               : '60 FPS smooth interpolation · Kinetic drag-pan · Wheel/pinch zoom · Double-click price axis to auto-fit'}
+          </span>
+          <span className="sm:hidden">
+            {isAr
+              ? 'اسحب للتمرير · قرص بإصبعين للتكبير'
+              : 'Swipe to pan · Pinch to zoom'}
           </span>
           <span className="font-mono text-[#a1a1aa]" dir="ltr">
             {candles.length} bars · {chartStyle.toUpperCase()}
