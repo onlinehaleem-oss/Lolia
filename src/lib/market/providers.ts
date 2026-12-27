@@ -51,18 +51,42 @@ function setCached(key: string, data: MarketFeedResponse, ttlMs: number): void {
   cache.set(key, { data, expiresAt: Date.now() + ttlMs });
 }
 
+export function isGoldWeekendUtc(unixSecOrMs: number, isMs = false): boolean {
+  const date = new Date(isMs ? unixSecOrMs : unixSecOrMs * 1000);
+  const utcDay = date.getUTCDay(); // 0=Sun, 5=Fri, 6=Sat
+  const utcHour = date.getUTCHours();
+  if (utcDay === 6) return true;
+  if (utcDay === 5 && utcHour >= 22) return true;
+  if (utcDay === 0 && utcHour < 23) return true;
+  return false;
+}
+
+export function isSyntheticBarcodeCandles(candles: Candle[]): boolean {
+  const sample = candles.slice(-20);
+  if (sample.length < 8) return false;
+
+  const openCounts = new Map<string, number>();
+  const uniqueHighs = new Set<string>();
+  const uniqueLows = new Set<string>();
+
+  for (const c of sample) {
+    const oKey = c.open.toFixed(2);
+    openCounts.set(oKey, (openCounts.get(oKey) ?? 0) + 1);
+    uniqueHighs.add(c.high.toFixed(2));
+    uniqueLows.add(c.low.toFixed(2));
+  }
+
+  const maxOpenCount = Math.max(...openCounts.values());
+  const mostCommonOpenRatio = maxOpenCount / sample.length;
+
+  return mostCommonOpenRatio >= 0.65 || (uniqueHighs.size <= 2 && uniqueLows.size <= 2);
+}
+
 export function isGoldMarketClosed(
   lastBarTimeSec: number,
   nowMs = Date.now(),
 ): boolean {
-  const now = new Date(nowMs);
-  const utcDay = now.getUTCDay(); // 0=Sun, 5=Fri, 6=Sat
-  const utcHour = now.getUTCHours();
-
-  // Global Gold futures weekend close: Fri 22:00 UTC -> Sun 23:00 UTC
-  if (utcDay === 6) return true;
-  if (utcDay === 5 && utcHour >= 22) return true;
-  if (utcDay === 0 && utcHour < 23) return true;
+  if (isGoldWeekendUtc(nowMs, true)) return true;
 
   // Holiday / stale bar guard (> 90 minutes old)
   const ageSec = nowMs / 1000 - lastBarTimeSec;
@@ -355,25 +379,33 @@ export async function fetchTwelveDataGoldCandles(
     throw new Error(body.message || 'Twelve Data returned no values');
   }
 
-  const candles: Candle[] = [...body.values].reverse().map((v) => {
-    const iso = v.datetime.includes('T') ? v.datetime : `${v.datetime.replace(' ', 'T')}Z`;
-    const o = Number(Number(v.open).toFixed(2));
-    const c = Number(Number(v.close).toFixed(2));
-    const hRaw = Number(Number(v.high).toFixed(2));
-    const lRaw = Number(Number(v.low).toFixed(2));
-    return {
-      time: Math.floor(new Date(iso).getTime() / 1000),
-      open: o,
-      high: Math.max(o, c, hRaw),
-      low: Math.min(o, c, lRaw),
-      close: c,
-      volume: Number(v.volume ?? 0),
-    };
-  });
+  const candles: Candle[] = [...body.values]
+    .reverse()
+    .map((v) => {
+      const iso = v.datetime.includes('T')
+        ? v.datetime
+        : `${v.datetime.replace(' ', 'T')}Z`;
+      const o = Number(Number(v.open).toFixed(2));
+      const c = Number(Number(v.close).toFixed(2));
+      const hRaw = Number(Number(v.high).toFixed(2));
+      const lRaw = Number(Number(v.low).toFixed(2));
+      return {
+        time: Math.floor(new Date(iso).getTime() / 1000),
+        open: o,
+        high: Math.max(o, c, hRaw),
+        low: Math.min(o, c, lRaw),
+        close: c,
+        volume: Number(v.volume ?? 0),
+      };
+    })
+    .filter((c) => !isGoldWeekendUtc(c.time, false));
+
+  if (candles.length < 10 || isSyntheticBarcodeCandles(candles)) {
+    throw new Error('Twelve Data returned synthetic closed-market barcode bars');
+  }
 
   const lastBar = candles[candles.length - 1];
-  // Spot feed can stay live on Sunday — detect closure strictly from bar staleness (> 90m)
-  const marketClosed = lastBar.time > 0 && Date.now() / 1000 - lastBar.time > 5400;
+  const marketClosed = isGoldMarketClosed(lastBar.time);
 
   return {
     symbol: 'XAUUSD',
@@ -403,6 +435,7 @@ export async function getMarketCandles(
     requestedGoldSource !== 'paxg' &&
     options?.preferSpot === true &&
     safeLimit <= 250 &&
+    !isGoldWeekendUtc(Date.now(), true) &&
     Boolean(process.env.TWELVE_DATA_API_KEY);
   const cacheKey =
     symbol === 'XAUUSD'
