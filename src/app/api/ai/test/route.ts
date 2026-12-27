@@ -172,9 +172,7 @@ export async function POST(request: Request) {
 
   const start = Date.now();
   try {
-    const useVertex =
-      apiKey.startsWith('AQ.') ||
-      process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
+    const useVertex = process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
     let text: string | null | undefined;
     if (useVertex) {
       const ai = new GoogleGenAI({ vertexai: true, apiKey });

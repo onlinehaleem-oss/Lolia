@@ -1,3 +1,4 @@
+import { GoogleGenAI } from '@google/genai';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import {
@@ -6,6 +7,7 @@ import {
   type AiProviderId,
 } from '@/lib/ai/providers';
 import {
+  detectPlaceholderRules,
   detectVideoPlatform,
   extractVideoContent,
 } from '@/lib/knowledge/videoExtractor';
@@ -20,14 +22,17 @@ const requestSchema = z.object({
 });
 
 const distilledStrategySchema = z.object({
-  title: z.string().min(2).max(160),
-  titleAr: z.string().min(2).max(160),
+  title: z.string().min(2).max(200),
+  titleAr: z.string().min(2).max(200),
   assetScope: z.enum(['XAUUSD', 'BTCUSDT', 'ALL']),
   regimeScope: z.enum(['TRENDING', 'RANGING', 'VOLATILITY_SHOCK', 'ALL']),
   priority: z.number().min(1).max(100),
-  rules: z.string().min(15).max(3800),
-  summaryAr: z.string().min(5).max(600),
-  summaryEn: z.string().min(5).max(600),
+  rules: z
+    .union([z.string(), z.array(z.string())])
+    .transform((v) => (Array.isArray(v) ? v.join('\n') : v))
+    .pipe(z.string().min(15).max(5000)),
+  summaryAr: z.string().min(5).max(800),
+  summaryEn: z.string().min(5).max(800),
   keyConcepts: z.array(z.string()).max(10).optional(),
 });
 
@@ -46,7 +51,10 @@ const DISTILL_SYSTEM_PROMPT = [
   '  "summaryEn": string (2 crisp English sentences summarizing what the AI learned),',
   '  "keyConcepts": string[] (2-6 short tags like "FVG", "Liquidity Sweep", "CHoCH")',
   '}',
-  'Base rules strictly on the provided content. Do NOT fabricate claims unrelated to the source.',
+  'CRITICAL RULES:',
+  '- Extract SPECIFIC concrete details: exact timeframes (e.g. 1H, 15m, 5m), exact indicators (or explicitly state "Naked charts / zero indicators"), exact patterns/drawings, exact entry trigger, exact SL placement, exact TP/R:R target, and exact skip/invalidation rules.',
+  '- FORBIDDEN placeholder phrasing: NEVER write "presented in the video", "outlined by the presenter", "instructed in the tutorial", "as shown in the video", or "follow the video to".',
+  '- Base rules strictly on actual video audio, visuals, transcript, or user notes. Do NOT fabricate claims unrelated to the source.',
 ].join('\n');
 
 interface CandidateProvider {
@@ -137,23 +145,87 @@ export async function POST(request: Request) {
   try {
     const video = await extractVideoContent(url);
     const notesClean = extraNotes?.trim() ?? '';
-    const meaningfulLength =
-      `${video.title} ${video.description} ${video.transcript} ${notesClean}`.trim()
-        .length;
 
-    if (meaningfulLength < 20) {
+    // 1. Primary YouTube Path: Native Multimodal Video Watching via Gemini Helium (Audio + Visual Charts)
+    // Runs on Google servers directly -> immune to Vercel cloud IP caption blocks!
+    if (platform === 'youtube' && process.env.GEMINI_API_KEY) {
+      const gemStart = Date.now();
+      try {
+        const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+        const promptParts = [
+          DISTILL_SYSTEM_PROMPT,
+          'Watch and listen to the FULL YouTube video (both spoken audio and all on-screen chart drawings/markups/examples).',
+          video.title ? `VIDEO_TITLE: ${video.title}` : null,
+          video.author ? `AUTHOR: ${video.author}` : null,
+          notesClean ? `USER_ADDITIONAL_NOTES:\n${notesClean}` : null,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: [
+            { type: 'text', text: promptParts },
+            { type: 'video', uri: video.canonicalUrl },
+          ],
+        });
+        const rawText = interaction.output_text ?? '';
+        if (rawText.trim()) {
+          const obj = JSON.parse(extractJsonObject(rawText));
+          const validated = distilledStrategySchema.safeParse(obj);
+          if (validated.success && !detectPlaceholderRules(validated.data.rules)) {
+            return NextResponse.json({
+              ok: true,
+              needsNotes: false,
+              provider: 'gemini',
+              model: 'gemini-helium',
+              latencyMs: Date.now() - gemStart,
+              video: { ...video, quality: 'full_video_multimodal' as const },
+              strategy: {
+                title: validated.data.title.trim(),
+                titleAr: validated.data.titleAr.trim(),
+                sourceType: 'video' as const,
+                sourceRef: video.canonicalUrl,
+                assetScope: validated.data.assetScope,
+                regimeScope: validated.data.regimeScope,
+                priority: Math.round(
+                  Math.min(100, Math.max(1, validated.data.priority)),
+                ),
+                rules: validated.data.rules.trim().slice(0, 3800),
+                summaryAr: validated.data.summaryAr.trim(),
+                summaryEn: validated.data.summaryEn.trim(),
+                keyConcepts: validated.data.keyConcepts ?? [],
+              },
+            });
+          }
+        }
+      } catch {
+        // Fall through cleanly to transcript/notes distillation path below
+      }
+    }
+
+    // 2. Anti-Hallucination Gate: NEVER run text LLM on a bare title with no real transcript/notes!
+    const hasRealTranscript = video.transcript.length >= 250;
+    const hasRealNotes = notesClean.length >= 60;
+    const hasSubstantiveDesc =
+      video.description.length >= 300 &&
+      /(entry|stop|tp|sl|fvg|order block|choch|bos|ema|rsi|liquidity|scalp|swing|strategy|دخول|ستوب|وقف|هدف)/i.test(
+        video.description,
+      );
+
+    if (!hasRealTranscript && !hasRealNotes && !hasSubstantiveDesc) {
       return NextResponse.json({
         ok: false,
         needsNotes: true,
         video,
         errorAr:
           platform === 'tiktok'
-            ? 'تم التعرف على رابط TikTok، لكن المنصة لم تعرض النص المنطوق لهذا الفيديو. اكتب 2–3 سطور تلخص فكرة الاستراتيجية في خانة الملاحظات الإضافية ثم اضغط التحليل مرة أخرى.'
-            : 'تم التعرف على رابط YouTube، لكن لا يوجد وصف أو نص تفريغ متاح لهذا الفيديو. أضف ملخصاً قصيراً في خانة الملاحظات ثم أعد التحليل.',
+            ? 'تم التعرف على رابط TikTok، لكن المنصة لم تعرض النص المنطوق لهذا الفيديو. حمّل المقطع/الصوت في تبويب (فيديو · صوت) لتفريغه عبر Whisper، أو الصق ملخص الاستراتيجية في الملاحظات (60+ حرف).'
+            : 'لم يُتح تفريغ صوتي كافٍ لهذا الرابط ولم تنجح المشاهدة المباشرة الآن. الصق نص التفريغ أو أهم القواعد في الملاحظات (60+ حرف) أو ارفع المقطع في تبويب (فيديو · صوت) حتى لا يكتب الذكاء قواعد فارغة.',
         errorEn:
           platform === 'tiktok'
-            ? 'TikTok link detected, but no spoken transcript/caption was exposed for this clip. Add 2–3 lines of notes summarizing the setup and click Analyze again.'
-            : 'YouTube link detected, but no transcript or description was exposed. Add a short summary in the notes box and click Analyze again.',
+            ? 'TikTok did not expose spoken captions for this clip. Upload the video/audio in the PDF/Video-Audio tab (Groq Whisper) or paste 60+ chars of notes so rules stay accurate.'
+            : 'No spoken transcript was exposed and direct video watching was unavailable. Paste transcript/rules in notes (60+ chars) or upload the clip in the Video/Audio tab to prevent fake placeholder rules.',
       });
     }
 
@@ -208,6 +280,10 @@ export async function POST(request: Request) {
         const validated = distilledStrategySchema.safeParse(obj);
         if (!validated.success) {
           lastError = `${c.provider}/${c.model}: invalid strategy JSON schema`;
+          continue;
+        }
+        if (detectPlaceholderRules(validated.data.rules)) {
+          lastError = `${c.provider}/${c.model}: rejected generic placeholder rules`;
           continue;
         }
 

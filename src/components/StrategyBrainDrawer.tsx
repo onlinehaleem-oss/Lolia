@@ -54,7 +54,7 @@ interface AnalyzeUrlResponse {
   model?: string;
   latencyMs?: number;
   video?: ExtractedVideoInfo;
-  fileMeta?: { name: string; pages: number; wordCount: number };
+  fileMeta?: { name: string; pages: number; wordCount: number; kind?: string };
   strategy?: {
     title: string;
     titleAr: string;
@@ -106,9 +106,11 @@ function qualityBadgeText(
   q: ExtractedVideoInfo['quality'] | undefined,
   isAr: boolean,
 ): string {
+  if (q === 'full_video_multimodal')
+    return isAr ? 'مشاهدة كاملة (صوت + شارت)' : 'Full Video (Audio + Charts)';
   if (q === 'full_transcript') return isAr ? 'تفريغ صوتي كامل' : 'Full Transcript';
   if (q === 'description_only') return isAr ? 'وصف الفيديو' : 'Video Caption';
-  if (q === 'metadata_only') return isAr ? 'بيانات أساسية' : 'Basic Metadata';
+  if (q === 'metadata_only') return isAr ? 'بيانات أساسية فقط' : 'Metadata Only';
   return isAr ? 'محدود' : 'Minimal';
 }
 
@@ -200,7 +202,7 @@ export function StrategyBrainDrawer({
       if (data.ok && data.strategy) {
         setTitle(data.strategy.title);
         setTitleAr(data.strategy.titleAr);
-        setSourceType('book');
+        setSourceType(data.strategy.sourceType);
         setSourceRef(data.strategy.sourceRef);
         setAssetScope(data.strategy.assetScope);
         setRegimeScope(data.strategy.regimeScope);
@@ -433,7 +435,7 @@ export function StrategyBrainDrawer({
                         : 'text-[#a1a1aa] hover:text-white'
                     }`}
                   >
-                    {isAr ? 'كتاب / PDF · TXT' : 'Book / PDF · TXT'}
+                    {isAr ? 'كتاب PDF / فيديو · صوت' : 'PDF · Video / Audio'}
                   </button>
                 </div>
 
@@ -472,7 +474,15 @@ export function StrategyBrainDrawer({
                     {analyzing ? (
                       <>
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        <span>{isAr ? 'جاري التحليل...' : 'Analyzing...'}</span>
+                        <span>
+                          {detectedPlatform === 'youtube'
+                            ? isAr
+                              ? 'جاري مشاهدة وتحليل الفيديو...'
+                              : 'Watching & analyzing...'
+                            : isAr
+                              ? 'جاري التحليل...'
+                              : 'Analyzing...'}
+                        </span>
                       </>
                     ) : (
                       <>
@@ -489,7 +499,7 @@ export function StrategyBrainDrawer({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown"
+                    accept=".pdf,.txt,.md,.mp4,.mp3,.m4a,.wav,.webm,.ogg,application/pdf,text/plain,text/markdown,audio/*,video/*"
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0] ?? null;
@@ -509,8 +519,8 @@ export function StrategyBrainDrawer({
                       {selectedFile
                         ? selectedFile.name
                         : isAr
-                          ? 'اختر ملف كتاب أو فصل PDF / TXT / MD (حتى 4MB)'
-                          : 'Choose a book/chapter PDF / TXT / MD (max 4MB)'}
+                          ? 'اختر ملف PDF/TXT أو فيديو/صوت TikTok (MP4/MP3 حتى 4MB)'
+                          : 'Choose PDF/TXT or TikTok Video/Audio (MP4/MP3 max 4MB)'}
                     </span>
                   </button>
                   <button

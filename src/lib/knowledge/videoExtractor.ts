@@ -1,5 +1,6 @@
 export type VideoPlatform = 'youtube' | 'tiktok';
 export type ExtractionQuality =
+  | 'full_video_multimodal'
   | 'full_transcript'
   | 'description_only'
   | 'metadata_only'
@@ -95,6 +96,15 @@ export function parseTranscriptXml(xml: string): string {
   return decodeHtmlEntities(stripped).replace(/\s+/g, ' ').trim();
 }
 
+const PLACEHOLDER_RULE_RE =
+  /(presented in the video|outlined by the presenter|instructed in the tutorial|shown in the video|shown by the presenter|according to the video|as explained in the video|follow the video to|method shown|criteria presented|signals outlined)/i;
+
+export function detectPlaceholderRules(rules: string): boolean {
+  const clean = rules.trim();
+  if (clean.length < 80) return true;
+  return PLACEHOLDER_RULE_RE.test(clean);
+}
+
 function countWords(text: string): number {
   const clean = text.trim();
   if (!clean) return 0;
@@ -134,28 +144,29 @@ async function extractYouTube(rawUrl: string): Promise<ExtractedVideoInfo> {
     // Continue to player API fallback
   }
 
-  // 2. Public YouTube player metadata & caption tracks
-  try {
-    const playerRes = await fetch(
-      'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          videoId,
-          context: {
-            client: {
-              clientName: 'ANDROID',
-              clientVersion: '20.10.38',
-            },
-          },
-        }),
-        signal: AbortSignal.timeout(10_000),
-        cache: 'no-store',
-      },
-    );
+  // 2. Public YouTube player metadata & caption tracks (ANDROID -> IOS client fallback)
+  const playerClients = [
+    { clientName: 'ANDROID', clientVersion: '20.10.38' },
+    { clientName: 'IOS', clientVersion: '20.10.4', deviceModel: 'iPhone16,2' },
+  ];
+  for (const client of playerClients) {
+    if (transcript.length >= 120) break;
+    try {
+      const playerRes = await fetch(
+        'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            videoId,
+            context: { client },
+          }),
+          signal: AbortSignal.timeout(10_000),
+          cache: 'no-store',
+        },
+      );
 
-    if (playerRes.ok) {
+      if (!playerRes.ok) continue;
       const pJson = (await playerRes.json()) as {
         videoDetails?: {
           title?: string;
@@ -175,7 +186,7 @@ async function extractYouTube(rawUrl: string): Promise<ExtractedVideoInfo> {
       const vd = pJson.videoDetails;
       if (vd?.title && !title) title = vd.title.trim();
       if (vd?.author && !author) author = vd.author.trim();
-      if (vd?.shortDescription) {
+      if (vd?.shortDescription && !description) {
         description = vd.shortDescription.trim().slice(0, MAX_DESC_CHARS);
       }
 
@@ -193,16 +204,19 @@ async function extractYouTube(rawUrl: string): Promise<ExtractedVideoInfo> {
           });
           if (capRes.ok) {
             const rawXml = await capRes.text();
-            transcript = parseTranscriptXml(rawXml).slice(
+            const parsedTr = parseTranscriptXml(rawXml).slice(
               0,
               MAX_TRANSCRIPT_CHARS,
             );
+            if (parsedTr.length > transcript.length) {
+              transcript = parsedTr;
+            }
           }
         }
       }
+    } catch {
+      // Try next client or gracefully return oEmbed metadata
     }
-  } catch {
-    // Gracefully return oEmbed metadata
   }
 
   const combined = `${title} ${description} ${transcript}`.trim();

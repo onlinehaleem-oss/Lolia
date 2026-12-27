@@ -635,7 +635,6 @@ export async function runGeminiAnalyst(params: {
         const apiKey = process.env.GEMINI_API_KEY!;
         const start = Date.now();
         const useVertexExpress =
-          apiKey.startsWith('AQ.') ||
           process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
         const fullPrompt = `${OPENAI_SYSTEM_PROMPT}\n\n${userPrompt}`;
         if (useVertexExpress) {

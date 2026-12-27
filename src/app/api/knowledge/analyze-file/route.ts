@@ -5,19 +5,24 @@ import {
   callOpenAiCompatibleChat,
   extractJsonObject,
 } from '@/lib/ai/providers';
+import { detectPlaceholderRules } from '@/lib/knowledge/videoExtractor';
 
-const MAX_FILE_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_FILE_BYTES = 4 * 1024 * 1024; // 4 MB (Vercel serverless safe)
 const MAX_TEXT_CHARS = 14_000;
+const MEDIA_EXTS = ['.mp4', '.mp3', '.m4a', '.wav', '.webm', '.ogg'];
 
 const distilledSchema = z.object({
-  title: z.string().min(2).max(160),
-  titleAr: z.string().min(2).max(160),
+  title: z.string().min(2).max(200),
+  titleAr: z.string().min(2).max(200),
   assetScope: z.enum(['XAUUSD', 'BTCUSDT', 'ALL']),
   regimeScope: z.enum(['TRENDING', 'RANGING', 'VOLATILITY_SHOCK', 'ALL']),
   priority: z.number().min(1).max(100),
-  rules: z.string().min(15).max(3800),
-  summaryAr: z.string().min(5).max(600),
-  summaryEn: z.string().min(5).max(600),
+  rules: z
+    .union([z.string(), z.array(z.string())])
+    .transform((v) => (Array.isArray(v) ? v.join('\n') : v))
+    .pipe(z.string().min(15).max(5000)),
+  summaryAr: z.string().min(5).max(800),
+  summaryEn: z.string().min(5).max(800),
   keyConcepts: z.array(z.string()).max(10).optional(),
 });
 
@@ -58,15 +63,19 @@ export async function POST(request: Request) {
 
     const name = file.name || 'document';
     const lower = name.toLowerCase();
+    const isMedia = MEDIA_EXTS.some((ext) => lower.endsWith(ext));
     const allowed =
-      lower.endsWith('.pdf') || lower.endsWith('.txt') || lower.endsWith('.md');
+      isMedia ||
+      lower.endsWith('.pdf') ||
+      lower.endsWith('.txt') ||
+      lower.endsWith('.md');
 
     if (!allowed) {
       return NextResponse.json(
         {
           ok: false,
-          errorAr: 'الصيغ المدعومة حالياً: PDF و TXT و MD فقط.',
-          errorEn: 'Only PDF, TXT, and MD files are supported.',
+          errorAr: 'الصيغ المدعومة: PDF / TXT / MD وملفات الفيديو/الصوت MP4 / MP3 / M4A / WAV / WEBM / OGG.',
+          errorEn: 'Supported formats: PDF, TXT, MD, and audio/video MP4, MP3, M4A, WAV, WEBM, OGG.',
         },
         { status: 400 },
       );
@@ -86,7 +95,46 @@ export async function POST(request: Request) {
     let extracted = '';
     let pages = 1;
 
-    if (lower.endsWith('.pdf')) {
+    if (isMedia) {
+      const groqKey = process.env.GROQ_API_KEY;
+      if (!groqKey) {
+        return NextResponse.json(
+          {
+            ok: false,
+            errorAr: 'تفريغ الفيديو/الصوت يتطلب GROQ_API_KEY مفعّل.',
+            errorEn: 'Audio/video transcription requires GROQ_API_KEY.',
+          },
+          { status: 503 },
+        );
+      }
+      const wForm = new FormData();
+      wForm.append('file', file, name);
+      wForm.append('model', 'whisper-large-v3-turbo');
+      wForm.append('response_format', 'json');
+      const wRes = await fetch(
+        'https://api.groq.com/openai/v1/audio/transcriptions',
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${groqKey}` },
+          body: wForm,
+          signal: AbortSignal.timeout(25_000),
+          cache: 'no-store',
+        },
+      );
+      if (!wRes.ok) {
+        const wErr = await wRes.text().catch(() => '');
+        return NextResponse.json(
+          {
+            ok: false,
+            errorAr: `تعذر تفريغ الصوت عبر Whisper (HTTP ${wRes.status}).`,
+            errorEn: `Whisper transcription failed (HTTP ${wRes.status}): ${wErr.slice(0, 120)}`,
+          },
+          { status: 502 },
+        );
+      }
+      const wJson = (await wRes.json()) as { text?: string };
+      extracted = String(wJson.text ?? '').replace(/\s+/g, ' ').trim();
+    } else if (lower.endsWith('.pdf')) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       const res = await extractText(bytes, { mergePages: true });
       pages = res.totalPages ?? 1;
@@ -182,16 +230,25 @@ export async function POST(request: Request) {
           lastErr = `${c.provider}/${c.model}: invalid JSON schema`;
           continue;
         }
+        if (detectPlaceholderRules(parsed.data.rules)) {
+          lastErr = `${c.provider}/${c.model}: rejected generic placeholder rules`;
+          continue;
+        }
         return NextResponse.json({
           ok: true,
           provider: c.provider,
-          model: c.model,
+          model: isMedia ? `whisper-large-v3-turbo+${c.model}` : c.model,
           latencyMs: res.latencyMs,
-          fileMeta: { name, pages, wordCount },
+          fileMeta: {
+            name,
+            pages,
+            wordCount,
+            kind: isMedia ? 'audio_video_whisper' : 'document',
+          },
           strategy: {
             title: parsed.data.title.trim(),
             titleAr: parsed.data.titleAr.trim(),
-            sourceType: 'book' as const,
+            sourceType: isMedia ? ('video' as const) : ('book' as const),
             sourceRef: name,
             assetScope: parsed.data.assetScope,
             regimeScope: parsed.data.regimeScope,
