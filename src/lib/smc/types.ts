@@ -190,6 +190,30 @@ export interface AiThesisSummary {
   failoverUsed?: string | null;
 }
 
+export interface CustomStrategyCheck {
+  id: string;
+  labelAr: string;
+  labelEn: string;
+  passed: boolean;
+}
+
+export interface CustomStrategyEvaluation {
+  strategyId: string;
+  title: string;
+  titleAr: string;
+  priority: number;
+  side: 'BUY' | 'SELL';
+  matchedCount: number;
+  totalChecks: number;
+  pct: number;
+  triggered: boolean;
+  nakedChartHint: boolean;
+  targetRr: number;
+  slRule: 'SWEEP_WICK' | 'STRUCTURE';
+  checks: CustomStrategyCheck[];
+  customSetup: TradeSetup | null;
+}
+
 export interface SmcAnalysisResult {
   lastPrice: number;
   lastCandleTime: number;
@@ -233,4 +257,6 @@ export interface SmcAnalysisResult {
   signalQuality?: SignalQualitySummary;
   vwapSeries?: EmaPoint[];
   aiThesis?: AiThesisSummary | null;
+  customStrategyMatches?: CustomStrategyEvaluation[];
+  activeCustomStrategy?: CustomStrategyEvaluation | null;
 }

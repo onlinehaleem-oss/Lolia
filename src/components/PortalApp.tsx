@@ -1218,6 +1218,7 @@ export function PortalApp({
           newsBlackout: activeNewsBlackout,
           dailyLossLocked: !isReplay && dailyLossLocked,
           macroIntel: activeMacroIntel,
+          customStrategies: customStrategies.filter((s) => s.enabled),
         },
       ),
     [
@@ -1230,6 +1231,7 @@ export function PortalApp({
       activeNewsBlackout,
       dailyLossLocked,
       activeMacroIntel,
+      customStrategies,
     ],
   );
 
@@ -1839,6 +1841,7 @@ export function PortalApp({
                 symbol={displaySymbol}
                 timeframe={timeframe}
                 macroIntel={activeMacroIntel}
+                customStrategies={customStrategies.filter((s) => s.enabled)}
                 analysis={effectiveAnalysis}
                 aiSource={aiSource}
                 aiProvider={aiProvider}

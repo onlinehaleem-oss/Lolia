@@ -69,6 +69,7 @@ interface DecisionRailProps {
   symbol: SymbolId;
   timeframe?: Timeframe;
   macroIntel?: MacroIntelResponse | null;
+  customStrategies?: StrategyModule[];
   analysis: SmcAnalysisResult;
   aiSource: string;
   aiProvider: AiProviderId;
@@ -154,6 +155,7 @@ export function DecisionRail({
   symbol,
   timeframe = '15m',
   macroIntel = null,
+  customStrategies = [],
   analysis,
   aiSource,
   aiProvider,
@@ -220,6 +222,14 @@ export function DecisionRail({
             rvol: analysis.structure.rvol ?? null,
             premiumDiscount: analysis.structure.premiumDiscount,
           },
+          customStrategies: customStrategies
+            .filter((s) => !s.builtin && s.enabled)
+            .slice(0, 6)
+            .map((s) => ({
+              title: s.title,
+              titleAr: s.titleAr,
+              rules: s.rules.slice(0, 1200),
+            })),
           macroIntel,
         }),
       });
@@ -636,6 +646,71 @@ export function DecisionRail({
         {/* TAB 1: SETUP + LOT SIZER + ACTIVE TRADE EXIT MONITOR */}
         {tab === 'setup' && (
           <div className="space-y-4">
+            {/* Live Applied Custom Strategy Checklist */}
+            {analysis.activeCustomStrategy && (
+              <div
+                className={`rounded-xl border p-3 text-xs ${
+                  analysis.activeCustomStrategy.triggered
+                    ? 'border-emerald-500/50 bg-emerald-500/10'
+                    : 'border-[#F5B82E]/35 bg-[#0c0c11]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10px] font-bold text-[#F5B82E]">
+                      {isAr
+                        ? 'استراتيجيتك المطبّقة حياً على الشارت'
+                        : 'Your Strategy Live on Chart'}
+                    </div>
+                    <div className="truncate font-bold text-white">
+                      {isAr
+                        ? analysis.activeCustomStrategy.titleAr
+                        : analysis.activeCustomStrategy.title}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 font-mono text-[10px] font-extrabold">
+                    <span className="rounded bg-[#1a1a22] px-1.5 py-0.5 text-[#F5B82E]">
+                      P{analysis.activeCustomStrategy.priority}
+                    </span>
+                    <span
+                      className={`rounded px-1.5 py-0.5 ${
+                        analysis.activeCustomStrategy.triggered
+                          ? 'bg-emerald-500/25 text-emerald-200'
+                          : 'bg-[#F5B82E]/15 text-[#F5B82E]'
+                      }`}
+                    >
+                      {analysis.activeCustomStrategy.triggered
+                        ? isAr ? 'مكتملة ✓' : 'LIVE ✓'
+                        : `${analysis.activeCustomStrategy.matchedCount}/${analysis.activeCustomStrategy.totalChecks}`}
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-2 grid grid-cols-2 gap-1.5 text-[10px]">
+                  {analysis.activeCustomStrategy.checks.map((chk) => (
+                    <div
+                      key={chk.id}
+                      className={`flex items-center gap-1 rounded-md border px-2 py-1 ${
+                        chk.passed
+                          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                          : 'border-[#23232c] bg-[#08080b] text-[#a1a1aa]'
+                      }`}
+                    >
+                      {chk.passed ? (
+                        <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                      ) : (
+                        <Clock className="h-3 w-3 shrink-0 text-[#F5B82E]" />
+                      )}
+                      <span className="truncate">{isAr ? chk.labelAr : chk.labelEn}</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="mt-1.5 flex items-center justify-between font-mono text-[9px] text-[#a1a1aa]" dir="ltr">
+                  <span>SL: {analysis.activeCustomStrategy.slRule === 'SWEEP_WICK' ? 'SWEEP WICK' : 'STRUCTURE'}</span>
+                  <span>TARGET: 1:{analysis.activeCustomStrategy.targetRr}</span>
+                </div>
+              </div>
+            )}
+
             {analysis.setup ? (
               <div>
                 {!activePosition && analysis.setup.status === 'MISSED_RAN_AWAY' ? (

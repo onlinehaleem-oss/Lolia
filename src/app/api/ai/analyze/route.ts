@@ -115,13 +115,6 @@ export async function POST(request: Request) {
           }
         : null;
 
-    const smc = analyzeMarketSmc(candles, parsed.data.activePosition ?? null, {
-      symbol: parsed.data.symbol,
-      htfBias,
-      newsBlackout: macroNews,
-      macroIntel: parsed.data.macroIntel ?? null,
-    });
-
     let customStrategies: StrategyModule[] =
       parsed.data.customStrategies ?? [];
 
@@ -161,6 +154,14 @@ export async function POST(request: Request) {
         // Ignore missing table / unauthenticated gracefully
       }
     }
+
+    const smc = analyzeMarketSmc(candles, parsed.data.activePosition ?? null, {
+      symbol: parsed.data.symbol,
+      htfBias,
+      newsBlackout: macroNews,
+      macroIntel: parsed.data.macroIntel ?? null,
+      customStrategies,
+    });
 
     const response = await runGeminiAnalyst({
       symbol: parsed.data.symbol,

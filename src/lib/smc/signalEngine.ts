@@ -1,3 +1,5 @@
+import { evaluateCustomStrategiesOnChart } from '@/lib/knowledge/strategyCompiler';
+import type { StrategyModule } from '@/lib/knowledge/types';
 import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import type { Candle, SymbolId } from '@/lib/market/types';
 import { evaluateDisciplineGate } from '@/lib/strategy/disciplineGate';
@@ -326,6 +328,7 @@ export function analyzeMarketSmc(
     newsBlackout?: { active: boolean; title?: string; minutesUntil?: number } | null;
     dailyLossLocked?: boolean;
     macroIntel?: MacroIntelResponse | null;
+    customStrategies?: StrategyModule[];
   },
 ): SmcAnalysisResult {
   const symbol: SymbolId = options?.symbol ?? activePosition?.symbol ?? 'XAUUSD';
@@ -992,6 +995,25 @@ export function analyzeMarketSmc(
       extremePdTrap,
     });
 
+  const customStrategyMatches = evaluateCustomStrategiesOnChart({
+    strategies: options?.customStrategies ?? [],
+    symbol,
+    direction,
+    closedCandles,
+    lastPrice,
+    atr,
+    structure: dirStructure,
+    session,
+    htfBias,
+    macroIntel: options?.macroIntel ?? null,
+    baseSetup: setup,
+    fvgNearOrRetested,
+    obIsNearby,
+    opposingSweepTrap,
+    extremePdTrap,
+  });
+  const activeCustomStrategy = customStrategyMatches[0] ?? null;
+
   const baseIntel = {
     regime,
     session,
@@ -1006,6 +1028,8 @@ export function analyzeMarketSmc(
     playbookMode,
     macroAlignment,
     signalQuality: makeQuality('WAIT', setup),
+    customStrategyMatches,
+    activeCustomStrategy,
   };
 
   // Active Position Monitoring -> EXIT / HOLD decisions take priority!
@@ -1233,6 +1257,28 @@ export function analyzeMarketSmc(
     verdict = setup.side === 'BUY' ? 'ENTER_BUY' : 'ENTER_SELL';
   }
 
+  // Executable User-Learned Strategy Override: when ALL compiled rules of the user's
+  // top active strategy are met on live closed candles (+ Gate & Trap Guards clear),
+  // apply its custom SL/TP geometry and trigger ENTER directly on the chart!
+  let matchedUserStrategyTriggered = false;
+  if (
+    activeCustomStrategy?.triggered &&
+    activeCustomStrategy.customSetup &&
+    !setupIsInvalidated &&
+    !setupIsMissed &&
+    !opposingSweepTrap &&
+    disciplineGate.approved
+  ) {
+    setup = { ...activeCustomStrategy.customSetup, status: 'ACTIVE' };
+    verdict = setup.side === 'BUY' ? 'ENTER_BUY' : 'ENTER_SELL';
+    matchedUserStrategyTriggered = true;
+    if (!citedStrategies.includes(activeCustomStrategy.strategyId)) {
+      citedStrategies.unshift(activeCustomStrategy.strategyId);
+    }
+    baseIntel.activeStrategyAr = activeCustomStrategy.titleAr;
+    baseIntel.activeStrategyEn = activeCustomStrategy.title;
+  }
+
   if (setup) {
     const status: SetupStatus = setupIsInvalidated
       ? 'INVALIDATED'
@@ -1244,7 +1290,21 @@ export function analyzeMarketSmc(
     setup = { ...setup, status };
   }
 
-  baseIntel.signalQuality = makeQuality(verdict, setup);
+  const finalQuality = makeQuality(verdict, setup);
+  if (matchedUserStrategyTriggered && activeCustomStrategy) {
+    const boostedScore = Math.max(finalQuality.score, 85);
+    finalQuality.score = boostedScore;
+    finalQuality.grade = boostedScore >= 90 ? 'A+' : 'A';
+    finalQuality.reasonsAr.unshift(
+      `✓ تطابق كامل مع استراتيجيتك: ${activeCustomStrategy.titleAr}`,
+    );
+    finalQuality.reasonsEn.unshift(
+      `✓ Matched your strategy: ${activeCustomStrategy.title}`,
+    );
+    finalQuality.reasonsAr = finalQuality.reasonsAr.slice(0, 4);
+    finalQuality.reasonsEn = finalQuality.reasonsEn.slice(0, 4);
+  }
+  baseIntel.signalQuality = finalQuality;
 
   if (setup?.status === 'MISSED_RAN_AWAY') {
     const patternPrefixAr = hasDoubleTop

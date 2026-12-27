@@ -25,6 +25,7 @@ export interface SmcPrimitiveData {
   showFvg: boolean;
   showTrend: boolean;
   showLevels: boolean;
+  usePoiLabel?: boolean;
 }
 
 function roundRectPath(
@@ -244,7 +245,10 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
             ctx.strokeRect(x, topPx, wPx, hPx);
             ctx.setLineDash([]);
 
-            const bW = 32 * hpr;
+            const label = data.usePoiLabel
+              ? isBull ? 'POI · OB+' : 'POI · OB-'
+              : isBull ? 'OB+' : 'OB-';
+            const bW = (data.usePoiLabel ? 64 : 32) * hpr;
             const bH = 14 * vpr;
             const bX = Math.max(
               4 * hpr,
@@ -263,7 +267,7 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
             ctx.font = `700 ${Math.round(9 * vpr)}px ui-monospace, monospace`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(isBull ? 'OB+' : 'OB-', bX + bW / 2, bY + bH / 2 + 0.4 * vpr);
+            ctx.fillText(label, bX + bW / 2, bY + bH / 2 + 0.4 * vpr);
           }
         }
 

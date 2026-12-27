@@ -27,6 +27,16 @@ const requestSchema = z.object({
     rvol: z.number().nullable().optional(),
     premiumDiscount: z.any().nullable().optional(),
   }),
+  customStrategies: z
+    .array(
+      z.object({
+        title: z.string(),
+        titleAr: z.string().optional(),
+        rules: z.string(),
+      }),
+    )
+    .max(8)
+    .optional(),
   macroIntel: z.any().nullable().optional(),
 });
 
@@ -76,11 +86,13 @@ export async function POST(request: Request) {
     );
   }
 
-  const { symbol, timeframe, analysis, macroIntel } = parsed.data;
+  const { symbol, timeframe, analysis, customStrategies, macroIntel } = parsed.data;
   const userPrompt = JSON.stringify({
     symbol,
     timeframe,
     analysis,
+    activeUserStrategies:
+      customStrategies && customStrategies.length > 0 ? customStrategies : null,
     macroIntel: macroIntel ?? null,
   });
 

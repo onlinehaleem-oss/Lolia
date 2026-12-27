@@ -1319,11 +1319,13 @@ export const InteractiveChart = forwardRef<
       showFvg,
       showTrend,
       showLevels,
+      usePoiLabel: Boolean(analysis.activeCustomStrategy),
     });
   }, [
     cleanCandles,
     analysis.structure,
     analysis.setup,
+    analysis.activeCustomStrategy,
     activePosition,
     showFvg,
     showTrend,
@@ -1683,6 +1685,50 @@ export const InteractiveChart = forwardRef<
         </div>
 
         <div className="no-scrollbar flex items-center gap-1 overflow-x-auto font-mono text-[10px] sm:flex-wrap">
+          {analysis.activeCustomStrategy && (
+            <span
+              className={`shrink-0 rounded border px-2 py-0.5 font-sans text-[10px] font-bold ${
+                analysis.activeCustomStrategy.triggered
+                  ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
+                  : analysis.activeCustomStrategy.pct >= 50
+                    ? 'border-[#F5B82E]/60 bg-[#F5B82E]/15 text-[#F5B82E]'
+                    : 'border-[#2c2c34] bg-[#141418] text-[#a1a1aa]'
+              }`}
+              title={
+                isAr
+                  ? analysis.activeCustomStrategy.titleAr
+                  : analysis.activeCustomStrategy.title
+              }
+            >
+              {isAr
+                ? analysis.activeCustomStrategy.titleAr.slice(0, 22)
+                : analysis.activeCustomStrategy.title.slice(0, 22)}
+              {' · '}
+              {analysis.activeCustomStrategy.triggered
+                ? '✓'
+                : `${analysis.activeCustomStrategy.matchedCount}/${analysis.activeCustomStrategy.totalChecks}`}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const isNaked = !showEma && !showVwap;
+              setShowEma(isNaked);
+              setShowVwap(isNaked);
+            }}
+            className={`shrink-0 rounded border px-2 py-0.5 font-semibold transition cursor-pointer ${
+              !showEma && !showVwap
+                ? 'border-[#F5B82E] bg-[#F5B82E]/20 text-[#F5B82E]'
+                : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#3a3a44] hover:text-white'
+            }`}
+            title={
+              isAr
+                ? 'شارت نظيف (إخفاء المؤشرات EMA/VWAP)'
+                : 'Naked chart (hide EMA/VWAP indicators)'
+            }
+          >
+            Naked
+          </button>
           {[
             { label: 'SMC', active: showMarkers, toggle: () => setShowMarkers((v) => !v), cls: 'border-[#F5B82E]/50 bg-[#F5B82E]/10 text-[#F5B82E]' },
             { label: 'FVG', active: showFvg, toggle: () => setShowFvg((v) => !v), cls: 'border-sky-400/50 bg-sky-400/10 text-sky-300' },
