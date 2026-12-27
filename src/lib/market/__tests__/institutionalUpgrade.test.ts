@@ -9,6 +9,7 @@ import { REPLAY_PRESET_CANDLES } from '@/lib/market/replayPreset';
 import { detectSmcStructure } from '@/lib/smc/detector';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import { classifyBtcOrderFlow, evaluateNewsBlackout } from '../macroIntel';
+import { pickBestOpportunity, type RadarCell } from '../radarScanner';
 
 describe('Institutional Upgrade (Stages 1-3)', () => {
   it('evaluateNewsBlackout activates ±30m blackout and finds next upcoming event', () => {
@@ -153,5 +154,41 @@ describe('Institutional Upgrade (Stages 1-3)', () => {
     expect(bt.winRate).toBeGreaterThanOrEqual(0);
     expect(bt.winRate).toBeLessThanOrEqual(100);
     expect(bt.maxDrawdownR).toBeGreaterThanOrEqual(0);
+  });
+
+  it('pickBestOpportunity prioritizes actionable ENTER setups over WAIT cells', () => {
+    const cells: RadarCell[] = [
+      {
+        symbol: 'XAUUSD',
+        timeframe: '5m',
+        lastPrice: 3615,
+        verdict: 'WAIT',
+        side: 'BUY',
+        confidence: 60,
+        gateScore: 3,
+        gateMax: 6,
+        gateApproved: false,
+        riskReward: 2.1,
+        headlineAr: '',
+        headlineEn: '',
+      },
+      {
+        symbol: 'BTCUSDT',
+        timeframe: '15m',
+        lastPrice: 49500,
+        verdict: 'ENTER_BUY',
+        side: 'BUY',
+        confidence: 80,
+        gateScore: 5,
+        gateMax: 6,
+        gateApproved: true,
+        riskReward: 2.4,
+        headlineAr: '',
+        headlineEn: '',
+      },
+    ];
+    const best = pickBestOpportunity(cells);
+    expect(best?.symbol).toBe('BTCUSDT');
+    expect(best?.timeframe).toBe('15m');
   });
 });

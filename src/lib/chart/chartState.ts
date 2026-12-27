@@ -72,3 +72,31 @@ export function computeCandleChangePercent(
   }
   return Number((((close - open) / open) * 100).toFixed(2));
 }
+
+export function detectCrossedLevels(params: {
+  prevPrice: number | null;
+  nextPrice: number;
+  levels: readonly number[];
+}): Array<{ price: number; direction: 'ABOVE' | 'BELOW' }> {
+  const { prevPrice, nextPrice, levels } = params;
+  if (
+    prevPrice === null ||
+    !Number.isFinite(prevPrice) ||
+    !Number.isFinite(nextPrice) ||
+    levels.length === 0 ||
+    prevPrice === nextPrice
+  ) {
+    return [];
+  }
+
+  const crossed: Array<{ price: number; direction: 'ABOVE' | 'BELOW' }> = [];
+  for (const level of levels) {
+    if (!Number.isFinite(level)) continue;
+    if (prevPrice < level && nextPrice >= level) {
+      crossed.push({ price: level, direction: 'ABOVE' });
+    } else if (prevPrice > level && nextPrice <= level) {
+      crossed.push({ price: level, direction: 'BELOW' });
+    }
+  }
+  return crossed;
+}

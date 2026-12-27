@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Candle } from '@/lib/market/types';
 import {
   computeCandleChangePercent,
+  detectCrossedLevels,
   isValidLiveTick,
   sanitizeCandles,
 } from '../chartState';
@@ -107,5 +108,23 @@ describe('chartState helpers', () => {
     ];
     expect(computeCandleChangePercent(bars)).toBe(10);
     expect(computeCandleChangePercent(bars, 95)).toBe(-5);
+  });
+
+  it('detectCrossedLevels fires ABOVE and BELOW alerts accurately without false triggers', () => {
+    expect(
+      detectCrossedLevels({ prevPrice: 3610, nextPrice: 3620, levels: [3615, 3630] }),
+    ).toEqual([{ price: 3615, direction: 'ABOVE' }]);
+
+    expect(
+      detectCrossedLevels({ prevPrice: 3620, nextPrice: 3610, levels: [3615, 3600] }),
+    ).toEqual([{ price: 3615, direction: 'BELOW' }]);
+
+    expect(
+      detectCrossedLevels({ prevPrice: 3610, nextPrice: 3612, levels: [3615] }),
+    ).toEqual([]);
+
+    expect(
+      detectCrossedLevels({ prevPrice: null, nextPrice: 3620, levels: [3615] }),
+    ).toEqual([]);
   });
 });

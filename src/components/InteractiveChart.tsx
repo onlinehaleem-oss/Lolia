@@ -101,6 +101,7 @@ interface InteractiveChartProps {
   wsConnected: boolean;
   onSelectTimeframe: (tf: Timeframe) => void;
   onSelectChartMode: (m: ChartMode) => void;
+  onCustomLinesChange?: (symbol: SymbolId, prices: number[]) => void;
   // Replay controls
   isPlaying?: boolean;
   onTogglePlay?: () => void;
@@ -188,6 +189,7 @@ export const InteractiveChart = forwardRef<
     wsConnected,
     onSelectTimeframe,
     onSelectChartMode,
+    onCustomLinesChange,
     isPlaying = false,
     onTogglePlay,
     onStepPrev,
@@ -239,6 +241,8 @@ export const InteractiveChart = forwardRef<
   const chartStyleRef = useRef<ChartStyle>('candles');
   const hoveringRef = useRef(false);
   const drawModeRef = useRef(false);
+  const onCustomLinesChangeRef = useRef(onCustomLinesChange);
+  onCustomLinesChangeRef.current = onCustomLinesChange;
 
   activeSymbolRef.current = symbol;
 
@@ -640,6 +644,7 @@ export const InteractiveChart = forwardRef<
       });
       customLinesRef.current.push(line);
       setCustomLineCount(persistedCustomLinePrices[sym].length);
+      onCustomLinesChangeRef.current?.(sym, [...persistedCustomLinePrices[sym]]);
       setDrawMode(false);
     });
 
@@ -1213,6 +1218,7 @@ export const InteractiveChart = forwardRef<
     }
     customLinesRef.current = [];
     setCustomLineCount(0);
+    onCustomLinesChangeRef.current?.(activeSymbolRef.current, []);
   };
 
   const chartHeight = fullscreen

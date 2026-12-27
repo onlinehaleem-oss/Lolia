@@ -9,6 +9,7 @@ import {
   Clock,
   Globe,
   LogOut,
+  MessageSquareText,
   ShieldCheck,
 } from 'lucide-react';
 import { BRAND, type Lang } from '@/config/brand';
@@ -34,6 +35,7 @@ interface HeaderBarProps {
   onToggleAlerts?: () => void;
   dailyLossLocked?: boolean;
   onOpenJournal?: () => void;
+  onOpenCopilot?: () => void;
   onOpenBrain: () => void;
   onOpenStatus: () => void;
   onLogout: () => void;
@@ -60,6 +62,7 @@ export function HeaderBar({
   onToggleAlerts,
   dailyLossLocked = false,
   onOpenJournal,
+  onOpenCopilot,
   onOpenBrain,
   onOpenStatus,
   onLogout,
@@ -199,6 +202,21 @@ export function HeaderBar({
               {dailyLossLocked && (
                 <span className="absolute -end-1 -top-1 h-2 w-2 rounded-full bg-red-500 ring-2 ring-[#060606]" />
               )}
+            </button>
+          )}
+
+          {/* AI Co-Pilot Chat & Vision Button */}
+          {onOpenCopilot && (
+            <button
+              type="button"
+              onClick={onOpenCopilot}
+              className="flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-400/10 px-2 py-1.5 text-xs font-bold text-sky-300 transition hover:bg-sky-400/20 cursor-pointer"
+              title={isAr ? 'اسأل الذكاء + تحليل صور الشارت (C)' : 'Ask AI + Chart Vision (C)'}
+            >
+              <MessageSquareText className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">
+                {isAr ? 'اسأل AI' : 'Ask AI'}
+              </span>
             </button>
           )}
 

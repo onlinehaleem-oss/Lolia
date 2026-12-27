@@ -5,6 +5,7 @@ import { BRAND, type Lang } from '@/config/brand';
 import type { AiProviderId } from '@/lib/ai/providers';
 import {
   computeCandleChangePercent,
+  detectCrossedLevels,
   sanitizeCandles,
 } from '@/lib/chart/chartState';
 import {
@@ -20,11 +21,13 @@ import {
 import { BUILTIN_STRATEGIES } from '@/lib/knowledge/builtinStrategies';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { MacroIntelResponse } from '@/lib/market/macroIntel';
+import type { RadarScanResponse } from '@/lib/market/radarScanner';
 import { REPLAY_PRESET_CANDLES, REPLAY_STEP_REVEAL } from '@/lib/market/replayPreset';
 import type { Candle, MarketFeedResponse, SymbolId, Timeframe } from '@/lib/market/types';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 import type { HtfBiasSnapshot } from '@/lib/strategy/types';
+import { AiCopilotDrawer } from './AiCopilotDrawer';
 import { DecisionRail } from './DecisionRail';
 import { HeaderBar, type AssetTicker } from './HeaderBar';
 import {
@@ -36,6 +39,7 @@ import {
 import { JournalBacktestDrawer } from './JournalBacktestDrawer';
 import { MarketIntelStrip } from './MarketIntelStrip';
 import { OnlineStatusDrawer } from './OnlineStatusDrawer';
+import { OpportunityRadarBar } from './OpportunityRadarBar';
 import { StrategyBrainDrawer } from './StrategyBrainDrawer';
 import { TradingViewEmbed } from './TradingViewEmbed';
 
@@ -79,11 +83,26 @@ export function PortalApp() {
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
   const [journalOpen, setJournalOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
   const [macroIntel, setMacroIntel] = useState<MacroIntelResponse | null>(null);
+  const [radarData, setRadarData] = useState<RadarScanResponse | null>(null);
+  const [radarLoading, setRadarLoading] = useState(false);
+  const [levelToast, setLevelToast] = useState<string | null>(null);
   const [closedTrades, setClosedTrades] = useState<ClosedTradeRecord[]>([]);
   const [killSwitchBypassed, setKillSwitchBypassed] = useState(false);
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const lastAlertKeyRef = useRef<string>('');
+  const alertsEnabledRef = useRef(false);
+  alertsEnabledRef.current = alertsEnabled;
+  const customLinesBySymbolRef = useRef<Record<SymbolId, number[]>>({
+    XAUUSD: [],
+    BTCUSDT: [],
+  });
+  const prevTickPriceRef = useRef<Record<SymbolId, number | null>>({
+    XAUUSD: null,
+    BTCUSDT: null,
+  });
+  const lastLevelAlertAtRef = useRef<Map<string, number>>(new Map());
 
   // Atomic Market data state prevents cross-symbol bleed & WS races
   const [marketData, setMarketData] = useState<AtomicMarketState>({
@@ -328,6 +347,29 @@ export function PortalApp() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [symbol]);
+
+  const loadRadar = useCallback(async () => {
+    setRadarLoading(true);
+    try {
+      const res = await fetch('/api/market/radar');
+      if (res.ok) {
+        const d = (await res.json()) as RadarScanResponse;
+        setRadarData(d);
+      }
+    } catch {
+      // Silent retry next interval
+    } finally {
+      setRadarLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRadar();
+    const id = window.setInterval(() => {
+      void loadRadar();
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [loadRadar]);
 
   const journalStats = useMemo(
     () => computeJournalStats(closedTrades, { dailyLossLimitR: -2 }),
@@ -807,6 +849,31 @@ export function PortalApp() {
                 liveCandleRef.current = updated;
                 chartHandleRef.current?.pushLiveTick(boundSymbol, updated);
 
+                // H-Line real-time price cross alerts (60s cooldown per level)
+                const prevP = prevTickPriceRef.current[boundSymbol];
+                prevTickPriceRef.current[boundSymbol] = price;
+                const lines = customLinesBySymbolRef.current[boundSymbol] ?? [];
+                if (lines.length > 0 && prevP !== null) {
+                  const crossed = detectCrossedLevels({
+                    prevPrice: prevP,
+                    nextPrice: price,
+                    levels: lines,
+                  });
+                  for (const hit of crossed) {
+                    const key = `${boundSymbol}:${hit.price.toFixed(2)}`;
+                    const lastAt = lastLevelAlertAtRef.current.get(key) ?? 0;
+                    if (Date.now() - lastAt < 60_000) continue;
+                    lastLevelAlertAtRef.current.set(key, Date.now());
+                    const msgAr = `🔔 ${boundSymbol === 'XAUUSD' ? 'الذهب' : 'بيتكوين'} اخترق خط ${hit.price.toFixed(2)} ${hit.direction === 'ABOVE' ? 'للأعلى' : 'للأسفل'}`;
+                    setLevelToast(msgAr);
+                    window.setTimeout(() => setLevelToast(null), 6000);
+                    if (alertsEnabledRef.current) {
+                      playAlertTone('level');
+                      sendBrowserNotification('LOLIA · H-Line Alert', msgAr);
+                    }
+                  }
+                }
+
                 // Fast lightweight header ticker update (400ms) without cloning candles
                 if (now - lastTickerSyncRef.current >= 400) {
                   lastTickerSyncRef.current = now;
@@ -1127,7 +1194,7 @@ export function PortalApp() {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (statusOpen || brainOpen || journalOpen) return;
+      if (statusOpen || brainOpen || journalOpen || copilotOpen) return;
 
       const k = e.key.toLowerCase();
       if (k === 'g') {
@@ -1144,12 +1211,13 @@ export function PortalApp() {
       else if (k === 'r') void runAiRefresh(true);
       else if (k === 'j') setJournalOpen(true);
       else if (k === 'k') setBrainOpen(true);
+      else if (k === 'c') setCopilotOpen(true);
       else if (k === 'm') handleToggleAlerts();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [statusOpen, brainOpen, journalOpen, chartMode, runAiRefresh, alertsEnabled]);
+  }, [statusOpen, brainOpen, journalOpen, copilotOpen, chartMode, runAiRefresh, alertsEnabled]);
 
   const handleTrackTrade = (custom?: {
     side: 'BUY' | 'SELL';
@@ -1308,12 +1376,42 @@ export function PortalApp() {
         onToggleAlerts={handleToggleAlerts}
         dailyLossLocked={dailyLossLocked}
         onOpenJournal={() => setJournalOpen(true)}
+        onOpenCopilot={() => setCopilotOpen(true)}
         onOpenBrain={() => setBrainOpen(true)}
         onOpenStatus={() => setStatusOpen(true)}
         onLogout={() => void handleLogout()}
       />
 
+      {levelToast && (
+        <div className="fixed inset-x-0 top-16 z-50 flex justify-center px-4">
+          <div className="flex items-center gap-3 rounded-full border border-[#F5B82E] bg-[#0b0b0e]/95 px-4 py-2 text-xs font-bold text-[#F5B82E] shadow-[0_0_24px_rgba(245,184,46,0.3)]">
+            <span>{levelToast}</span>
+            <button
+              type="button"
+              onClick={() => setLevelToast(null)}
+              className="text-white/70 hover:text-white cursor-pointer"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 sm:px-5">
+        {!isReplay && (
+          <OpportunityRadarBar
+            lang={lang}
+            data={radarData}
+            loading={radarLoading}
+            activeSymbol={symbol}
+            activeTimeframe={timeframe}
+            onSelect={(sym, tf) => {
+              setSymbol(sym);
+              setTimeframe(tf);
+            }}
+            onRefresh={() => void loadRadar()}
+          />
+        )}
         {isReplay ? (
           <div className="mx-auto max-w-[580px] space-y-3.5">
             <InteractiveChart
@@ -1412,6 +1510,9 @@ export function PortalApp() {
                   wsConnected={wsConnected}
                   onSelectTimeframe={setTimeframe}
                   onSelectChartMode={handleSelectChartMode}
+                  onCustomLinesChange={(sym, prices) => {
+                    customLinesBySymbolRef.current[sym] = prices;
+                  }}
                 />
               )}
               <MarketIntelStrip
@@ -1445,6 +1546,7 @@ export function PortalApp() {
                 onCloseTrade={handleCloseTrade}
                 strategies={allStrategies}
                 onOpenBrain={() => setBrainOpen(true)}
+                onOpenCopilot={() => setCopilotOpen(true)}
               />
             </div>
           </div>
@@ -1459,8 +1561,8 @@ export function PortalApp() {
             </span>
             <span className="hidden md:inline font-mono text-[10px] text-[#71717a]">
               {lang === 'ar'
-                ? 'G ذهب · B بيتكوين · 1-5 فريم · J السجل · K عقل الذكاء · M تنبيهات · R تحديث AI'
-                : 'G Gold · B BTC · 1-5 TF · J Journal · K Brain · M Alerts · R AI'}
+                ? 'G ذهب · B بيتكوين · 1-5 فريم · C اسأل AI · J السجل · K عقل الذكاء · M تنبيهات · R تحديث AI'
+                : 'G Gold · B BTC · 1-5 TF · C Ask AI · J Journal · K Brain · M Alerts · R AI'}
             </span>
           </div>
           <span className="text-[#a1a1aa]">
@@ -1473,6 +1575,20 @@ export function PortalApp() {
         open={statusOpen}
         onClose={() => setStatusOpen(false)}
         lang={lang}
+      />
+      <AiCopilotDrawer
+        open={copilotOpen}
+        onClose={() => setCopilotOpen(false)}
+        lang={lang}
+        symbol={displaySymbol}
+        timeframe={timeframe}
+        analysis={effectiveAnalysis}
+        macroIntel={
+          macroIntel && macroIntel.symbol === displaySymbol ? macroIntel : null
+        }
+        activePosition={activePosition}
+        strategies={allStrategies}
+        aiSelection={aiSelection}
       />
       <JournalBacktestDrawer
         open={journalOpen}

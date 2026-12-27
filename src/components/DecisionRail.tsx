@@ -60,6 +60,7 @@ interface DecisionRailProps {
   onCloseTrade: () => void;
   strategies: StrategyModule[];
   onOpenBrain: () => void;
+  onOpenCopilot?: () => void;
 }
 
 type RailTab = 'setup' | 'gate' | 'steps' | 'ai';
@@ -133,6 +134,7 @@ export function DecisionRail({
   onCloseTrade,
   strategies,
   onOpenBrain,
+  onOpenCopilot,
 }: DecisionRailProps) {
   const isAr = lang === 'ar';
   const style = verdictStyle(analysis.verdict);
@@ -960,16 +962,32 @@ export function DecisionRail({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenBrain}
-              className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#F5B82E]/50 bg-[#F5B82E]/10 py-2.5 text-xs font-bold text-[#F5B82E] transition hover:bg-[#F5B82E]/20 cursor-pointer"
-            >
-              <Brain className="h-4 w-4" />
-              <span>
-                {isAr ? 'إضافة كتاب / فيديو / استراتيجية جديدة' : 'Teach AI: Add Book / Video / Rule'}
-              </span>
-            </button>
+            <div className="space-y-2">
+              {onOpenCopilot && (
+                <button
+                  type="button"
+                  onClick={onOpenCopilot}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/50 bg-sky-400/10 py-2.5 text-xs font-bold text-sky-300 transition hover:bg-sky-400/20 cursor-pointer"
+                >
+                  <Bot className="h-4 w-4" />
+                  <span>
+                    {isAr
+                      ? 'فتح المحادثة وتحليل صور الشارت (Vision)'
+                      : 'Open AI Co-Pilot & Chart Vision'}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onOpenBrain}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#F5B82E]/50 bg-[#F5B82E]/10 py-2.5 text-xs font-bold text-[#F5B82E] transition hover:bg-[#F5B82E]/20 cursor-pointer"
+              >
+                <Brain className="h-4 w-4" />
+                <span>
+                  {isAr ? 'إضافة كتاب PDF / فيديو / استراتيجية' : 'Teach AI: Add PDF / Video / Rule'}
+                </span>
+              </button>
+            </div>
           </div>
         )}
       </div>

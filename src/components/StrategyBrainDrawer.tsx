@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  FileUp,
   Link2,
   Loader2,
   Plus,
@@ -46,14 +47,16 @@ interface StrategyBrainDrawerProps {
 interface AnalyzeUrlResponse {
   ok: boolean;
   needsNotes?: boolean;
+  needsText?: boolean;
   provider?: string;
   model?: string;
   latencyMs?: number;
   video?: ExtractedVideoInfo;
+  fileMeta?: { name: string; pages: number; wordCount: number };
   strategy?: {
     title: string;
     titleAr: string;
-    sourceType: 'video';
+    sourceType: 'video' | 'book';
     sourceRef: string;
     assetScope: AssetScope;
     regimeScope: RegimeScope;
@@ -131,13 +134,16 @@ export function StrategyBrainDrawer({
   const [rules, setRules] = useState('');
   const [priority, setPriority] = useState(85);
 
-  // YouTube / TikTok URL Analyzer state
+  // YouTube / TikTok URL Analyzer & Book/PDF Upload state
+  const [ingestMode, setIngestMode] = useState<'url' | 'file'>('url');
   const [videoUrl, setVideoUrl] = useState('');
   const [extraNotes, setExtraNotes] = useState('');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisResult, setAnalysisResult] =
     useState<AnalyzeUrlResponse | null>(null);
   const [copiedSql, setCopiedSql] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const detectedPlatform = useMemo(
     () => (videoUrl.trim() ? detectVideoPlatform(videoUrl) : null),
@@ -158,8 +164,55 @@ export function StrategyBrainDrawer({
     setRules('');
     setVideoUrl('');
     setExtraNotes('');
+    setSelectedFile(null);
     setAnalysisResult(null);
     setShowAdd(false);
+  };
+
+  const handleAnalyzeFile = async (fileOverride?: File) => {
+    const file = fileOverride ?? selectedFile;
+    if (!file) {
+      setAnalysisResult({
+        ok: false,
+        errorAr: 'يرجى اختيار ملف PDF أو TXT أو MD أولاً.',
+        errorEn: 'Please choose a PDF, TXT, or MD file first.',
+      });
+      return;
+    }
+
+    setAnalyzing(true);
+    setAnalysisResult(null);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      if (extraNotes.trim()) fd.append('extraNotes', extraNotes.trim());
+
+      const res = await fetch('/api/knowledge/analyze-file', {
+        method: 'POST',
+        body: fd,
+      });
+      const data = (await res.json()) as AnalyzeUrlResponse;
+      setAnalysisResult(data);
+
+      if (data.ok && data.strategy) {
+        setTitle(data.strategy.title);
+        setTitleAr(data.strategy.titleAr);
+        setSourceType('book');
+        setSourceRef(data.strategy.sourceRef);
+        setAssetScope(data.strategy.assetScope);
+        setRegimeScope(data.strategy.regimeScope);
+        setPriority(data.strategy.priority);
+        setRules(data.strategy.rules);
+      }
+    } catch (err) {
+      setAnalysisResult({
+        ok: false,
+        errorAr: 'حدث خطأ أثناء رفع وتحليل الملف.',
+        errorEn: err instanceof Error ? err.message : 'Upload error',
+      });
+    } finally {
+      setAnalyzing(false);
+    }
   };
 
   const handleAnalyzeUrl = async () => {
@@ -347,16 +400,41 @@ export function StrategyBrainDrawer({
             onSubmit={handleSubmit}
             className="mt-3 space-y-3 rounded-xl border border-[#F5B82E]/40 bg-[#101012] p-3.5"
           >
-            {/* Smart YouTube & TikTok Analyzer Box */}
-            <div className="space-y-2 rounded-lg border border-[#26262d] bg-[#09090b] p-3">
+            {/* Smart YouTube/TikTok & Book/PDF Analyzer Box */}
+            <div className="space-y-2.5 rounded-lg border border-[#26262d] bg-[#09090b] p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#F5B82E]">
-                  <Sparkles className="h-3.5 w-3.5" />
-                  {isAr
-                    ? 'محلل روابط YouTube & TikTok بالذكاء الاصطناعي'
-                    : 'AI YouTube & TikTok Video Analyzer'}
-                </span>
-                {detectedPlatform && (
+                <div className="inline-flex items-center gap-1 rounded-lg border border-[#24242b] bg-[#121216] p-0.5 text-[10px] font-bold">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIngestMode('url');
+                      setAnalysisResult(null);
+                    }}
+                    className={`rounded-md px-2 py-1 transition cursor-pointer ${
+                      ingestMode === 'url'
+                        ? 'bg-[#F5B82E] text-[#060606]'
+                        : 'text-[#a1a1aa] hover:text-white'
+                    }`}
+                  >
+                    YouTube / TikTok
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIngestMode('file');
+                      setAnalysisResult(null);
+                    }}
+                    className={`rounded-md px-2 py-1 transition cursor-pointer ${
+                      ingestMode === 'file'
+                        ? 'bg-[#F5B82E] text-[#060606]'
+                        : 'text-[#a1a1aa] hover:text-white'
+                    }`}
+                  >
+                    {isAr ? 'كتاب / PDF · TXT' : 'Book / PDF · TXT'}
+                  </button>
+                </div>
+
+                {ingestMode === 'url' && detectedPlatform && (
                   <span
                     className={`rounded-full px-2 py-0.5 font-mono text-[10px] font-bold uppercase ${
                       detectedPlatform === 'youtube'
@@ -369,39 +447,89 @@ export function StrategyBrainDrawer({
                 )}
               </div>
 
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <input
-                  type="url"
-                  dir="ltr"
-                  value={videoUrl}
-                  onChange={(e) => {
-                    setVideoUrl(e.target.value);
-                    if (analysisResult) setAnalysisResult(null);
-                  }}
-                  placeholder="https://youtube.com/watch?v=...  |  https://vt.tiktok.com/..."
-                  className="min-w-0 flex-1 rounded-lg border border-[#2c2c32] bg-[#121216] px-3 py-2 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleAnalyzeUrl()}
-                  disabled={analyzing || !videoUrl.trim()}
-                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#F5B82E] px-3.5 py-2 text-xs font-extrabold text-[#060606] transition hover:bg-[#ffd059] disabled:opacity-50 cursor-pointer"
-                >
-                  {analyzing ? (
-                    <>
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      <span>{isAr ? 'جاري التحليل...' : 'Analyzing...'}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Sparkles className="h-3.5 w-3.5" />
-                      <span>
-                        {isAr ? 'تحليل الرابط بالذكاء' : 'Analyze URL'}
-                      </span>
-                    </>
-                  )}
-                </button>
-              </div>
+              {ingestMode === 'url' ? (
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input
+                    type="url"
+                    dir="ltr"
+                    value={videoUrl}
+                    onChange={(e) => {
+                      setVideoUrl(e.target.value);
+                      if (analysisResult) setAnalysisResult(null);
+                    }}
+                    placeholder="https://youtube.com/watch?v=...  |  https://vt.tiktok.com/..."
+                    className="min-w-0 flex-1 rounded-lg border border-[#2c2c32] bg-[#121216] px-3 py-2 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleAnalyzeUrl()}
+                    disabled={analyzing || !videoUrl.trim()}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#F5B82E] px-3.5 py-2 text-xs font-extrabold text-[#060606] transition hover:bg-[#ffd059] disabled:opacity-50 cursor-pointer"
+                  >
+                    {analyzing ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>{isAr ? 'جاري التحليل...' : 'Analyzing...'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>
+                          {isAr ? 'تحليل الرابط بالذكاء' : 'Analyze URL'}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] ?? null;
+                      setSelectedFile(f);
+                      setAnalysisResult(null);
+                      if (f) void handleAnalyzeFile(f);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={analyzing}
+                    className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-lg border border-dashed border-[#3f3f46] bg-[#121216] px-3 py-2.5 text-xs text-[#d4d4d8] transition hover:border-[#F5B82E] hover:text-[#F5B82E] cursor-pointer disabled:opacity-50"
+                  >
+                    <FileUp className="h-4 w-4 shrink-0 text-[#F5B82E]" />
+                    <span className="truncate">
+                      {selectedFile
+                        ? selectedFile.name
+                        : isAr
+                          ? 'اختر ملف كتاب أو فصل PDF / TXT / MD (حتى 4MB)'
+                          : 'Choose a book/chapter PDF / TXT / MD (max 4MB)'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAnalyzeFile()}
+                    disabled={analyzing || !selectedFile}
+                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#F5B82E] px-3.5 py-2 text-xs font-extrabold text-[#060606] transition hover:bg-[#ffd059] disabled:opacity-50 cursor-pointer"
+                  >
+                    {analyzing ? (
+                      <>
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        <span>{isAr ? 'جاري الاستخراج...' : 'Extracting...'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>{isAr ? 'تحليل الكتاب' : 'Distill Book'}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
 
               <textarea
                 rows={2}

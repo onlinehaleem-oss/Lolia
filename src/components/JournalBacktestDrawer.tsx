@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
+  History,
   Play,
   ShieldAlert,
   TrendingUp,
@@ -110,8 +111,37 @@ export function JournalBacktestDrawer({
 }: JournalBacktestDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const [tab, setTab] = useState<'journal' | 'backtest'>('journal');
+  const [tab, setTab] = useState<'journal' | 'backtest' | 'signals'>('journal');
   const [btResult, setBtResult] = useState<BacktestSummary | null>(null);
+  const [signals, setSignals] = useState<
+    Array<{
+      id: number;
+      symbol: string;
+      timeframe: string;
+      verdict: string;
+      confidence: number | null;
+      entry_price: number | string | null;
+      stop_loss: number | string | null;
+      tp2: number | string | null;
+      risk_reward: number | string | null;
+      headline_ar: string | null;
+      headline_en: string | null;
+      created_at: string;
+    }>
+  >([]);
+  const [signalsLoading, setSignalsLoading] = useState(false);
+
+  useEffect(() => {
+    if (!open || tab !== 'signals') return;
+    setSignalsLoading(true);
+    void fetch('/api/signals?limit=30')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { signals?: typeof signals } | null) => {
+        if (d?.signals) setSignals(d.signals);
+      })
+      .catch(() => {})
+      .finally(() => setSignalsLoading(false));
+  }, [open, tab]);
 
   useEffect(() => {
     const d = dialogRef.current;
@@ -168,7 +198,7 @@ export function JournalBacktestDrawer({
         </div>
 
         {/* Tabs */}
-        <div className="mt-3 grid grid-cols-2 gap-1 rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-1 text-xs font-bold">
+        <div className="mt-3 grid grid-cols-3 gap-1 rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-1 text-xs font-bold">
           <button
             type="button"
             onClick={() => setTab('journal')}
@@ -178,7 +208,7 @@ export function JournalBacktestDrawer({
                 : 'text-[#a1a1aa] hover:text-white'
             }`}
           >
-            {isAr ? 'سجل الصفقات والأداء' : 'Journal & Analytics'}
+            {isAr ? 'الأداء والسجل' : 'Journal'}
           </button>
           <button
             type="button"
@@ -189,7 +219,19 @@ export function JournalBacktestDrawer({
                 : 'text-[#a1a1aa] hover:text-white'
             }`}
           >
-            {isAr ? 'اختبار الاستراتيجية (Backtest)' : 'Instant Backtest'}
+            {isAr ? 'اختبار الاستراتيجية' : 'Backtest'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('signals')}
+            className={`inline-flex items-center justify-center gap-1 rounded-lg py-2 transition cursor-pointer ${
+              tab === 'signals'
+                ? 'bg-[#F5B82E] text-[#060606]'
+                : 'text-[#a1a1aa] hover:text-white'
+            }`}
+          >
+            <History className="h-3.5 w-3.5" />
+            <span>{isAr ? 'سجل التوصيات' : 'Signals'}</span>
           </button>
         </div>
 
@@ -482,6 +524,93 @@ export function JournalBacktestDrawer({
                     : 'Historical simulation excludes spreads/slippage and does not guarantee future results.'}
                 </p>
               </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: SUPABASE SIGNAL AUDIT FEED */}
+        {tab === 'signals' && (
+          <div className="mt-4 space-y-2.5">
+            {signalsLoading ? (
+              <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-5 text-center text-xs text-[#a1a1aa]">
+                {isAr ? 'جاري تحميل سجل التوصيات...' : 'Loading signal audit feed...'}
+              </div>
+            ) : signals.length === 0 ? (
+              <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-5 text-center text-xs text-[#a1a1aa]">
+                {isAr
+                  ? 'لا توجد توصيات مسجلة في Supabase بعد.'
+                  : 'No logged signal snapshots in Supabase yet.'}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {signals.map((sig) => {
+                  const isBuy = sig.verdict === 'ENTER_BUY';
+                  const isSell = sig.verdict === 'ENTER_SELL';
+                  return (
+                    <div
+                      key={sig.id}
+                      className="rounded-xl border border-[#1e1e22] bg-[#0d0d11] p-3 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 font-mono text-[11px]">
+                          <span className="font-bold text-white">
+                            {sig.symbol === 'XAUUSD' ? 'GOLD' : 'BTC'} ·{' '}
+                            {sig.timeframe.toUpperCase()}
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                              isBuy
+                                ? 'bg-emerald-500/20 text-emerald-300'
+                                : isSell
+                                  ? 'bg-red-500/20 text-red-300'
+                                  : 'bg-[#F5B82E]/15 text-[#F5B82E]'
+                            }`}
+                          >
+                            {sig.verdict}
+                          </span>
+                          {sig.confidence !== null && (
+                            <span className="text-[#a1a1aa]">{sig.confidence}%</span>
+                          )}
+                        </div>
+                        <span className="font-mono text-[10px] text-[#71717a]" dir="ltr">
+                          {new Date(sig.created_at).toLocaleString('en-GB', {
+                            month: 'short',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[11px] text-[#d4d4d8]">
+                        {isAr ? sig.headline_ar : sig.headline_en}
+                      </div>
+                      {sig.entry_price !== null && (
+                        <div
+                          className="mt-1.5 flex flex-wrap gap-3 font-mono text-[10px] text-[#a1a1aa] tabular-nums"
+                          dir="ltr"
+                        >
+                          <span>E {fmt(Number(sig.entry_price))}</span>
+                          {sig.stop_loss !== null && (
+                            <span className="text-red-300/90">
+                              SL {fmt(Number(sig.stop_loss))}
+                            </span>
+                          )}
+                          {sig.tp2 !== null && (
+                            <span className="text-emerald-300/90">
+                              TP2 {fmt(Number(sig.tp2))}
+                            </span>
+                          )}
+                          {sig.risk_reward !== null && (
+                            <span className="text-[#F5B82E]">
+                              R:R 1:{sig.risk_reward}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
         )}
