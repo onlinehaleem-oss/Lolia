@@ -204,7 +204,9 @@ export function HeaderBar({
                         {id === 'XAUUSD'
                           ? goldSource === 'paxg'
                             ? 'PAXG 24/7'
-                            : 'COMEX GC=F'
+                            : t?.feedLabel?.includes('SPOT')
+                              ? 'XAU/USD SPOT'
+                              : 'COMEX GC=F'
                           : 'BINANCE'}
                       </span>
                       {id === 'XAUUSD' && goldSource === 'comex' && goldMarketClosed && (

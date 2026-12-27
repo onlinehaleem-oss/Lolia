@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  getMarketCandles,
   isGoldMarketClosed,
   parseYahooComexCandles,
   resampleCandlesTo4h,
@@ -77,5 +78,74 @@ describe('COMEX GC=F Gold Provider', () => {
 
     // Monday 10:00 UTC with stale holiday bar (> 90m) -> closed
     expect(isGoldMarketClosed(monFresh / 1000 - 7200, monFresh)).toBe(true);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    delete process.env.TWELVE_DATA_API_KEY;
+  });
+
+  it('routes Twelve Data Spot ONLY when preferSpot=true and falls back safely', async () => {
+    process.env.TWELVE_DATA_API_KEY = 'test-key';
+    const calledUrls: string[] = [];
+    const nowIso = new Date(Date.now() - 60_000).toISOString().slice(0, 19).replace('T', ' ');
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.includes('twelvedata.com')) {
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            values: [
+              {
+                datetime: nowIso,
+                open: '3639.7174',
+                high: '3639.999',
+                low: '3639.501',
+                close: '3639.884',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          chart: {
+            result: [
+              {
+                meta: { regularMarketPrice: 3651.5 },
+                timestamp: [Math.floor(Date.now() / 1000) - 300],
+                indicators: {
+                  quote: [
+                    {
+                      open: [3650],
+                      high: [3652],
+                      low: [3649],
+                      close: [3651.5],
+                      volume: [100],
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        }),
+        { status: 200 },
+      );
+    });
+
+    // Without preferSpot -> COMEX only (0 Twelve Data credits used!)
+    const comexFeed = await getMarketCandles('XAUUSD', '15m', 42, { preferSpot: false });
+    expect(comexFeed.provider).toBe('yahoo-comex');
+    expect(calledUrls.some((u) => u.includes('twelvedata.com'))).toBe(false);
+
+    // With preferSpot=true -> Twelve Data Spot with 2-decimal rounded OHLC
+    const spotFeed = await getMarketCandles('XAUUSD', '15m', 42, { preferSpot: true });
+    expect(spotFeed.provider).toBe('twelve-data');
+    expect(spotFeed.lastPrice).toBe(3639.88);
+    expect(spotFeed.marketClosed).toBe(false);
+    expect(calledUrls.some((u) => u.includes('twelvedata.com'))).toBe(true);
   });
 });

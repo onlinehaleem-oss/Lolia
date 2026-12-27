@@ -95,6 +95,7 @@ interface AtomicMarketState {
   wsUrl: string | null;
   loading: boolean;
   marketClosed?: boolean;
+  provider?: MarketFeedResponse['provider'];
 }
 
 const MARKET_CACHE_TTL_MS = 20_000;
@@ -649,6 +650,7 @@ export function PortalApp({
         wsUrl: cached.data.wsUrl,
         loading: false,
         marketClosed: Boolean(cached.data.marketClosed),
+        provider: cached.data.provider,
       });
       setTickers((prev) => ({
         ...prev,
@@ -733,6 +735,7 @@ export function PortalApp({
                 wsUrl: data.wsUrl,
                 loading: false,
                 marketClosed: Boolean(data.marketClosed),
+                provider: data.provider,
               };
             });
             setTickers((prev) => ({
@@ -805,7 +808,7 @@ export function PortalApp({
     };
   }, [prefsReady, symbol, timeframe, goldSource]);
 
-  // Smooth 5-second REST polling for COMEX GC=F / Twelve Data when market is open
+  // Smart REST polling: 30s for credit-metered Twelve Data Spot (60s server cache -> <=1 credit/min), 5s for COMEX
   useEffect(() => {
     if (
       chartMode === 'replay' ||
@@ -821,6 +824,7 @@ export function PortalApp({
 
     const controller = new AbortController();
     const qsGold = symbol === 'XAUUSD' ? `&goldSource=${goldSource}` : '';
+    const pollMs = marketData.provider === 'twelve-data' ? 30_000 : 5_000;
     const poll = async () => {
       if (document.visibilityState !== 'visible') return;
       try {
@@ -843,6 +847,7 @@ export function PortalApp({
             htfBias: data.htfBias ?? prev.htfBias,
             feedLabel: data.feedLabel,
             marketClosed: Boolean(data.marketClosed),
+            provider: data.provider,
           };
         });
         setTickers((prev) => ({
@@ -860,7 +865,7 @@ export function PortalApp({
 
     const id = window.setInterval(() => {
       void poll();
-    }, 5_000);
+    }, pollMs);
     return () => {
       controller.abort();
       window.clearInterval(id);
@@ -871,6 +876,7 @@ export function PortalApp({
     timeframe,
     goldSource,
     marketData.wsUrl,
+    marketData.provider,
     marketData.loading,
     marketData.marketClosed,
     marketData.symbol,

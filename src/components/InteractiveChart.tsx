@@ -1425,7 +1425,11 @@ export const InteractiveChart = forwardRef<
           <span className="inline-flex shrink-0 items-center gap-1.5 font-bold text-white">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                !isReplay && wsConnected
+                !isReplay &&
+                (wsConnected ||
+                  (symbol === 'XAUUSD' &&
+                    !marketClosed &&
+                    feedLabel.includes('SPOT')))
                   ? 'bg-emerald-400 animate-pulse-soft'
                   : 'bg-[#F5B82E]'
               }`}
@@ -1451,9 +1455,17 @@ export const InteractiveChart = forwardRef<
                     ? 'bg-[#F5B82E] text-[#060606]'
                     : 'text-[#a1a1aa] hover:text-white'
                 }`}
-                title={isAr ? 'عقود الذهب العالمية الحقيقية COMEX' : 'Real COMEX Gold Futures'}
+                title={
+                  feedLabel.includes('SPOT')
+                    ? isAr
+                      ? 'سعر سبوت الذهب الحي XAU/USD عبر Twelve Data'
+                      : 'Live XAU/USD Spot Gold via Twelve Data'
+                    : isAr
+                      ? 'عقود الذهب العالمية الحقيقية COMEX'
+                      : 'Real COMEX Gold Futures'
+                }
               >
-                COMEX
+                {feedLabel.includes('SPOT') ? 'SPOT' : 'COMEX'}
               </button>
               <button
                 type="button"

@@ -262,6 +262,7 @@ export async function fetchBinanceVisionCandles(
   const url = `https://data-api.binance.vision/api/v3/klines?symbol=${pair}&interval=${timeframe}&limit=${limit}`;
   const res = await fetch(url, {
     headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(8_000),
     cache: 'no-store',
   });
 
@@ -329,6 +330,7 @@ export async function fetchTwelveDataGoldCandles(
 
   const res = await fetch(url, {
     headers: { Accept: 'application/json' },
+    signal: AbortSignal.timeout(8_000),
     cache: 'no-store',
   });
 
@@ -355,18 +357,23 @@ export async function fetchTwelveDataGoldCandles(
 
   const candles: Candle[] = [...body.values].reverse().map((v) => {
     const iso = v.datetime.includes('T') ? v.datetime : `${v.datetime.replace(' ', 'T')}Z`;
+    const o = Number(Number(v.open).toFixed(2));
+    const c = Number(Number(v.close).toFixed(2));
+    const hRaw = Number(Number(v.high).toFixed(2));
+    const lRaw = Number(Number(v.low).toFixed(2));
     return {
       time: Math.floor(new Date(iso).getTime() / 1000),
-      open: Number(v.open),
-      high: Number(v.high),
-      low: Number(v.low),
-      close: Number(v.close),
+      open: o,
+      high: Math.max(o, c, hRaw),
+      low: Math.min(o, c, lRaw),
+      close: c,
       volume: Number(v.volume ?? 0),
     };
   });
 
   const lastBar = candles[candles.length - 1];
-  const marketClosed = isGoldMarketClosed(lastBar.time);
+  // Spot feed can stay live on Sunday — detect closure strictly from bar staleness (> 90m)
+  const marketClosed = lastBar.time > 0 && Date.now() / 1000 - lastBar.time > 5400;
 
   return {
     symbol: 'XAUUSD',
@@ -387,13 +394,19 @@ export async function getMarketCandles(
   symbol: SymbolId,
   timeframe: Timeframe,
   limit = 180,
-  options?: { goldSource?: GoldFeedSource },
+  options?: { goldSource?: GoldFeedSource; preferSpot?: boolean },
 ): Promise<MarketFeedResponse> {
   const safeLimit = Math.min(Math.max(limit, 30), 1000);
   const requestedGoldSource: GoldFeedSource = options?.goldSource ?? 'comex';
+  const useSpot =
+    symbol === 'XAUUSD' &&
+    requestedGoldSource !== 'paxg' &&
+    options?.preferSpot === true &&
+    safeLimit <= 250 &&
+    Boolean(process.env.TWELVE_DATA_API_KEY);
   const cacheKey =
     symbol === 'XAUUSD'
-      ? `${symbol}:${timeframe}:${safeLimit}:${requestedGoldSource}`
+      ? `${symbol}:${timeframe}:${safeLimit}:${requestedGoldSource}:${useSpot ? 'spot' : 'comex'}`
       : `${symbol}:${timeframe}:${safeLimit}`;
   const cached = getCached(cacheKey);
   if (cached) return cached;
@@ -423,14 +436,14 @@ export async function getMarketCandles(
     return paxg;
   }
 
-  // XAUUSD institutional priority: Twelve Data Spot -> COMEX GC=F -> PAXG fallback
-  if (process.env.TWELVE_DATA_API_KEY) {
+  // Credit-safe Twelve Data Spot XAU/USD (ONLY when preferSpot=true, 60s cache -> <= 1 credit/min)
+  if (useSpot) {
     try {
       const spot = await fetchTwelveDataGoldCandles(timeframe, safeLimit);
-      setCached(cacheKey, spot, safeLimit > 250 ? 60_000 : 30_000);
+      setCached(cacheKey, spot, 60_000);
       return spot;
     } catch {
-      // Fall through to COMEX GC=F
+      // Fall through cleanly to unlimited COMEX GC=F on rate limit or outage
     }
   }
 

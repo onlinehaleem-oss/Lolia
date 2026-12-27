@@ -29,14 +29,19 @@ export async function GET(request: Request) {
   }
 
   try {
-    const feedOpts = parsed.data.goldSource
-      ? { goldSource: parsed.data.goldSource }
-      : undefined;
+    const primaryOpts = {
+      ...(parsed.data.goldSource ? { goldSource: parsed.data.goldSource } : {}),
+      preferSpot: parsed.data.symbol === 'XAUUSD' && parsed.data.goldSource !== 'paxg',
+    };
+    const htfOpts = {
+      ...(parsed.data.goldSource ? { goldSource: parsed.data.goldSource } : {}),
+      preferSpot: false, // Keep HTF bias on unlimited COMEX to protect Twelve Data credits
+    };
     const rawData = await getMarketCandles(
       parsed.data.symbol,
       parsed.data.timeframe,
       parsed.data.limit,
-      feedOpts,
+      primaryOpts,
     );
     const responsePayload = { ...rawData };
 
@@ -50,7 +55,7 @@ export async function GET(request: Request) {
           parsed.data.symbol,
           htfTf,
           80,
-          feedOpts,
+          htfOpts,
         );
         responsePayload.htfBias = computeHtfBias(htfFeed.candles, htfTf);
       } catch {
