@@ -10,6 +10,7 @@ import {
   Calculator,
   CheckCircle2,
   Clock,
+  Lock,
   RefreshCw,
   ShieldAlert,
   Sparkles,
@@ -61,6 +62,8 @@ interface DecisionRailProps {
   strategies: StrategyModule[];
   onOpenBrain: () => void;
   onOpenCopilot?: () => void;
+  isPlanLocked?: boolean;
+  onResetPlan?: () => void;
 }
 
 type RailTab = 'setup' | 'gate' | 'steps' | 'ai';
@@ -135,6 +138,8 @@ export function DecisionRail({
   strategies,
   onOpenBrain,
   onOpenCopilot,
+  isPlanLocked = false,
+  onResetPlan,
 }: DecisionRailProps) {
   const isAr = lang === 'ar';
   const style = verdictStyle(analysis.verdict);
@@ -443,13 +448,68 @@ export function DecisionRail({
           <div className="space-y-4">
             {analysis.setup ? (
               <div>
-                {analysis.verdict === 'WAIT' && !activePosition && (
-                  <div className="mb-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-bold text-amber-200">
-                    {isAr
-                      ? 'خطة مراقبة مسبقة — بانتظار التأكيد (لا تدخل الآن)'
-                      : 'Watchlist Plan — Pending Confirmation (Do Not Enter Yet)'}
+                {!activePosition && analysis.setup.status === 'MISSED_RAN_AWAY' ? (
+                  <div className="mb-2.5 flex items-start gap-2 rounded-lg border border-amber-400/50 bg-amber-500/15 px-2.5 py-2 text-[11px] font-bold text-amber-100">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                    <span>
+                      {isAr
+                        ? 'السعر انطلق وتجاوز منطقة الدخول — لا تطارد السعر. تم إخفاء الخطوط القديمة عن الشارت.'
+                        : 'Price already ran past the entry zone — do not chase. Stale lines hidden from chart.'}
+                    </span>
                   </div>
-                )}
+                ) : !activePosition && analysis.setup.status === 'INVALIDATED' ? (
+                  <div className="mb-2.5 flex items-start gap-2 rounded-lg border border-red-500/45 bg-red-500/10 px-2.5 py-2 text-[11px] font-bold text-red-200">
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-400" />
+                    <span>
+                      {isAr
+                        ? 'تم إبطال خطة المراقبة السابقة بكسر الوقف — بانتظار هيكل جديد.'
+                        : 'Previous watchlist plan invalidated by SL breach — awaiting fresh structure.'}
+                    </span>
+                  </div>
+                ) : analysis.verdict === 'WAIT' && !activePosition ? (
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-bold text-amber-200">
+                    <span>
+                      {isAr
+                        ? 'خطة مراقبة مسبقة — بانتظار التأكيد (لا تدخل الآن)'
+                        : 'Watchlist Plan — Pending Confirmation (Do Not Enter Yet)'}
+                    </span>
+                    {isPlanLocked && (
+                      <span className="inline-flex items-center gap-1 rounded bg-[#0a0a0c]/70 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300">
+                        <Lock className="h-2.5 w-2.5" />
+                        {isAr ? 'مثبّت على الإغلاق' : 'LOCKED'}
+                        {onResetPlan && (
+                          <button
+                            type="button"
+                            onClick={onResetPlan}
+                            className="ms-0.5 text-[#a1a1aa] hover:text-white cursor-pointer"
+                            title={isAr ? 'إعادة حساب الخطة يدوياً' : 'Force recalculate plan'}
+                            aria-label="Reset locked plan"
+                          >
+                            <RefreshCw className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                ) : isPlanLocked && !activePosition ? (
+                  <div className="mb-2 flex items-center justify-end gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[9px] font-bold text-emerald-300">
+                      <Lock className="h-2.5 w-2.5" />
+                      {isAr ? 'مثبّت على إغلاق الشمعة' : 'LOCKED TO CLOSED BAR'}
+                    </span>
+                    {onResetPlan && (
+                      <button
+                        type="button"
+                        onClick={onResetPlan}
+                        className="rounded border border-[#24242b] bg-[#101014] p-1 text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white cursor-pointer"
+                        title={isAr ? 'إعادة حساب الخطة يدوياً' : 'Force recalculate plan'}
+                        aria-label="Reset locked plan"
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </div>
+                ) : null}
                 <div className="flex items-center justify-between border-b border-[#1e1e22] pb-2">
                   <div className="flex items-center gap-2">
                     <span

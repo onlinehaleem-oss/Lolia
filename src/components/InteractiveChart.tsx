@@ -1012,6 +1012,11 @@ export const InteractiveChart = forwardRef<
       return;
     }
 
+    const hideStalePlan =
+      !activePosition &&
+      (analysis.setup?.status === 'MISSED_RAN_AWAY' ||
+        analysis.setup?.status === 'INVALIDATED');
+
     const levels = activePosition
       ? {
           entry: activePosition.entryPrice,
@@ -1019,7 +1024,9 @@ export const InteractiveChart = forwardRef<
           tp1: activePosition.tp1,
           tp2: activePosition.tp2,
         }
-      : analysis.setup;
+      : hideStalePlan
+        ? null
+        : analysis.setup;
 
     const isWatchlistOnly = !activePosition && analysis.verdict === 'WAIT';
     const sig = JSON.stringify({
@@ -1028,6 +1035,7 @@ export const InteractiveChart = forwardRef<
       showLevels,
       showAsian,
       isWatchlistOnly,
+      hideStalePlan,
       levels,
       ah: analysis.session.asianHigh,
       al: analysis.session.asianLow,
@@ -1121,6 +1129,11 @@ export const InteractiveChart = forwardRef<
     const primitive = primitiveRef.current;
     if (!primitive) return;
 
+    const hideStalePlan =
+      !activePosition &&
+      (analysis.setup?.status === 'MISSED_RAN_AWAY' ||
+        analysis.setup?.status === 'INVALIDATED');
+
     const levels = activePosition
       ? {
           side: activePosition.side,
@@ -1129,7 +1142,9 @@ export const InteractiveChart = forwardRef<
           tp1: activePosition.tp1,
           tp2: activePosition.tp2,
         }
-      : analysis.setup;
+      : hideStalePlan
+        ? null
+        : analysis.setup;
 
     primitive.updateData({
       candles: cleanCandles,

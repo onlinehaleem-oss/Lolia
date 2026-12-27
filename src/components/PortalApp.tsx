@@ -37,6 +37,10 @@ import {
   type PersistedViewPrefs,
 } from '@/lib/prefs/viewPrefs';
 import type { Candle, MarketFeedResponse, SymbolId, Timeframe } from '@/lib/market/types';
+import {
+  stabilizeTradePlan,
+  type LockedPlanState,
+} from '@/lib/smc/planStabilizer';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 import type { HtfBiasSnapshot } from '@/lib/strategy/types';
@@ -103,6 +107,8 @@ export function PortalApp({
   const [chartStyle, setChartStyle] = useState<ChartStyle>(initialPrefs.chartStyle);
   const [prefsReady, setPrefsReady] = useState<boolean>(hasInitialCookie);
   const [activeStep, setActiveStep] = useState<number>(6);
+  const [planResetTick, setPlanResetTick] = useState(0);
+  const lockedPlanRef = useRef<LockedPlanState | null>(null);
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
   const [journalOpen, setJournalOpen] = useState(false);
@@ -1083,18 +1089,62 @@ export function PortalApp({
     ],
   );
 
+  // Clear locked trade plan whenever user switches symbol or timeframe
+  useEffect(() => {
+    lockedPlanRef.current = null;
+  }, [symbol, timeframe]);
+
+  const stabilizedState = useMemo(() => {
+    if (isReplay || !isMarketSynced || activePosition) {
+      return {
+        analysis: deterministicAnalysis,
+        isLocked: false,
+      };
+    }
+    const latestClosedBarTime =
+      displayCandles.length >= 2
+        ? displayCandles[displayCandles.length - 2].time
+        : displayCandles[displayCandles.length - 1]?.time ?? 0;
+    const out = stabilizeTradePlan({
+      prev: lockedPlanRef.current,
+      symbol: displaySymbol,
+      timeframe,
+      analysis: deterministicAnalysis,
+      latestClosedBarTime,
+      forceReset: planResetTick > 0 && lockedPlanRef.current === null,
+    });
+    lockedPlanRef.current = out.nextLock;
+    return {
+      analysis: out.stabilizedAnalysis,
+      isLocked: out.isLocked,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isReplay,
+    isMarketSynced,
+    activePosition,
+    displayCandles,
+    displaySymbol,
+    timeframe,
+    deterministicAnalysis,
+    planResetTick,
+  ]);
+
+  const stableAnalysis = stabilizedState.analysis;
+  const isPlanLocked = stabilizedState.isLocked;
+
   const aiMatchesVerdict = Boolean(
     aiOverride &&
-      (aiOverride.verdict === deterministicAnalysis.verdict ||
-        ((deterministicAnalysis.verdict === 'ENTER_BUY' ||
-          deterministicAnalysis.verdict === 'ENTER_SELL') &&
+      (aiOverride.verdict === stableAnalysis.verdict ||
+        ((stableAnalysis.verdict === 'ENTER_BUY' ||
+          stableAnalysis.verdict === 'ENTER_SELL') &&
           aiOverride.verdict === 'WAIT')),
   );
 
   const effectiveAnalysis =
     !isReplay && isMarketSynced && aiOverride && aiMatchesVerdict
       ? {
-          ...deterministicAnalysis,
+          ...stableAnalysis,
           verdict: aiOverride.verdict,
           headlineAr: aiOverride.headlineAr,
           headlineHighlightAr: aiOverride.headlineHighlightAr,
@@ -1111,7 +1161,7 @@ export function PortalApp({
           steps: aiOverride.steps,
           recap: aiOverride.recap,
         }
-      : deterministicAnalysis;
+      : stableAnalysis;
 
   const runAiRefresh = useCallback(
     async (forceRefresh = false) => {
@@ -1609,6 +1659,11 @@ export function PortalApp({
                 strategies={allStrategies}
                 onOpenBrain={() => setBrainOpen(true)}
                 onOpenCopilot={() => setCopilotOpen(true)}
+                isPlanLocked={isPlanLocked}
+                onResetPlan={() => {
+                  lockedPlanRef.current = null;
+                  setPlanResetTick((n) => n + 1);
+                }}
               />
             </div>
           </div>

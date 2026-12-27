@@ -64,6 +64,12 @@ export interface PremiumDiscountZone {
   pct: number; // 0..100 inside range
 }
 
+export type SetupStatus =
+  | 'ACTIVE'
+  | 'PENDING_PULLBACK'
+  | 'MISSED_RAN_AWAY'
+  | 'INVALIDATED';
+
 export interface TradeSetup {
   side: 'BUY' | 'SELL';
   entry: number;
@@ -79,6 +85,9 @@ export interface TradeSetup {
   tp1RationaleAr: string;
   tp2RationaleEn: string;
   tp2RationaleAr: string;
+  status?: SetupStatus;
+  anchorBarTime?: number;
+  anchorSource?: 'FVG' | 'ORDER_BLOCK' | 'STRUCTURE_CLOSE';
 }
 
 export interface ActivePosition {
