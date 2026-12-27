@@ -58,6 +58,12 @@ import {
   toHeikinAshi,
   toNextHeikinAshi,
 } from '@/lib/chart/heikinAshi';
+import {
+  CHART_THEME_LIST,
+  CHART_THEME_STORAGE_KEY,
+  CHART_THEMES,
+  type ChartThemeId,
+} from '@/lib/chart/chartThemes';
 import { SmcOverlayPrimitive } from '@/lib/chart/smcPrimitives';
 import type {
   Candle,
@@ -84,6 +90,7 @@ const persistedLayerPrefs = {
   showEma: true,
   showAsianBySymbol: { XAUUSD: true, BTCUSDT: false } as Record<SymbolId, boolean>,
   showVol: true,
+  showKeyLevels: true,
 };
 
 export interface InteractiveChartHandle {
@@ -107,6 +114,7 @@ interface InteractiveChartProps {
   marketClosed?: boolean;
   goldSource?: GoldFeedSource;
   onChangeGoldSource?: (src: GoldFeedSource) => void;
+  zenMode?: boolean;
   onSelectTimeframe: (tf: Timeframe) => void;
   onSelectChartMode: (m: ChartMode) => void;
   onCustomLinesChange?: (symbol: SymbolId, prices: number[]) => void;
@@ -201,6 +209,7 @@ export const InteractiveChart = forwardRef<
     marketClosed = false,
     goldSource = 'comex',
     onChangeGoldSource,
+    zenMode = false,
     isPlaying = false,
     onTogglePlay,
     onStepPrev,
@@ -274,7 +283,31 @@ export const InteractiveChart = forwardRef<
     () => persistedLayerPrefs.showAsianBySymbol[symbol] ?? symbol === 'XAUUSD',
   );
   const [showVol, setShowVol] = useState(() => persistedLayerPrefs.showVol);
+  const [showKeyLevels, setShowKeyLevels] = useState(() => persistedLayerPrefs.showKeyLevels);
+  const [chartTheme, setChartTheme] = useState<ChartThemeId>('gold');
+  const chartThemeRef = useRef<ChartThemeId>('gold');
+  chartThemeRef.current = chartTheme;
   const [drawMode, setDrawMode] = useState(false);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(CHART_THEME_STORAGE_KEY);
+      if (saved === 'gold' || saved === 'pro' || saved === 'ice') {
+        setChartTheme(saved);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleChangeTheme = (next: ChartThemeId) => {
+    setChartTheme(next);
+    try {
+      window.localStorage.setItem(CHART_THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
   const [customLineCount, setCustomLineCount] = useState(
     () => (persistedCustomLinePrices[symbol] ?? []).length,
   );
@@ -288,7 +321,8 @@ export const InteractiveChart = forwardRef<
     persistedLayerPrefs.showEma = showEma;
     persistedLayerPrefs.showAsianBySymbol[symbol] = showAsian;
     persistedLayerPrefs.showVol = showVol;
-  }, [showTrend, showMarkers, showFvg, showLevels, showEma, showAsian, showVol, symbol]);
+    persistedLayerPrefs.showKeyLevels = showKeyLevels;
+  }, [showTrend, showMarkers, showFvg, showLevels, showEma, showAsian, showVol, showKeyLevels, symbol]);
 
   useEffect(() => {
     chartStyleRef.current = chartStyle;
@@ -827,13 +861,11 @@ export const InteractiveChart = forwardRef<
       }));
       areaSeries.setData(aData);
 
+      const pal = CHART_THEMES[chartThemeRef.current];
       const vData: HistogramData<Time>[] = cleanCandles.map((c) => ({
         time: c.time as UTCTimestamp,
         value: c.volume,
-        color:
-          c.close >= c.open
-            ? 'rgba(245, 184, 46, 0.28)'
-            : 'rgba(161, 161, 170, 0.20)',
+        color: c.close >= c.open ? pal.volUp : pal.volDown,
       }));
       volumeSeries.setData(vData);
 
@@ -1040,16 +1072,23 @@ export const InteractiveChart = forwardRef<
         : analysis.setup;
 
     const isWatchlistOnly = !activePosition && analysis.verdict === 'WAIT';
+    const pdEq = analysis.structure.premiumDiscount?.equilibrium ?? null;
+    const pdh = analysis.structure.pdh ?? null;
+    const pdl = analysis.structure.pdl ?? null;
     const sig = JSON.stringify({
       id: datasetId,
       sym: symbol,
       showLevels,
       showAsian,
+      showKeyLevels,
       isWatchlistOnly,
       hideStalePlan,
       levels,
       ah: analysis.session.asianHigh,
       al: analysis.session.asianLow,
+      pdEq,
+      pdh,
+      pdl,
     });
     if (sig === lastLinesSigRef.current) return;
     lastLinesSigRef.current = sig;
@@ -1105,7 +1144,7 @@ export const InteractiveChart = forwardRef<
       created.push(
         series.createPriceLine({
           price: analysis.session.asianHigh,
-          color: 'rgba(167, 139, 250, 0.72)',
+          color: 'rgba(167, 139, 250, 0.65)',
           lineWidth: 1,
           lineStyle: LineStyle.SparseDotted,
           axisLabelVisible: true,
@@ -1113,13 +1152,52 @@ export const InteractiveChart = forwardRef<
         }),
         series.createPriceLine({
           price: analysis.session.asianLow,
-          color: 'rgba(167, 139, 250, 0.72)',
+          color: 'rgba(167, 139, 250, 0.65)',
           lineWidth: 1,
           lineStyle: LineStyle.SparseDotted,
           axisLabelVisible: true,
           title: 'ASIA L',
         }),
       );
+    }
+
+    if (showKeyLevels) {
+      if (pdh !== null && Number.isFinite(pdh)) {
+        created.push(
+          series.createPriceLine({
+            price: pdh,
+            color: 'rgba(56, 189, 248, 0.42)',
+            lineWidth: 1,
+            lineStyle: LineStyle.SparseDotted,
+            axisLabelVisible: false,
+            title: 'PDH',
+          }),
+        );
+      }
+      if (pdl !== null && Number.isFinite(pdl)) {
+        created.push(
+          series.createPriceLine({
+            price: pdl,
+            color: 'rgba(251, 113, 133, 0.42)',
+            lineWidth: 1,
+            lineStyle: LineStyle.SparseDotted,
+            axisLabelVisible: false,
+            title: 'PDL',
+          }),
+        );
+      }
+      if (pdEq !== null && Number.isFinite(pdEq)) {
+        created.push(
+          series.createPriceLine({
+            price: pdEq,
+            color: 'rgba(245, 184, 46, 0.34)',
+            lineWidth: 1,
+            lineStyle: LineStyle.Dotted,
+            axisLabelVisible: false,
+            title: 'EQ 50%',
+          }),
+        );
+      }
     }
     priceLinesRef.current = created;
   }, [
@@ -1130,10 +1208,45 @@ export const InteractiveChart = forwardRef<
     analysis.setup,
     analysis.session.asianHigh,
     analysis.session.asianLow,
+    analysis.structure.pdh,
+    analysis.structure.pdl,
+    analysis.structure.premiumDiscount?.equilibrium,
     activePosition,
     showLevels,
     showAsian,
+    showKeyLevels,
   ]);
+
+  // Live candle palette switching (Gold | Pro Classic | Ice) without remounting chart
+  useEffect(() => {
+    const candleSeries = candleSeriesRef.current;
+    const areaSeries = areaSeriesRef.current;
+    const volumeSeries = volumeSeriesRef.current;
+    if (!candleSeries || !areaSeries || !volumeSeries) return;
+    const pal = CHART_THEMES[chartTheme];
+    candleSeries.applyOptions({
+      upColor: pal.upColor,
+      downColor: pal.downColor,
+      wickUpColor: pal.upColor,
+      wickDownColor: pal.downColor,
+      priceLineColor: pal.upColor,
+    });
+    areaSeries.applyOptions({
+      lineColor: pal.areaLine,
+      topColor: pal.areaTop,
+      bottomColor: pal.areaBottom,
+      priceLineColor: pal.areaLine,
+    });
+    if (cleanCandles.length > 0) {
+      volumeSeries.setData(
+        cleanCandles.map((c) => ({
+          time: c.time as UTCTimestamp,
+          value: c.volume,
+          color: c.close >= c.open ? pal.volUp : pal.volDown,
+        })),
+      );
+    }
+  }, [chartTheme, cleanCandles]);
 
   // Update gradient Canvas Primitive (FVG / Trendline / RR zones)
   useEffect(() => {
@@ -1251,7 +1364,9 @@ export const InteractiveChart = forwardRef<
     ? 'h-[calc(100dvh-138px)] sm:h-[calc(100dvh-114px)]'
     : isReplay
       ? 'h-[310px] sm:h-[370px]'
-      : 'h-[340px] sm:h-[430px] lg:h-[500px] xl:h-[540px]';
+      : zenMode
+        ? 'h-[440px] sm:h-[540px] lg:h-[620px] xl:h-[660px]'
+        : 'h-[340px] sm:h-[430px] lg:h-[500px] xl:h-[540px]';
 
   return (
     <div
@@ -1336,6 +1451,36 @@ export const InteractiveChart = forwardRef<
                 {st.label}
               </button>
             ))}
+          </div>
+
+          {/* 3-Palette Candle Theme Switcher (Gold | Pro Classic | Ice) */}
+          <div
+            className="flex items-center gap-1 rounded-lg border border-[#1e1e22] bg-[#060606] px-1.5 py-1"
+            role="group"
+            aria-label={isAr ? 'ألوان الشموع' : 'Candle palette'}
+          >
+            {CHART_THEME_LIST.map((pal) => {
+              const active = chartTheme === pal.id;
+              return (
+                <button
+                  key={pal.id}
+                  type="button"
+                  onClick={() => handleChangeTheme(pal.id)}
+                  title={isAr ? pal.labelAr : pal.labelEn}
+                  aria-label={isAr ? pal.labelAr : pal.labelEn}
+                  className={`flex h-6 w-6 items-center justify-center rounded-md transition cursor-pointer ${
+                    active ? 'bg-[#23232b] ring-1 ring-white/40' : 'hover:bg-[#141418]'
+                  }`}
+                >
+                  <span
+                    className="h-3 w-3 rounded-full"
+                    style={{
+                      background: `linear-gradient(135deg, ${pal.swatchPrimary} 50%, ${pal.swatchSecondary} 50%)`,
+                    }}
+                  />
+                </button>
+              );
+            })}
           </div>
 
           <div className="flex items-center gap-1">
@@ -1504,6 +1649,7 @@ export const InteractiveChart = forwardRef<
             { label: 'TREND', active: showTrend, toggle: () => setShowTrend((v) => !v), cls: 'border-blue-400/50 bg-blue-400/10 text-blue-300' },
             { label: 'EMA', active: showEma, toggle: () => setShowEma((v) => !v), cls: 'border-amber-300/50 bg-amber-300/10 text-amber-200' },
             { label: 'ASIA', active: showAsian, toggle: () => setShowAsian((v) => !v), cls: 'border-violet-400/50 bg-violet-400/10 text-violet-300' },
+            { label: 'PDH/EQ', active: showKeyLevels, toggle: () => setShowKeyLevels((v) => !v), cls: 'border-sky-300/50 bg-sky-300/10 text-sky-200' },
             { label: 'VOL', active: showVol, toggle: () => setShowVol((v) => !v), cls: 'border-zinc-400/50 bg-zinc-400/10 text-zinc-200' },
             { label: 'SL/TP', active: showLevels, toggle: () => setShowLevels((v) => !v), cls: 'border-emerald-400/50 bg-emerald-400/10 text-emerald-300' },
           ].map((chip) => (

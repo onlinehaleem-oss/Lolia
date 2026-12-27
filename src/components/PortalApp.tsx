@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BellRing,
   Brain,
   CandlestickChart,
   Compass,
@@ -74,6 +75,7 @@ const STORAGE_CUSTOM_STRAT_KEY = 'lolia:custom-strategies:v1';
 const STORAGE_DISABLED_BUILTIN_KEY = 'lolia:disabled-builtins:v1';
 const STORAGE_AI_SELECTION_KEY = 'lolia:ai-selection:v1';
 const STORAGE_GOLD_SOURCE_KEY = 'lolia:gold-source:v1';
+const STORAGE_ZEN_MODE_KEY = 'lolia:zen-mode:v1';
 
 function loadSavedPositions(): Partial<Record<SymbolId, ActivePosition>> {
   if (typeof window === 'undefined') return {};
@@ -115,6 +117,7 @@ export function PortalApp({
   const [chartMode, setChartMode] = useState<ChartMode>(initialPrefs.chartMode);
   const [chartStyle, setChartStyle] = useState<ChartStyle>(initialPrefs.chartStyle);
   const [goldSource, setGoldSource] = useState<GoldFeedSource>('comex');
+  const [zenMode, setZenMode] = useState<boolean>(false);
   const [prefsReady, setPrefsReady] = useState<boolean>(hasInitialCookie);
   const [activeStep, setActiveStep] = useState<number>(6);
   const [planResetTick, setPlanResetTick] = useState(0);
@@ -218,10 +221,25 @@ export function PortalApp({
       if (savedGold === 'paxg' || savedGold === 'comex') {
         setGoldSource(savedGold);
       }
+      if (window.localStorage.getItem(STORAGE_ZEN_MODE_KEY) === '1') {
+        setZenMode(true);
+      }
     } catch {
       // Ignore storage errors
     }
   }, []);
+
+  const handleToggleZenMode = () => {
+    setZenMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(STORAGE_ZEN_MODE_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
 
   const handleChangeGoldSource = (next: GoldFeedSource) => {
     setGoldSource(next);
@@ -1040,7 +1058,7 @@ export function PortalApp({
                     const lastAt = lastLevelAlertAtRef.current.get(key) ?? 0;
                     if (Date.now() - lastAt < 60_000) continue;
                     lastLevelAlertAtRef.current.set(key, Date.now());
-                    const msgAr = `🔔 ${boundSymbol === 'XAUUSD' ? 'الذهب' : 'بيتكوين'} اخترق خط ${hit.price.toFixed(2)} ${hit.direction === 'ABOVE' ? 'للأعلى' : 'للأسفل'}`;
+                    const msgAr = `${boundSymbol === 'XAUUSD' ? 'الذهب' : 'بيتكوين'} اخترق خط ${hit.price.toFixed(2)} ${hit.direction === 'ABOVE' ? 'للأعلى' : 'للأسفل'}`;
                     setLevelToast(msgAr);
                     window.setTimeout(() => setLevelToast(null), 6000);
                     if (alertsEnabledRef.current) {
@@ -1435,6 +1453,7 @@ export function PortalApp({
         setBacktestOpen(true);
       } else if (k === 'k') setBrainOpen(true);
       else if (k === 'c') setCopilotOpen(true);
+      else if (k === 'z') handleToggleZenMode();
       else if (k === 'm') handleToggleAlerts();
     };
     window.addEventListener('keydown', onKey);
@@ -1501,6 +1520,14 @@ export function PortalApp({
         }
       })
       .catch(() => {});
+  };
+
+  const handleMoveSlToBreakeven = () => {
+    const existing = positions[symbol];
+    if (!existing || existing.stopLoss === existing.entryPrice) return;
+    const updated: ActivePosition = { ...existing, stopLoss: existing.entryPrice };
+    persistPositions({ ...positions, [symbol]: updated });
+    setAiOverride(null);
   };
 
   const handleCloseTrade = () => {
@@ -1581,8 +1608,15 @@ export function PortalApp({
     }
   };
 
+  const ambientClass =
+    effectiveAnalysis.verdict === 'ENTER_BUY' || effectiveAnalysis.verdict === 'EXIT_PROFIT'
+      ? 'ambient-buy'
+      : effectiveAnalysis.verdict === 'ENTER_SELL' || effectiveAnalysis.verdict === 'EXIT_INVALIDATED'
+        ? 'ambient-sell'
+        : 'ambient-wait';
+
   return (
-    <div className="min-h-screen bg-[#060606] flex flex-col">
+    <div className={`min-h-screen ambient-shell ${ambientClass} flex flex-col`}>
       <HeaderBar
         lang={lang}
         onToggleLang={() => setLang((l) => (l === 'ar' ? 'en' : 'ar'))}
@@ -1603,6 +1637,8 @@ export function PortalApp({
         alertsEnabled={alertsEnabled}
         onToggleAlerts={handleToggleAlerts}
         dailyLossLocked={dailyLossLocked}
+        zenMode={zenMode}
+        onToggleZenMode={handleToggleZenMode}
         onOpenBacktest={() => {
           setBacktestStrategyId(null);
           setBacktestOpen(true);
@@ -1616,7 +1652,8 @@ export function PortalApp({
 
       {levelToast && (
         <div className="fixed inset-x-0 top-16 z-50 flex justify-center px-4">
-          <div className="flex items-center gap-3 rounded-full border border-[#F5B82E] bg-[#0b0b0e]/95 px-4 py-2 text-xs font-bold text-[#F5B82E] shadow-[0_0_24px_rgba(245,184,46,0.3)]">
+          <div className="flex items-center gap-2.5 rounded-full border border-[#F5B82E] bg-[#0b0b0e]/95 px-4 py-2 text-xs font-bold text-[#F5B82E] shadow-[0_0_24px_rgba(245,184,46,0.3)]">
+            <BellRing className="h-3.5 w-3.5 shrink-0" />
             <span>{levelToast}</span>
             <button
               type="button"
@@ -1630,7 +1667,7 @@ export function PortalApp({
       )}
 
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 sm:px-5">
-        {!isReplay && (
+        {!isReplay && !zenMode && (
           <OpportunityRadarBar
             lang={lang}
             data={radarData}
@@ -1743,6 +1780,7 @@ export function PortalApp({
                   marketClosed={displaySymbol === 'XAUUSD' ? Boolean(marketData.marketClosed) : false}
                   goldSource={goldSource}
                   onChangeGoldSource={handleChangeGoldSource}
+                  zenMode={zenMode}
                   onSelectTimeframe={setTimeframe}
                   onSelectChartMode={handleSelectChartMode}
                   onCustomLinesChange={(sym, prices) => {
@@ -1750,15 +1788,17 @@ export function PortalApp({
                   }}
                 />
               )}
-              <MarketIntelStrip
-                lang={lang}
-                analysis={effectiveAnalysis}
-                macroIntel={
-                  macroIntel && macroIntel.symbol === displaySymbol
-                    ? macroIntel
-                    : null
-                }
-              />
+              {!zenMode && (
+                <MarketIntelStrip
+                  lang={lang}
+                  analysis={effectiveAnalysis}
+                  macroIntel={
+                    macroIntel && macroIntel.symbol === displaySymbol
+                      ? macroIntel
+                      : null
+                  }
+                />
+              )}
             </div>
 
             <div id="section-decision" className="min-w-0 lg:col-span-4">
@@ -1779,6 +1819,7 @@ export function PortalApp({
                 activePosition={activePosition}
                 onTrackTrade={handleTrackTrade}
                 onCloseTrade={handleCloseTrade}
+                onMoveSlToBreakeven={handleMoveSlToBreakeven}
                 strategies={allStrategies}
                 onOpenBrain={() => setBrainOpen(true)}
                 onOpenCopilot={() => setCopilotOpen(true)}
@@ -1801,8 +1842,8 @@ export function PortalApp({
             </span>
             <span className="hidden md:inline font-mono text-[10px] text-[#71717a]">
               {lang === 'ar'
-                ? 'G ذهب · B بيتكوين · 1-5 فريم · T المختبر · C اسأل AI · J السجل · K عقل الذكاء · M تنبيهات · R تحديث AI'
-                : 'G Gold · B BTC · 1-5 TF · T Studio · C Ask AI · J Journal · K Brain · M Alerts · R AI'}
+                ? 'G ذهب · B بيتكوين · 1-5 فريم · Z تركيز · T المختبر · C اسأل AI · J السجل · K عقل الذكاء · M تنبيهات · R تحديث AI'
+                : 'G Gold · B BTC · 1-5 TF · Z Zen · T Studio · C Ask AI · J Journal · K Brain · M Alerts · R AI'}
             </span>
           </div>
           <span className="text-[#a1a1aa]">

@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Bell,
@@ -11,6 +11,7 @@ import {
   Globe,
   LogOut,
   MessageSquareText,
+  Scan,
   ShieldCheck,
 } from 'lucide-react';
 import { BRAND, type Lang } from '@/config/brand';
@@ -37,6 +38,8 @@ interface HeaderBarProps {
   alertsEnabled?: boolean;
   onToggleAlerts?: () => void;
   dailyLossLocked?: boolean;
+  zenMode?: boolean;
+  onToggleZenMode?: () => void;
   onOpenBacktest?: () => void;
   onOpenJournal?: () => void;
   onOpenCopilot?: () => void;
@@ -67,6 +70,8 @@ export function HeaderBar({
   alertsEnabled = false,
   onToggleAlerts,
   dailyLossLocked = false,
+  zenMode = false,
+  onToggleZenMode,
   onOpenBacktest,
   onOpenJournal,
   onOpenCopilot,
@@ -75,6 +80,33 @@ export function HeaderBar({
   onLogout,
 }: HeaderBarProps) {
   const isAr = lang === 'ar';
+  const prevPricesRef = useRef<Partial<Record<SymbolId, number>>>({});
+  const [flashDir, setFlashDir] = useState<Partial<Record<SymbolId, 'up' | 'down'>>>({});
+
+  useEffect(() => {
+    const updates: Partial<Record<SymbolId, 'up' | 'down'>> = {};
+    for (const id of ['XAUUSD', 'BTCUSDT'] as SymbolId[]) {
+      const price = tickers[id]?.price;
+      const prev = prevPricesRef.current[id];
+      if (price && prev && price !== prev) {
+        updates[id] = price > prev ? 'up' : 'down';
+      }
+      if (price) prevPricesRef.current[id] = price;
+    }
+    if (Object.keys(updates).length > 0) {
+      setFlashDir((cur) => ({ ...cur, ...updates }));
+      const timer = window.setTimeout(() => {
+        setFlashDir((cur) => {
+          const next = { ...cur };
+          for (const k of Object.keys(updates) as SymbolId[]) {
+            delete next[k];
+          }
+          return next;
+        });
+      }, 400);
+      return () => window.clearTimeout(timer);
+    }
+  }, [tickers]);
 
   return (
     <header className="sticky top-0 z-30 border-b border-[#1c1c21] bg-[#060606]/95 backdrop-blur-md">
@@ -107,7 +139,23 @@ export function HeaderBar({
 
             {/* Mobile-only utility icons */}
             <div className="flex items-center gap-1.5 lg:hidden">
-              {onToggleAlerts && (
+              {onToggleZenMode && (
+              <button
+                type="button"
+                onClick={onToggleZenMode}
+                className={`flex h-8 w-8 items-center justify-center rounded-lg border text-xs transition cursor-pointer ${
+                  zenMode
+                    ? 'border-[#F5B82E]/60 bg-[#F5B82E]/15 text-[#F5B82E]'
+                    : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
+                }`}
+                title={isAr ? 'وضع التركيز الخالص (Z)' : 'Zen Focus Mode (Z)'}
+                aria-label="Toggle Zen Focus Mode"
+              >
+                <Scan className="h-3.5 w-3.5" />
+              </button>
+            )}
+
+            {onToggleAlerts && (
                 <button
                   type="button"
                   onClick={onToggleAlerts}
@@ -179,12 +227,19 @@ export function HeaderBar({
               const t = tickers[id];
               const active = symbol === id;
               const up = (t?.changePercent ?? 0) >= 0;
+              const flash = flashDir[id];
               return (
                 <button
                   key={id}
                   type="button"
                   onClick={() => onSelectSymbol(id)}
                   className={`flex min-w-0 items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-start transition cursor-pointer lg:min-w-[168px] ${
+                    flash === 'up'
+                      ? 'tick-flash-up'
+                      : flash === 'down'
+                        ? 'tick-flash-down'
+                        : ''
+                  } ${
                     active
                       ? 'border-[#F5B82E]/70 bg-[#F5B82E]/[0.09] shadow-[0_0_20px_rgba(245,184,46,0.12)]'
                       : 'border-[#1e1e22] bg-[#0d0d10] hover:border-[#2e2e35]'
@@ -249,6 +304,22 @@ export function HeaderBar({
                 {session.cairoTime}
               </span>
             </div>
+
+            {onToggleZenMode && (
+              <button
+                type="button"
+                onClick={onToggleZenMode}
+                className={`flex h-8 w-8 items-center justify-center rounded-lg border text-xs transition cursor-pointer ${
+                  zenMode
+                    ? 'border-[#F5B82E]/60 bg-[#F5B82E]/15 text-[#F5B82E]'
+                    : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
+                }`}
+                title={isAr ? 'وضع التركيز الخالص (Z)' : 'Zen Focus Mode (Z)'}
+                aria-label="Toggle Zen Focus Mode"
+              >
+                <Scan className="h-3.5 w-3.5" />
+              </button>
+            )}
 
             {onToggleAlerts && (
               <button

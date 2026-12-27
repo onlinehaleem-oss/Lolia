@@ -13,6 +13,7 @@ import {
 import type { Lang } from '@/config/brand';
 import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import type { SmcAnalysisResult } from '@/lib/smc/types';
+import { KillzoneTimelineBar } from './DecisionVisuals';
 
 interface MarketIntelStripProps {
   lang: Lang;
@@ -248,6 +249,9 @@ export function MarketIntelStrip({
           )}
         </div>
       )}
+
+      {/* 24h Live Session Killzone Timeline */}
+      <KillzoneTimelineBar lang={lang} session={session} />
 
       {/* 4 Core KPI Cards */}
       <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">

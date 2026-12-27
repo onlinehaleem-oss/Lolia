@@ -8,11 +8,14 @@ import {
   Bot,
   Brain,
   Calculator,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Lock,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Target,
   TrendingUp,
@@ -20,10 +23,16 @@ import {
 } from 'lucide-react';
 import { BRAND, type Lang } from '@/config/brand';
 import { AI_MODEL_CATALOG, findModelOption, type AiProviderId } from '@/lib/ai/providers';
+import { computeTradeRMultiple } from '@/lib/journal/analytics';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { SymbolId } from '@/lib/market/types';
 import type { ActivePosition, SignalVerdict, SmcAnalysisResult } from '@/lib/smc/types';
 import { calculatePositionSize } from '@/lib/strategy/positionSizer';
+import {
+  ConfluenceRadialGauge,
+  GateSixPips,
+  VisualPriceLadder,
+} from './DecisionVisuals';
 
 interface AiTestResult {
   ok: boolean;
@@ -59,6 +68,7 @@ interface DecisionRailProps {
     tp2: number;
   }) => void;
   onCloseTrade: () => void;
+  onMoveSlToBreakeven?: () => void;
   strategies: StrategyModule[];
   onOpenBrain: () => void;
   onOpenCopilot?: () => void;
@@ -135,6 +145,7 @@ export function DecisionRail({
   activePosition,
   onTrackTrade,
   onCloseTrade,
+  onMoveSlToBreakeven,
   strategies,
   onOpenBrain,
   onOpenCopilot,
@@ -151,6 +162,7 @@ export function DecisionRail({
   const [accountEquity, setAccountEquity] = useState<number>(1000);
   const [riskPercent, setRiskPercent] = useState<number>(1);
   const [showCustomEntry, setShowCustomEntry] = useState(false);
+  const [copiedTicket, setCopiedTicket] = useState(false);
   const [customEntry, setCustomEntry] = useState('');
   const [customSl, setCustomSl] = useState('');
   const [customTp1, setCustomTp1] = useState('');
@@ -268,6 +280,44 @@ export function DecisionRail({
       setTestingApi(false);
     }
   };
+
+  const handleCopyMt5Ticket = async () => {
+    const s = analysis.setup;
+    if (!s) return;
+    const lotText = sizePlan
+      ? symbol === 'XAUUSD'
+        ? `${sizePlan.goldLots} lot (Risk $${sizePlan.dollarRisk})`
+        : `${sizePlan.units} ${sizePlan.unitLabel} (Risk $${sizePlan.dollarRisk})`
+      : '';
+    const ticket = [
+      `LOLIA · ${symbol === 'XAUUSD' ? 'XAUUSD (GOLD)' : 'BTCUSDT'} · ${s.side}`,
+      `ENTRY: ${fmt(s.entry)}`,
+      `SL: ${fmt(s.stopLoss)}`,
+      `TP1: ${fmt(s.tp1)} (1:1 BE)`,
+      `TP2: ${fmt(s.tp2)} (R:R 1:${s.riskReward})`,
+      lotText ? `SIZE: ${lotText}` : null,
+      `GATE: ${analysis.disciplineGate.score}/${analysis.disciplineGate.maxScore} · ${analysis.verdict}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    try {
+      await navigator.clipboard.writeText(ticket);
+      setCopiedTicket(true);
+      window.setTimeout(() => setCopiedTicket(false), 1800);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
+  const activeR = useMemo(() => {
+    if (!activePosition) return null;
+    return computeTradeRMultiple({
+      side: activePosition.side,
+      entryPrice: activePosition.entryPrice,
+      stopLoss: activePosition.stopLoss,
+      exitPrice: analysis.lastPrice,
+    });
+  }, [activePosition, analysis.lastPrice]);
 
   const renderHeadline = () => {
     const text = isAr ? analysis.headlineAr : analysis.headlineEn;
@@ -393,20 +443,18 @@ export function DecisionRail({
           </div>
         </div>
 
-        {/* Confidence Meter */}
-        <div className="mt-3 flex items-center gap-2.5">
-          <span className="text-xs text-[#a1a1aa]">
-            {isAr ? 'درجة الثقة' : 'Confidence'}
-          </span>
-          <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#222227]">
-            <div
-              className={`h-full rounded-full transition-all duration-500 ${style.bar}`}
-              style={{ width: `${analysis.confidence}%` }}
-            />
-          </div>
-          <span className="font-mono text-xs font-bold text-[#F5B82E] tabular-nums" dir="ltr">
-            {analysis.confidence}%
-          </span>
+        {/* Visual Confidence Radial Gauge + 6-Pip Gate Glance */}
+        <div className="mt-3 flex items-center justify-between gap-2">
+          <ConfluenceRadialGauge
+            value={analysis.confidence}
+            verdict={analysis.verdict}
+            label={isAr ? 'درجة الثقة' : 'Confidence'}
+          />
+          <GateSixPips
+            checks={analysis.disciplineGate.checks}
+            lang={lang}
+            onClick={() => setTab('gate')}
+          />
         </div>
 
         <div className="mt-2.5 flex items-start gap-1.5 rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-2.5 py-2 text-xs text-[#d4d4d8]">
@@ -523,10 +571,41 @@ export function DecisionRail({
                     </span>
                     <span className="font-mono text-xs font-bold text-white">{symbol}</span>
                   </div>
-                  <span className="font-mono text-xs font-bold text-[#F5B82E] tabular-nums" dir="ltr">
-                    R:R 1 : {analysis.setup.riskReward}
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-xs font-bold text-[#F5B82E] tabular-nums" dir="ltr">
+                      R:R 1 : {analysis.setup.riskReward}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyMt5Ticket()}
+                      className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold transition cursor-pointer ${
+                        copiedTicket
+                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                          : 'border-[#2c2c34] bg-[#141418] text-[#d4d4d8] hover:border-[#F5B82E]/60 hover:text-[#F5B82E]'
+                      }`}
+                      title={isAr ? 'نسخ تذكرة الصفقة لـ MT5' : 'Copy MT5 order ticket'}
+                    >
+                      {copiedTicket ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      <span>{copiedTicket ? (isAr ? 'نُسخ' : 'Copied') : 'MT5'}</span>
+                    </button>
+                  </div>
                 </div>
+
+                {(activePosition ||
+                  (analysis.setup.status !== 'MISSED_RAN_AWAY' &&
+                    analysis.setup.status !== 'INVALIDATED')) && (
+                  <div className="mt-2.5">
+                    <VisualPriceLadder
+                      lang={lang}
+                      side={activePosition?.side ?? analysis.setup.side}
+                      entry={activePosition?.entryPrice ?? analysis.setup.entry}
+                      stopLoss={activePosition?.stopLoss ?? analysis.setup.stopLoss}
+                      tp1={activePosition?.tp1 ?? analysis.setup.tp1}
+                      tp2={activePosition?.tp2 ?? analysis.setup.tp2}
+                      livePrice={analysis.lastPrice}
+                    />
+                  </div>
+                )}
 
                 <div className="divide-y divide-[#18181c]">
                   {[
@@ -705,17 +784,28 @@ export function DecisionRail({
                       </span>
                     </div>
                     {analysis.positionMetrics && (
-                      <span
-                        dir="ltr"
-                        className={`font-mono text-sm font-extrabold tabular-nums ${
-                          analysis.positionMetrics.unrealizedPercent >= 0
-                            ? 'text-emerald-400'
-                            : 'text-red-400'
-                        }`}
-                      >
-                        {analysis.positionMetrics.unrealizedPercent >= 0 ? '+' : ''}
-                        {analysis.positionMetrics.unrealizedPercent.toFixed(2)}%
-                      </span>
+                      <div className="text-end font-mono tabular-nums" dir="ltr">
+                        <div
+                          className={`text-sm font-extrabold ${
+                            analysis.positionMetrics.unrealizedPercent >= 0
+                              ? 'text-emerald-400'
+                              : 'text-red-400'
+                          }`}
+                        >
+                          {analysis.positionMetrics.unrealizedPercent >= 0 ? '+' : ''}
+                          {analysis.positionMetrics.unrealizedPercent.toFixed(2)}%
+                        </div>
+                        {activeR && (
+                          <div
+                            className={`text-[10px] font-bold ${
+                              activeR.rMultiple >= 0 ? 'text-emerald-300' : 'text-red-300'
+                            }`}
+                          >
+                            {activeR.rMultiple >= 0 ? '+' : ''}
+                            {activeR.rMultiple.toFixed(2)}R
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
 
@@ -732,13 +822,26 @@ export function DecisionRail({
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={onCloseTrade}
-                    className="w-full rounded-lg border border-red-500/40 bg-red-500/15 py-1.5 text-xs font-bold text-red-200 transition hover:bg-red-500/25 cursor-pointer"
-                  >
-                    {isAr ? 'إغلاق الصفقة' : 'Close Trade'}
-                  </button>
+                  <div className="flex gap-2">
+                    {onMoveSlToBreakeven &&
+                      activePosition.stopLoss !== activePosition.entryPrice && (
+                        <button
+                          type="button"
+                          onClick={onMoveSlToBreakeven}
+                          className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-500/15 py-1.5 text-xs font-bold text-emerald-200 transition hover:bg-emerald-500/25 cursor-pointer"
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          <span>{isAr ? 'تأمين BE' : 'Move SL → BE'}</span>
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={onCloseTrade}
+                      className="flex-1 rounded-lg border border-red-500/40 bg-red-500/15 py-1.5 text-xs font-bold text-red-200 transition hover:bg-red-500/25 cursor-pointer"
+                    >
+                      {isAr ? 'إغلاق الصفقة' : 'Close Trade'}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
