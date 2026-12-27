@@ -23,6 +23,12 @@ import type { StrategyModule } from '@/lib/knowledge/types';
 import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import type { RadarScanResponse } from '@/lib/market/radarScanner';
 import { REPLAY_PRESET_CANDLES, REPLAY_STEP_REVEAL } from '@/lib/market/replayPreset';
+import {
+  DEFAULT_VIEW_PREFS,
+  loadViewPrefsClient,
+  saveViewPrefsClient,
+  type PersistedViewPrefs,
+} from '@/lib/prefs/viewPrefs';
 import type { Candle, MarketFeedResponse, SymbolId, Timeframe } from '@/lib/market/types';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
@@ -73,12 +79,21 @@ interface AtomicMarketState {
 
 const MARKET_CACHE_TTL_MS = 20_000;
 
-export function PortalApp() {
-  const [lang, setLang] = useState<Lang>('ar');
-  const [symbol, setSymbol] = useState<SymbolId>('XAUUSD');
-  const [timeframe, setTimeframe] = useState<Timeframe>('5m');
-  const [chartMode, setChartMode] = useState<ChartMode>('lolia');
-  const [chartStyle, setChartStyle] = useState<ChartStyle>('candles');
+export interface PortalAppProps {
+  initialPrefs?: PersistedViewPrefs;
+  hasInitialCookie?: boolean;
+}
+
+export function PortalApp({
+  initialPrefs = DEFAULT_VIEW_PREFS,
+  hasInitialCookie = false,
+}: PortalAppProps) {
+  const [lang, setLang] = useState<Lang>(initialPrefs.lang);
+  const [symbol, setSymbol] = useState<SymbolId>(initialPrefs.symbol);
+  const [timeframe, setTimeframe] = useState<Timeframe>(initialPrefs.timeframe);
+  const [chartMode, setChartMode] = useState<ChartMode>(initialPrefs.chartMode);
+  const [chartStyle, setChartStyle] = useState<ChartStyle>(initialPrefs.chartStyle);
+  const [prefsReady, setPrefsReady] = useState<boolean>(hasInitialCookie);
   const [activeStep, setActiveStep] = useState<number>(6);
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
@@ -106,12 +121,13 @@ export function PortalApp() {
 
   // Atomic Market data state prevents cross-symbol bleed & WS races
   const [marketData, setMarketData] = useState<AtomicMarketState>({
-    symbol: 'XAUUSD',
-    timeframe: '5m',
+    symbol: initialPrefs.symbol,
+    timeframe: initialPrefs.timeframe,
     datasetId: 0,
     candles: [],
     htfBias: null,
-    feedLabel: 'XAUUSD · SYNCING...',
+    feedLabel:
+      initialPrefs.symbol === 'XAUUSD' ? 'XAUUSD · SYNCING...' : 'BTC/USDT · SYNCING...',
     wsUrl: null,
     loading: true,
   });
@@ -191,6 +207,33 @@ export function PortalApp() {
       // Ignore storage errors
     }
   };
+
+  // Fallback hydrate view prefs from localStorage when SSR cookie was absent
+  useEffect(() => {
+    if (!hasInitialCookie) {
+      const saved = loadViewPrefsClient();
+      if (saved) {
+        setSymbol(saved.symbol);
+        setTimeframe(saved.timeframe);
+        setLang(saved.lang);
+        setChartMode(saved.chartMode);
+        setChartStyle(saved.chartStyle);
+      }
+      setPrefsReady(true);
+    }
+  }, [hasInitialCookie]);
+
+  // Persist view preferences across refresh, tab close, and browser restart
+  useEffect(() => {
+    if (!prefsReady) return;
+    saveViewPrefsClient({
+      symbol,
+      timeframe,
+      lang,
+      chartMode: chartMode === 'replay' ? 'lolia' : chartMode,
+      chartStyle,
+    });
+  }, [prefsReady, symbol, timeframe, lang, chartMode, chartStyle]);
 
   // Sync <html lang dir> and document title
   useEffect(() => {
@@ -323,6 +366,7 @@ export function PortalApp() {
 
   // Fetch institutional macro intel (USD News Shield, DXY/COMEX, BTC Funding/OI/Flow, MTF Matrix)
   useEffect(() => {
+    if (!prefsReady) return;
     const controller = new AbortController();
     const loadIntel = () => {
       const paxg = symbol === 'XAUUSD' ? tickers.XAUUSD?.price : undefined;
@@ -346,7 +390,7 @@ export function PortalApp() {
       window.clearInterval(id);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [symbol]);
+  }, [prefsReady, symbol]);
 
   const loadRadar = useCallback(async () => {
     setRadarLoading(true);
@@ -532,6 +576,7 @@ export function PortalApp() {
 
   // Atomic fetch with AbortController, warm cache hydration & secondary pre-fetch
   useEffect(() => {
+    if (!prefsReady) return;
     const controller = new AbortController();
     const cacheKey = `${symbol}:${timeframe}`;
     const otherSymbol: SymbolId = symbol === 'XAUUSD' ? 'BTCUSDT' : 'XAUUSD';
@@ -706,7 +751,7 @@ export function PortalApp() {
     return () => {
       controller.abort();
     };
-  }, [symbol, timeframe]);
+  }, [prefsReady, symbol, timeframe]);
 
   // Strict symbol-bound @aggTrade + @kline WebSocket stream (never leaks across symbols)
   useEffect(() => {
