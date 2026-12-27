@@ -36,7 +36,13 @@ import {
   saveViewPrefsClient,
   type PersistedViewPrefs,
 } from '@/lib/prefs/viewPrefs';
-import type { Candle, MarketFeedResponse, SymbolId, Timeframe } from '@/lib/market/types';
+import type {
+  Candle,
+  GoldFeedSource,
+  MarketFeedResponse,
+  SymbolId,
+  Timeframe,
+} from '@/lib/market/types';
 import {
   stabilizeTradePlan,
   type LockedPlanState,
@@ -67,6 +73,7 @@ const STORAGE_ALERTS_KEY = 'lolia:alerts-enabled:v1';
 const STORAGE_CUSTOM_STRAT_KEY = 'lolia:custom-strategies:v1';
 const STORAGE_DISABLED_BUILTIN_KEY = 'lolia:disabled-builtins:v1';
 const STORAGE_AI_SELECTION_KEY = 'lolia:ai-selection:v1';
+const STORAGE_GOLD_SOURCE_KEY = 'lolia:gold-source:v1';
 
 function loadSavedPositions(): Partial<Record<SymbolId, ActivePosition>> {
   if (typeof window === 'undefined') return {};
@@ -87,6 +94,7 @@ interface AtomicMarketState {
   feedLabel: string;
   wsUrl: string | null;
   loading: boolean;
+  marketClosed?: boolean;
 }
 
 const MARKET_CACHE_TTL_MS = 20_000;
@@ -105,6 +113,7 @@ export function PortalApp({
   const [timeframe, setTimeframe] = useState<Timeframe>(initialPrefs.timeframe);
   const [chartMode, setChartMode] = useState<ChartMode>(initialPrefs.chartMode);
   const [chartStyle, setChartStyle] = useState<ChartStyle>(initialPrefs.chartStyle);
+  const [goldSource, setGoldSource] = useState<GoldFeedSource>('comex');
   const [prefsReady, setPrefsReady] = useState<boolean>(hasInitialCookie);
   const [activeStep, setActiveStep] = useState<number>(6);
   const [planResetTick, setPlanResetTick] = useState(0);
@@ -204,10 +213,24 @@ export function PortalApp({
           setAiSelection({ provider: parsed.provider, model: parsed.model });
         }
       }
+      const savedGold = window.localStorage.getItem(STORAGE_GOLD_SOURCE_KEY);
+      if (savedGold === 'paxg' || savedGold === 'comex') {
+        setGoldSource(savedGold);
+      }
     } catch {
       // Ignore storage errors
     }
   }, []);
+
+  const handleChangeGoldSource = (next: GoldFeedSource) => {
+    setGoldSource(next);
+    lockedPlanRef.current = null;
+    try {
+      window.localStorage.setItem(STORAGE_GOLD_SOURCE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   const handleChangeAiSelection = (next: {
     provider: AiProviderId;
@@ -594,9 +617,11 @@ export function PortalApp({
   useEffect(() => {
     if (!prefsReady) return;
     const controller = new AbortController();
-    const cacheKey = `${symbol}:${timeframe}`;
+    const goldKey = symbol === 'XAUUSD' ? goldSource : 'bin';
     const otherSymbol: SymbolId = symbol === 'XAUUSD' ? 'BTCUSDT' : 'XAUUSD';
-    const otherCacheKey = `${otherSymbol}:${timeframe}`;
+    const otherGoldKey = otherSymbol === 'XAUUSD' ? goldSource : 'bin';
+    const cacheKey = `${symbol}:${timeframe}:${goldKey}`;
+    const otherCacheKey = `${otherSymbol}:${timeframe}:${otherGoldKey}`;
     const cached = marketCacheRef.current.get(cacheKey);
     const hasWarmCache = Boolean(cached && cached.data.candles.length > 0);
     const isFreshCache = Boolean(
@@ -623,6 +648,7 @@ export function PortalApp({
         feedLabel: cached.data.feedLabel,
         wsUrl: cached.data.wsUrl,
         loading: false,
+        marketClosed: Boolean(cached.data.marketClosed),
       });
       setTickers((prev) => ({
         ...prev,
@@ -642,9 +668,14 @@ export function PortalApp({
         candles: [],
         htfBias: null,
         feedLabel:
-          symbol === 'XAUUSD' ? 'XAUUSD · SYNCING...' : 'BTC/USDT · SYNCING...',
+          symbol === 'XAUUSD'
+            ? goldSource === 'paxg'
+              ? 'XAUUSD · PAXG SYNC...'
+              : 'GOLD · COMEX SYNC...'
+            : 'BTC/USDT · SYNCING...',
         wsUrl: null,
         loading: true,
+        marketClosed: false,
       });
     }
 
@@ -655,17 +686,21 @@ export function PortalApp({
         const shouldRefreshOther = !(
           otherCached && Date.now() - otherCached.cachedAt < MARKET_CACHE_TTL_MS
         );
+        const activeQs =
+          symbol === 'XAUUSD' ? `&goldSource=${goldSource}` : '';
+        const otherQs =
+          otherSymbol === 'XAUUSD' ? `&goldSource=${goldSource}` : '';
 
         const [activeRes, otherRes] = await Promise.all([
           shouldRefreshActive
             ? fetch(
-                `/api/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=180&includeHtf=1`,
+                `/api/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=180&includeHtf=1${activeQs}`,
                 { signal: controller.signal },
               )
             : Promise.resolve(null),
           shouldRefreshOther
             ? fetch(
-                `/api/market/candles?symbol=${otherSymbol}&timeframe=${timeframe}&limit=180&includeHtf=1`,
+                `/api/market/candles?symbol=${otherSymbol}&timeframe=${timeframe}&limit=180&includeHtf=1${otherQs}`,
                 { signal: controller.signal },
               )
             : Promise.resolve(null),
@@ -697,6 +732,7 @@ export function PortalApp({
                 feedLabel: data.feedLabel,
                 wsUrl: data.wsUrl,
                 loading: false,
+                marketClosed: Boolean(data.marketClosed),
               };
             });
             setTickers((prev) => ({
@@ -727,7 +763,7 @@ export function PortalApp({
           const other = (await otherRes.json()) as MarketFeedResponse;
           const cleanOther = sanitizeCandles(other.candles);
           if (cleanOther.length > 0) {
-            marketCacheRef.current.set(`${other.symbol}:${timeframe}`, {
+            marketCacheRef.current.set(otherCacheKey, {
               data: { ...other, candles: cleanOther },
               cachedAt: Date.now(),
             });
@@ -767,7 +803,80 @@ export function PortalApp({
     return () => {
       controller.abort();
     };
-  }, [prefsReady, symbol, timeframe]);
+  }, [prefsReady, symbol, timeframe, goldSource]);
+
+  // Smooth 5-second REST polling for COMEX GC=F / Twelve Data when market is open
+  useEffect(() => {
+    if (
+      chartMode === 'replay' ||
+      marketData.wsUrl !== null ||
+      marketData.loading ||
+      marketData.marketClosed ||
+      marketData.symbol !== symbol ||
+      marketData.timeframe !== timeframe ||
+      marketData.candles.length === 0
+    ) {
+      return;
+    }
+
+    const controller = new AbortController();
+    const qsGold = symbol === 'XAUUSD' ? `&goldSource=${goldSource}` : '';
+    const poll = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const res = await fetch(
+          `/api/market/candles?symbol=${symbol}&timeframe=${timeframe}&limit=180&includeHtf=1${qsGold}`,
+          { signal: controller.signal },
+        );
+        if (!res.ok || controller.signal.aborted) return;
+        const data = (await res.json()) as MarketFeedResponse;
+        const clean = sanitizeCandles(data.candles);
+        if (clean.length === 0) return;
+        const latest = clean[clean.length - 1];
+        liveCandleRef.current = latest;
+        chartHandleRef.current?.pushLiveTick(symbol, latest);
+        setMarketData((prev) => {
+          if (prev.symbol !== symbol || prev.timeframe !== timeframe) return prev;
+          return {
+            ...prev,
+            candles: clean,
+            htfBias: data.htfBias ?? prev.htfBias,
+            feedLabel: data.feedLabel,
+            marketClosed: Boolean(data.marketClosed),
+          };
+        });
+        setTickers((prev) => ({
+          ...prev,
+          [symbol]: {
+            price: data.lastPrice,
+            changePercent: computeCandleChangePercent(clean, data.lastPrice),
+            feedLabel: data.feedLabel,
+          },
+        }));
+      } catch {
+        // Silent retry next interval
+      }
+    };
+
+    const id = window.setInterval(() => {
+      void poll();
+    }, 5_000);
+    return () => {
+      controller.abort();
+      window.clearInterval(id);
+    };
+  }, [
+    chartMode,
+    symbol,
+    timeframe,
+    goldSource,
+    marketData.wsUrl,
+    marketData.loading,
+    marketData.marketClosed,
+    marketData.symbol,
+    marketData.timeframe,
+    marketData.candles.length,
+  ]);
 
   // Strict symbol-bound @aggTrade + @kline WebSocket stream (never leaks across symbols)
   useEffect(() => {
@@ -1477,6 +1586,11 @@ export function PortalApp({
           if (chartMode === 'replay') setChartMode('lolia');
         }}
         tickers={tickers}
+        goldSource={goldSource}
+        goldMarketClosed={
+          goldSource === 'comex' &&
+          (marketData.symbol === 'XAUUSD' ? Boolean(marketData.marketClosed) : false)
+        }
         session={effectiveAnalysis.session}
         wsConnected={wsConnected}
         activeStrategyCount={allStrategies.filter((s) => s.enabled).length}
@@ -1620,6 +1734,9 @@ export function PortalApp({
                   chartStyle={chartStyle}
                   onSelectChartStyle={setChartStyle}
                   wsConnected={wsConnected}
+                  marketClosed={displaySymbol === 'XAUUSD' ? Boolean(marketData.marketClosed) : false}
+                  goldSource={goldSource}
+                  onChangeGoldSource={handleChangeGoldSource}
                   onSelectTimeframe={setTimeframe}
                   onSelectChartMode={handleSelectChartMode}
                   onCustomLinesChange={(sym, prices) => {

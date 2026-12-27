@@ -14,7 +14,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { BRAND, type Lang } from '@/config/brand';
-import type { SymbolId } from '@/lib/market/types';
+import type { GoldFeedSource, SymbolId } from '@/lib/market/types';
 import type { SessionSnapshot } from '@/lib/strategy/types';
 
 export interface AssetTicker {
@@ -29,6 +29,8 @@ interface HeaderBarProps {
   symbol: SymbolId;
   onSelectSymbol: (s: SymbolId) => void;
   tickers: Record<SymbolId, AssetTicker | null>;
+  goldSource?: GoldFeedSource;
+  goldMarketClosed?: boolean;
   session: SessionSnapshot;
   wsConnected: boolean;
   activeStrategyCount: number;
@@ -57,6 +59,8 @@ export function HeaderBar({
   symbol,
   onSelectSymbol,
   tickers,
+  goldSource = 'comex',
+  goldMarketClosed = false,
   session,
   wsConnected,
   activeStrategyCount,
@@ -195,8 +199,19 @@ export function HeaderBar({
                         {id === 'XAUUSD' ? (isAr ? 'الذهب' : 'XAU') : isAr ? 'بيتكوين' : 'USDT'}
                       </span>
                     </div>
-                    <div className="font-mono text-[9px] text-[#71717a]">
-                      {id === 'XAUUSD' ? 'PAXG 24/7' : 'BINANCE'}
+                    <div className="flex items-center gap-1 font-mono text-[9px] text-[#71717a]">
+                      <span>
+                        {id === 'XAUUSD'
+                          ? goldSource === 'paxg'
+                            ? 'PAXG 24/7'
+                            : 'COMEX GC=F'
+                          : 'BINANCE'}
+                      </span>
+                      {id === 'XAUUSD' && goldSource === 'comex' && goldMarketClosed && (
+                        <span className="rounded bg-amber-500/20 px-1 text-[8px] font-bold text-amber-300">
+                          {isAr ? 'مغلق' : 'CLOSED'}
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="shrink-0 text-end font-mono leading-tight tabular-nums" dir="ltr">

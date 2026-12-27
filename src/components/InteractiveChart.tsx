@@ -59,7 +59,12 @@ import {
   toNextHeikinAshi,
 } from '@/lib/chart/heikinAshi';
 import { SmcOverlayPrimitive } from '@/lib/chart/smcPrimitives';
-import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
+import type {
+  Candle,
+  GoldFeedSource,
+  SymbolId,
+  Timeframe,
+} from '@/lib/market/types';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 
 export type ChartMode = 'lolia' | 'tv' | 'replay';
@@ -99,6 +104,9 @@ interface InteractiveChartProps {
   chartStyle?: ChartStyle;
   onSelectChartStyle?: (style: ChartStyle) => void;
   wsConnected: boolean;
+  marketClosed?: boolean;
+  goldSource?: GoldFeedSource;
+  onChangeGoldSource?: (src: GoldFeedSource) => void;
   onSelectTimeframe: (tf: Timeframe) => void;
   onSelectChartMode: (m: ChartMode) => void;
   onCustomLinesChange?: (symbol: SymbolId, prices: number[]) => void;
@@ -190,6 +198,9 @@ export const InteractiveChart = forwardRef<
     onSelectTimeframe,
     onSelectChartMode,
     onCustomLinesChange,
+    marketClosed = false,
+    goldSource = 'comex',
+    onChangeGoldSource,
     isPlaying = false,
     onTogglePlay,
     onStepPrev,
@@ -1421,7 +1432,43 @@ export const InteractiveChart = forwardRef<
             />
             {symbol}
           </span>
-          {!isReplay && <CandleCountdown timeframe={timeframe} />}
+          {!isReplay && (
+            marketClosed && symbol === 'XAUUSD' ? (
+              <span className="inline-flex shrink-0 items-center rounded border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-200">
+                {isAr ? 'سوق مغلق (عطلة)' : 'MARKET CLOSED'}
+              </span>
+            ) : (
+              <CandleCountdown timeframe={timeframe} />
+            )
+          )}
+          {!isReplay && symbol === 'XAUUSD' && onChangeGoldSource && (
+            <div className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[#24242b] bg-[#0d0d11] p-0.5 text-[9px] font-bold">
+              <button
+                type="button"
+                onClick={() => onChangeGoldSource('comex')}
+                className={`rounded px-1.5 py-0.5 transition cursor-pointer ${
+                  goldSource === 'comex'
+                    ? 'bg-[#F5B82E] text-[#060606]'
+                    : 'text-[#a1a1aa] hover:text-white'
+                }`}
+                title={isAr ? 'عقود الذهب العالمية الحقيقية COMEX' : 'Real COMEX Gold Futures'}
+              >
+                COMEX
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeGoldSource('paxg')}
+                className={`rounded px-1.5 py-0.5 transition cursor-pointer ${
+                  goldSource === 'paxg'
+                    ? 'bg-[#F5B82E] text-[#060606]'
+                    : 'text-[#a1a1aa] hover:text-white'
+                }`}
+                title={isAr ? 'رمز الذهب الرقمي 24/7 لعطلة نهاية الأسبوع' : 'PAXG 24/7 Crypto Gold'}
+              >
+                PAXG
+              </button>
+            </div>
+          )}
           <span className="hidden lg:inline text-[10px] text-[#71717a]">{feedLabel}</span>
           <span className="text-[#a1a1aa]">
             O <span ref={hudOpenRef} className="text-white">—</span>

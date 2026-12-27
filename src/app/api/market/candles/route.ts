@@ -8,6 +8,7 @@ const querySchema = z.object({
   timeframe: z.enum(['1m', '5m', '15m', '1h', '4h']).default('5m'),
   limit: z.coerce.number().int().min(30).max(1000).default(180),
   includeHtf: z.enum(['0', '1']).optional(),
+  goldSource: z.enum(['comex', 'paxg']).optional(),
 });
 
 export async function GET(request: Request) {
@@ -17,6 +18,7 @@ export async function GET(request: Request) {
     timeframe: searchParams.get('timeframe') ?? undefined,
     limit: searchParams.get('limit') ?? undefined,
     includeHtf: searchParams.get('includeHtf') ?? undefined,
+    goldSource: searchParams.get('goldSource') ?? undefined,
   });
 
   if (!parsed.success) {
@@ -27,10 +29,14 @@ export async function GET(request: Request) {
   }
 
   try {
+    const feedOpts = parsed.data.goldSource
+      ? { goldSource: parsed.data.goldSource }
+      : undefined;
     const rawData = await getMarketCandles(
       parsed.data.symbol,
       parsed.data.timeframe,
       parsed.data.limit,
+      feedOpts,
     );
     const responsePayload = { ...rawData };
 
@@ -40,7 +46,12 @@ export async function GET(request: Request) {
           ? '4h'
           : '1h';
       try {
-        const htfFeed = await getMarketCandles(parsed.data.symbol, htfTf, 80);
+        const htfFeed = await getMarketCandles(
+          parsed.data.symbol,
+          htfTf,
+          80,
+          feedOpts,
+        );
         responsePayload.htfBias = computeHtfBias(htfFeed.candles, htfTf);
       } catch {
         responsePayload.htfBias = null;

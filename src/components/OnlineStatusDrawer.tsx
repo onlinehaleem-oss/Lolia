@@ -67,7 +67,7 @@ export function OnlineStatusDrawer({
     {
       icon: Radio,
       title: isAr ? 'بيانات الذهب (XAUUSD)' : 'Gold Feed (XAUUSD)',
-      status: health?.services.goldFeed ?? 'paxg-live-24x7',
+      status: health?.services.goldFeed ?? 'comex-gcf-institutional',
       ok: true,
       note:
         health?.services.goldFeed === 'twelve-data-spot'
@@ -75,8 +75,8 @@ export function OnlineStatusDrawer({
             ? 'مربوط بـ Twelve Data Spot'
             : 'Connected to Twelve Data Spot'
           : isAr
-            ? 'يعمل حالياً عبر PAXG 24/7 (أضف TWELVE_DATA_API_KEY للسبوت)'
-            : 'Live via PAXG 24/7 (add TWELVE_DATA_API_KEY for Spot)',
+            ? 'عقود الذهب المؤسسية COMEX (GC=F) مع خيار PAXG 24/7 لعطلة نهاية الأسبوع'
+            : 'Institutional COMEX Gold Futures (GC=F) with PAXG 24/7 weekend toggle',
     },
     {
       icon: Sparkles,

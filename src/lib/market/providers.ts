@@ -1,4 +1,10 @@
-import type { Candle, MarketFeedResponse, SymbolId, Timeframe } from './types';
+import type {
+  Candle,
+  GoldFeedSource,
+  MarketFeedResponse,
+  SymbolId,
+  Timeframe,
+} from './types';
 
 interface CacheEntry {
   data: MarketFeedResponse;
@@ -13,6 +19,14 @@ const TWELVE_DATA_INTERVAL_MAP: Record<Timeframe, string> = {
   '15m': '15min',
   '1h': '1h',
   '4h': '4h',
+};
+
+const YAHOO_RANGE_MAP: Record<Timeframe, { interval: string; range: string; stepSec: number }> = {
+  '1m': { interval: '1m', range: '5d', stepSec: 60 },
+  '5m': { interval: '5m', range: '5d', stepSec: 300 },
+  '15m': { interval: '15m', range: '1mo', stepSec: 900 },
+  '1h': { interval: '1h', range: '3mo', stepSec: 3600 },
+  '4h': { interval: '1h', range: '6mo', stepSec: 14400 },
 };
 
 function computeChangePercent(candles: Candle[]): number {
@@ -35,6 +49,207 @@ function getCached(key: string): MarketFeedResponse | null {
 
 function setCached(key: string, data: MarketFeedResponse, ttlMs: number): void {
   cache.set(key, { data, expiresAt: Date.now() + ttlMs });
+}
+
+export function isGoldMarketClosed(
+  lastBarTimeSec: number,
+  nowMs = Date.now(),
+): boolean {
+  const now = new Date(nowMs);
+  const utcDay = now.getUTCDay(); // 0=Sun, 5=Fri, 6=Sat
+  const utcHour = now.getUTCHours();
+
+  // Global Gold futures weekend close: Fri 22:00 UTC -> Sun 23:00 UTC
+  if (utcDay === 6) return true;
+  if (utcDay === 5 && utcHour >= 22) return true;
+  if (utcDay === 0 && utcHour < 23) return true;
+
+  // Holiday / stale bar guard (> 90 minutes old)
+  const ageSec = nowMs / 1000 - lastBarTimeSec;
+  if (lastBarTimeSec > 0 && ageSec > 5400) return true;
+
+  return false;
+}
+
+export function resampleCandlesTo4h(hourlyCandles: Candle[]): Candle[] {
+  const sorted = [...hourlyCandles].sort((a, b) => a.time - b.time);
+  const buckets = new Map<number, Candle>();
+
+  for (const c of sorted) {
+    const bucketTime = Math.floor(c.time / 14400) * 14400;
+    const existing = buckets.get(bucketTime);
+    if (!existing) {
+      buckets.set(bucketTime, {
+        time: bucketTime,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume,
+      });
+    } else {
+      existing.high = Math.max(existing.high, c.high);
+      existing.low = Math.min(existing.low, c.low);
+      existing.close = c.close;
+      existing.volume += c.volume;
+    }
+  }
+
+  return Array.from(buckets.values()).map((c) => ({
+    time: c.time,
+    open: Number(c.open.toFixed(2)),
+    high: Number(c.high.toFixed(2)),
+    low: Number(c.low.toFixed(2)),
+    close: Number(c.close.toFixed(2)),
+    volume: Number(c.volume.toFixed(2)),
+  }));
+}
+
+export function parseYahooComexCandles(
+  payload: unknown,
+  timeframe: Timeframe,
+  limit: number,
+): { candles: Candle[]; regularMarketPrice: number | null } {
+  const root = payload as {
+    chart?: {
+      result?: Array<{
+        meta?: { regularMarketPrice?: number };
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{
+            open?: Array<number | null>;
+            high?: Array<number | null>;
+            low?: Array<number | null>;
+            close?: Array<number | null>;
+            volume?: Array<number | null>;
+          }>;
+        };
+      }>;
+    };
+  };
+
+  const result = root?.chart?.result?.[0];
+  const timestamps = result?.timestamp ?? [];
+  const quote = result?.indicators?.quote?.[0];
+  const regPrice =
+    typeof result?.meta?.regularMarketPrice === 'number' &&
+    Number.isFinite(result.meta.regularMarketPrice)
+      ? Number(result.meta.regularMarketPrice.toFixed(2))
+      : null;
+
+  if (!quote || timestamps.length === 0) {
+    return { candles: [], regularMarketPrice: regPrice };
+  }
+
+  const parsed: Candle[] = [];
+  const seenTimes = new Set<number>();
+
+  for (let i = 0; i < timestamps.length; i++) {
+    const t = timestamps[i];
+    const o = quote.open?.[i];
+    const h = quote.high?.[i];
+    const l = quote.low?.[i];
+    const c = quote.close?.[i];
+    const v = quote.volume?.[i] ?? 0;
+
+    if (
+      typeof t !== 'number' ||
+      !Number.isFinite(t) ||
+      typeof o !== 'number' ||
+      typeof h !== 'number' ||
+      typeof l !== 'number' ||
+      typeof c !== 'number' ||
+      !Number.isFinite(o) ||
+      !Number.isFinite(h) ||
+      !Number.isFinite(l) ||
+      !Number.isFinite(c) ||
+      o <= 0 ||
+      h <= 0 ||
+      l <= 0 ||
+      c <= 0
+    ) {
+      continue;
+    }
+
+    if (seenTimes.has(t)) continue;
+    seenTimes.add(t);
+
+    const open = Number(o.toFixed(2));
+    const close = Number(c.toFixed(2));
+    const high = Number(Math.max(open, close, h).toFixed(2));
+    const low = Number(Math.min(open, close, l).toFixed(2));
+    const volume = typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+
+    parsed.push({ time: t, open, high, low, close, volume });
+  }
+
+  parsed.sort((a, b) => a.time - b.time);
+
+  // Strip Yahoo's unaligned trailing 0-volume flat settlement tick (e.g. 18:44:57 on 1h)
+  const rawStepSec = timeframe === '4h' ? 3600 : YAHOO_RANGE_MAP[timeframe].stepSec;
+  while (parsed.length > 1) {
+    const last = parsed[parsed.length - 1];
+    const isFlat = last.open === last.high && last.high === last.low && last.low === last.close;
+    const unaligned = last.time % rawStepSec !== 0;
+    if (isFlat && last.volume === 0 && unaligned) {
+      parsed.pop();
+    } else {
+      break;
+    }
+  }
+
+  const finalBars = timeframe === '4h' ? resampleCandlesTo4h(parsed) : parsed;
+  return {
+    candles: finalBars.slice(-limit),
+    regularMarketPrice: regPrice,
+  };
+}
+
+export async function fetchYahooComexGoldCandles(
+  timeframe: Timeframe,
+  limit = 180,
+): Promise<MarketFeedResponse> {
+  const cfg = YAHOO_RANGE_MAP[timeframe];
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=${cfg.interval}&range=${cfg.range}`;
+
+  const res = await fetch(url, {
+    headers: {
+      Accept: 'application/json',
+      'User-Agent': 'Mozilla/5.0',
+    },
+    signal: AbortSignal.timeout(8_000),
+    cache: 'no-store',
+  });
+
+  if (!res.ok) {
+    throw new Error(`Yahoo COMEX GC=F HTTP ${res.status}`);
+  }
+
+  const payload = (await res.json()) as unknown;
+  const { candles } = parseYahooComexCandles(payload, timeframe, limit);
+
+  if (candles.length === 0) {
+    throw new Error('No valid candles returned from COMEX GC=F');
+  }
+
+  const lastBar = candles[candles.length - 1];
+  const marketClosed = isGoldMarketClosed(lastBar.time);
+
+  return {
+    symbol: 'XAUUSD',
+    timeframe,
+    provider: 'yahoo-comex',
+    feedLabel: marketClosed
+      ? 'GOLD · COMEX GC=F (CLOSED)'
+      : 'GOLD · COMEX GC=F LIVE',
+    wsUrl: null,
+    candles,
+    lastPrice: lastBar.close,
+    changePercent: computeChangePercent(candles),
+    updatedAt: Date.now(),
+    marketClosed,
+    goldSource: 'comex',
+  };
 }
 
 export async function fetchBinanceVisionCandles(
@@ -89,12 +304,14 @@ export async function fetchBinanceVisionCandles(
       feedLabelOverride ??
       (symbol === 'BTCUSDT'
         ? 'BTC/USDT · BINANCE LIVE'
-        : 'XAUUSD · PAXG LIVE 24/7'),
+        : 'XAUUSD · PAXG 24/7'),
     wsUrl,
     candles,
     lastPrice,
     changePercent: computeChangePercent(candles),
     updatedAt: Date.now(),
+    marketClosed: false,
+    ...(symbol === 'XAUUSD' ? { goldSource: 'paxg' as const } : {}),
   };
 }
 
@@ -136,7 +353,6 @@ export async function fetchTwelveDataGoldCandles(
     throw new Error(body.message || 'Twelve Data returned no values');
   }
 
-  // Twelve Data returns newest first; reverse into chronological order
   const candles: Candle[] = [...body.values].reverse().map((v) => {
     const iso = v.datetime.includes('T') ? v.datetime : `${v.datetime.replace(' ', 'T')}Z`;
     return {
@@ -149,18 +365,21 @@ export async function fetchTwelveDataGoldCandles(
     };
   });
 
-  const lastPrice = candles[candles.length - 1].close;
+  const lastBar = candles[candles.length - 1];
+  const marketClosed = isGoldMarketClosed(lastBar.time);
 
   return {
     symbol: 'XAUUSD',
     timeframe,
     provider: 'twelve-data',
-    feedLabel: 'XAU/USD · SPOT LIVE',
+    feedLabel: marketClosed ? 'XAU/USD · SPOT (CLOSED)' : 'XAU/USD · SPOT LIVE',
     wsUrl: null,
     candles,
-    lastPrice,
+    lastPrice: lastBar.close,
     changePercent: computeChangePercent(candles),
     updatedAt: Date.now(),
+    marketClosed,
+    goldSource: 'comex',
   };
 }
 
@@ -168,9 +387,14 @@ export async function getMarketCandles(
   symbol: SymbolId,
   timeframe: Timeframe,
   limit = 180,
+  options?: { goldSource?: GoldFeedSource },
 ): Promise<MarketFeedResponse> {
   const safeLimit = Math.min(Math.max(limit, 30), 1000);
-  const cacheKey = `${symbol}:${timeframe}:${safeLimit}`;
+  const requestedGoldSource: GoldFeedSource = options?.goldSource ?? 'comex';
+  const cacheKey =
+    symbol === 'XAUUSD'
+      ? `${symbol}:${timeframe}:${safeLimit}:${requestedGoldSource}`
+      : `${symbol}:${timeframe}:${safeLimit}`;
   const cached = getCached(cacheKey);
   if (cached) return cached;
   const binanceTtl = safeLimit > 250 ? 60_000 : 5_000;
@@ -186,31 +410,45 @@ export async function getMarketCandles(
     return data;
   }
 
-  // XAUUSD: prefer Twelve Data Spot when key is present; gracefully fall back to PAXGUSDT 24/7
+  // Explicit PAXG 24/7 crypto proxy mode
+  if (requestedGoldSource === 'paxg') {
+    const paxg = await fetchBinanceVisionCandles(
+      'PAXGUSDT',
+      'XAUUSD',
+      timeframe,
+      safeLimit,
+      'XAUUSD · PAXG 24/7',
+    );
+    setCached(cacheKey, paxg, binanceTtl);
+    return paxg;
+  }
+
+  // XAUUSD institutional priority: Twelve Data Spot -> COMEX GC=F -> PAXG fallback
   if (process.env.TWELVE_DATA_API_KEY) {
     try {
       const spot = await fetchTwelveDataGoldCandles(timeframe, safeLimit);
       setCached(cacheKey, spot, safeLimit > 250 ? 60_000 : 30_000);
       return spot;
     } catch {
-      const fallback = await fetchBinanceVisionCandles(
-        'PAXGUSDT',
-        'XAUUSD',
-        timeframe,
-        safeLimit,
-        'XAUUSD · PAXG LIVE 24/7 (Fallback)',
-      );
-      setCached(cacheKey, fallback, binanceTtl);
-      return fallback;
+      // Fall through to COMEX GC=F
     }
   }
 
-  const gold = await fetchBinanceVisionCandles(
-    'PAXGUSDT',
-    'XAUUSD',
-    timeframe,
-    safeLimit,
-  );
-  setCached(cacheKey, gold, binanceTtl);
-  return gold;
+  try {
+    const comex = await fetchYahooComexGoldCandles(timeframe, safeLimit);
+    const comexTtl =
+      safeLimit > 250 ? 60_000 : comex.marketClosed ? 30_000 : 5_000;
+    setCached(cacheKey, comex, comexTtl);
+    return comex;
+  } catch {
+    const fallback = await fetchBinanceVisionCandles(
+      'PAXGUSDT',
+      'XAUUSD',
+      timeframe,
+      safeLimit,
+      'XAUUSD · PAXG 24/7 (Fallback)',
+    );
+    setCached(cacheKey, fallback, binanceTtl);
+    return fallback;
+  }
 }

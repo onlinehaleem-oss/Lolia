@@ -9,7 +9,7 @@ export async function GET() {
       btcFeed: 'binance-vision-live',
       goldFeed: process.env.TWELVE_DATA_API_KEY
         ? 'twelve-data-spot'
-        : 'paxg-live-24x7',
+        : 'comex-gcf-institutional',
       groqAi: process.env.GROQ_API_KEY ? 'configured' : 'disabled',
       nvidiaAi: process.env.NVIDIA_API_KEY ? 'configured' : 'disabled',
       opencodeAi: process.env.OPENCODE_API_KEY ? 'configured' : 'disabled',
