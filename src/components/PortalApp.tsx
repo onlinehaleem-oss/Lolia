@@ -1198,6 +1198,11 @@ export function PortalApp({
         }
       : null;
 
+  const activeMacroIntel =
+    !isReplay && macroIntel && macroIntel.symbol === displaySymbol
+      ? macroIntel
+      : null;
+
   const deterministicAnalysis = useMemo(
     () =>
       analyzeMarketSmc(
@@ -1208,6 +1213,7 @@ export function PortalApp({
           htfBias: !isReplay && isMarketSynced ? marketData.htfBias : null,
           newsBlackout: activeNewsBlackout,
           dailyLossLocked: !isReplay && dailyLossLocked,
+          macroIntel: activeMacroIntel,
         },
       ),
     [
@@ -1219,6 +1225,7 @@ export function PortalApp({
       marketData.htfBias,
       activeNewsBlackout,
       dailyLossLocked,
+      activeMacroIntel,
     ],
   );
 
@@ -1373,6 +1380,7 @@ export function PortalApp({
       activePosition,
       customStrategies,
       aiSelection,
+      macroIntel,
     ],
   );
 
@@ -1945,6 +1953,8 @@ export function PortalApp({
           setBacktestStrategyId(null);
           setBacktestOpen(true);
         }}
+        strategies={allStrategies}
+        onAddSuggestedRule={handleAddStrategy}
       />
       <BacktestStudioDrawer
         open={backtestOpen}

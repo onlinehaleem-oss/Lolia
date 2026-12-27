@@ -22,6 +22,12 @@ export function evaluateDisciplineGate(params: {
   hasDoublePattern: boolean;
   newsBlackout?: { active: boolean; title?: string; minutesUntil?: number } | null;
   dailyLossLocked?: boolean;
+  macroAlignment?: {
+    scoreDelta: number;
+    aligned: boolean;
+    noteAr: string;
+    noteEn: string;
+  } | null;
 }): DisciplineGateResult {
   const {
     symbol,
@@ -33,6 +39,7 @@ export function evaluateDisciplineGate(params: {
     hasDoublePattern,
     newsBlackout,
     dailyLossLocked,
+    macroAlignment,
   } = params;
 
   const volSafe = regime.volatilityState !== 'CRITICAL_SHOCK';
@@ -166,9 +173,21 @@ export function evaluateDisciplineGate(params: {
     });
   }
 
+  if (macroAlignment) {
+    const macroOk = macroAlignment.scoreDelta > -15;
+    checks.push({
+      id: 'MACRO_FLOW',
+      labelAr: symbol === 'XAUUSD' ? 'توافق الماكرو والدولار (DXY)' : 'تدفق العقود والماكرو (BTC Flow)',
+      labelEn: symbol === 'XAUUSD' ? 'Macro & DXY Alignment' : 'Derivatives & Macro Flow',
+      passed: macroOk,
+      detailAr: macroAlignment.noteAr,
+      detailEn: macroAlignment.noteEn,
+    });
+  }
+
   const score = checks.filter((c) => c.passed).length;
   const criticalFail = checks.find((c) => c.critical && !c.passed);
-  const approved = !criticalFail && score >= 4;
+  const approved = !criticalFail && score >= Math.min(4, checks.length);
 
   return {
     approved,

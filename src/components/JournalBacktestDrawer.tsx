@@ -4,15 +4,24 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
+  CheckCircle2,
   FlaskConical,
   History,
+  Loader2,
   Play,
+  Plus,
   ShieldAlert,
+  Sparkles,
   TrendingUp,
   Unlock,
   X,
 } from 'lucide-react';
 import type { Lang } from '@/config/brand';
+import type { StrategyModule } from '@/lib/knowledge/types';
+import type {
+  AccuracyScoreboard,
+  GradedSignalRow,
+} from '@/lib/journal/signalGrader';
 import {
   runInstantSmcBacktest,
   type BacktestSummary,
@@ -22,6 +31,25 @@ import type {
   JournalStats,
 } from '@/lib/journal/analytics';
 import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
+
+interface CoachReport {
+  ok: boolean;
+  provider: string;
+  model: string;
+  latencyMs: number;
+  diagnosisAr: string;
+  diagnosisEn: string;
+  weakSpots: string[];
+  strengths: string[];
+  suggestedRule: {
+    title: string;
+    titleAr: string;
+    assetScope: 'ALL' | 'XAUUSD' | 'BTCUSDT';
+    regimeScope: 'ALL' | 'TRENDING' | 'RANGING' | 'VOLATILITY_SHOCK';
+    rules: string;
+    priority: number;
+  };
+}
 
 interface JournalBacktestDrawerProps {
   open: boolean;
@@ -35,6 +63,10 @@ interface JournalBacktestDrawerProps {
   killSwitchBypassed: boolean;
   onToggleBypassKillSwitch: () => void;
   onOpenStudio?: () => void;
+  strategies?: StrategyModule[];
+  onAddSuggestedRule?: (
+    item: Omit<StrategyModule, 'id' | 'enabled' | 'builtin'>,
+  ) => void;
 }
 
 function fmt(v: number): string {
@@ -111,40 +143,112 @@ export function JournalBacktestDrawer({
   killSwitchBypassed,
   onToggleBypassKillSwitch,
   onOpenStudio,
+  strategies = [],
+  onAddSuggestedRule,
 }: JournalBacktestDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [tab, setTab] = useState<'journal' | 'backtest' | 'signals'>('journal');
   const [btResult, setBtResult] = useState<BacktestSummary | null>(null);
-  const [signals, setSignals] = useState<
-    Array<{
-      id: number;
-      symbol: string;
-      timeframe: string;
-      verdict: string;
-      confidence: number | null;
-      entry_price: number | string | null;
-      stop_loss: number | string | null;
-      tp2: number | string | null;
-      risk_reward: number | string | null;
-      headline_ar: string | null;
-      headline_en: string | null;
-      created_at: string;
-    }>
-  >([]);
+  const [signals, setSignals] = useState<GradedSignalRow[]>([]);
+  const [scoreboard, setScoreboard] = useState<AccuracyScoreboard | null>(null);
   const [signalsLoading, setSignalsLoading] = useState(false);
+  const [coachLoading, setCoachLoading] = useState(false);
+  const [coachError, setCoachError] = useState<string | null>(null);
+  const [coachReport, setCoachReport] = useState<CoachReport | null>(null);
+  const [ruleAdded, setRuleAdded] = useState(false);
 
   useEffect(() => {
     if (!open || tab !== 'signals') return;
     setSignalsLoading(true);
-    void fetch('/api/signals?limit=30')
+    void fetch('/api/signals?limit=30&grade=1')
       .then((r) => (r.ok ? r.json() : null))
-      .then((d: { signals?: typeof signals } | null) => {
-        if (d?.signals) setSignals(d.signals);
-      })
+      .then(
+        (
+          d: {
+            signals?: GradedSignalRow[];
+            scoreboard?: AccuracyScoreboard | null;
+          } | null,
+        ) => {
+          if (d?.signals) setSignals(d.signals);
+          if (d?.scoreboard !== undefined) setScoreboard(d.scoreboard);
+        },
+      )
       .catch(() => {})
       .finally(() => setSignalsLoading(false));
   }, [open, tab]);
+
+  const handleRunCoach = async () => {
+    setCoachLoading(true);
+    setCoachError(null);
+    setRuleAdded(false);
+    try {
+      const res = await fetch('/api/ai/coach', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          lang,
+          symbol,
+          closedTrades: closedTrades.slice(0, 30).map((t) => ({
+            symbol: t.symbol,
+            timeframe: t.timeframe,
+            side: t.side,
+            rMultiple: t.rMultiple,
+            entryPrice: t.entryPrice,
+            exitPrice: t.exitPrice,
+            closedAt: t.closedAt,
+          })),
+          gradedSignals: signals.slice(0, 30).map((s) => ({
+            symbol: s.symbol,
+            timeframe: s.timeframe,
+            verdict: s.verdict,
+            gradeStatus: s.gradeStatus,
+            rMultiple: s.rMultiple,
+            confidence: s.confidence,
+          })),
+          scoreboard: scoreboard
+            ? {
+                gradedCount: scoreboard.gradedCount,
+                winRate: scoreboard.winRate,
+                tp1HitRate: scoreboard.tp1HitRate,
+                netR: scoreboard.netR,
+                avgR: scoreboard.avgR,
+              }
+            : null,
+          activeStrategies: strategies
+            .filter((s) => s.enabled)
+            .slice(0, 12)
+            .map((s) => (isAr ? s.titleAr : s.title)),
+        }),
+      });
+      if (!res.ok) {
+        setCoachError(isAr ? 'تعذر تشغيل تدقيق الذكاء' : 'Failed to run AI coach');
+        return;
+      }
+      const data = (await res.json()) as CoachReport;
+      if (data.ok) setCoachReport(data);
+      else setCoachError(isAr ? 'استجابة غير صالحة' : 'Invalid coach response');
+    } catch {
+      setCoachError(isAr ? 'خطأ في الاتصال بالخادم' : 'Network error');
+    } finally {
+      setCoachLoading(false);
+    }
+  };
+
+  const handleInjectSuggestedRule = () => {
+    if (!coachReport || !onAddSuggestedRule || ruleAdded) return;
+    onAddSuggestedRule({
+      title: coachReport.suggestedRule.title,
+      titleAr: coachReport.suggestedRule.titleAr,
+      sourceType: 'custom',
+      sourceRef: 'AI Coach Audit',
+      assetScope: coachReport.suggestedRule.assetScope,
+      regimeScope: coachReport.suggestedRule.regimeScope,
+      rules: coachReport.suggestedRule.rules,
+      priority: coachReport.suggestedRule.priority,
+    });
+    setRuleAdded(true);
+  };
 
   useEffect(() => {
     const d = dialogRef.current;
@@ -327,6 +431,112 @@ export function JournalBacktestDrawer({
                 {isAr ? 'منحنى الرصيد التراكمي (R-Multiple)' : 'Cumulative Equity Curve (R)'}
               </div>
               <MiniEquityCurve points={stats.equityCurveR} />
+            </div>
+
+            {/* AI Accuracy Coach Audit */}
+            <div className="rounded-xl border border-[#F5B82E]/30 bg-[#101015] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-white">
+                  <Sparkles className="h-4 w-4 text-[#F5B82E]" />
+                  <span>
+                    {isAr
+                      ? 'تدقيق الدقة بالذكاء (AI Coach)'
+                      : 'AI Accuracy Coach Audit'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRunCoach()}
+                  disabled={coachLoading}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5B82E] px-3 py-1.5 text-[11px] font-extrabold text-[#060606] hover:bg-[#ffd059] disabled:opacity-50 cursor-pointer"
+                >
+                  {coachLoading ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {coachLoading
+                      ? isAr
+                        ? 'جاري التدقيق...'
+                        : 'Auditing...'
+                      : isAr
+                        ? 'تدقيق الدقة بالذكاء'
+                        : 'Run AI Audit'}
+                  </span>
+                </button>
+              </div>
+              {coachError && (
+                <p className="mt-2 text-[11px] text-red-300">{coachError}</p>
+              )}
+              {coachReport && (
+                <div className="mt-3 space-y-2.5 border-t border-[#1e1e22] pt-2.5 text-[11px]">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-[#71717a]" dir="ltr">
+                    <span>
+                      {coachReport.provider.toUpperCase()} · {coachReport.model}
+                    </span>
+                    <span>{coachReport.latencyMs}ms</span>
+                  </div>
+                  <p className="leading-relaxed text-[#e4e4e7]">
+                    {isAr ? coachReport.diagnosisAr : coachReport.diagnosisEn}
+                  </p>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-2">
+                      <div className="mb-1 text-[10px] font-bold text-emerald-300">
+                        {isAr ? 'نقاط القوة' : 'Strengths'}
+                      </div>
+                      <ul className="space-y-1 text-[#d4d4d8]">
+                        {coachReport.strengths.map((s, idx) => (
+                          <li key={idx}>• {s}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-2">
+                      <div className="mb-1 text-[10px] font-bold text-amber-300">
+                        {isAr ? 'نقاط التحسين' : 'Weak Spots'}
+                      </div>
+                      <ul className="space-y-1 text-[#d4d4d8]">
+                        {coachReport.weakSpots.map((w, idx) => (
+                          <li key={idx}>• {w}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#F5B82E]/35 bg-[#F5B82E]/10 p-2.5">
+                    <div className="font-bold text-[#F5B82E]">
+                      {isAr
+                        ? coachReport.suggestedRule.titleAr
+                        : coachReport.suggestedRule.title}
+                    </div>
+                    <pre className="mt-1 whitespace-pre-wrap font-sans text-[11px] text-[#e4e4e7]">
+                      {coachReport.suggestedRule.rules}
+                    </pre>
+                    {onAddSuggestedRule && (
+                      <button
+                        type="button"
+                        onClick={handleInjectSuggestedRule}
+                        disabled={ruleAdded}
+                        className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-[#F5B82E]/50 bg-[#09090b] px-3 py-1.5 text-[11px] font-bold text-[#F5B82E] hover:bg-[#F5B82E] hover:text-[#060606] disabled:opacity-60 cursor-pointer"
+                      >
+                        {ruleAdded ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                        ) : (
+                          <Plus className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {ruleAdded
+                            ? isAr
+                              ? 'تمت الإضافة لعقل الذكاء'
+                              : 'Added to AI Brain'
+                            : isAr
+                              ? 'إضافة القاعدة المقترحة لعقل الذكاء'
+                              : 'Add Suggested Rule to AI Brain'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div>
@@ -549,12 +759,69 @@ export function JournalBacktestDrawer({
           </div>
         )}
 
-        {/* TAB 3: SUPABASE SIGNAL AUDIT FEED */}
+        {/* TAB 3: SUPABASE SIGNAL AUDIT FEED + LIVE VERIFIED ACCURACY */}
         {tab === 'signals' && (
-          <div className="mt-4 space-y-2.5">
+          <div className="mt-4 space-y-3">
+            {scoreboard && (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {[
+                  {
+                    label: isAr ? 'نسبة النجاح الحية' : 'Win Rate',
+                    val: `${scoreboard.winRate}%`,
+                    sub: `${scoreboard.wins}W / ${scoreboard.losses}L`,
+                    cls:
+                      scoreboard.winRate >= 50
+                        ? 'text-emerald-300'
+                        : scoreboard.gradedCount === 0
+                          ? 'text-[#a1a1aa]'
+                          : 'text-amber-300',
+                  },
+                  {
+                    label: isAr ? 'تحقيق TP1' : 'TP1 Hit %',
+                    val: `${scoreboard.tp1HitRate}%`,
+                    sub: `${scoreboard.openCount} ${isAr ? 'مفتوحة' : 'open'}`,
+                    cls: 'text-[#F5B82E]',
+                  },
+                  {
+                    label: isAr ? 'صافي R المحقق' : 'Net R',
+                    val: `${scoreboard.netR >= 0 ? '+' : ''}${scoreboard.netR}R`,
+                    sub: `Avg ${scoreboard.avgR >= 0 ? '+' : ''}${scoreboard.avgR}R`,
+                    cls:
+                      scoreboard.netR > 0
+                        ? 'text-emerald-300'
+                        : scoreboard.netR < 0
+                          ? 'text-red-300'
+                          : 'text-white',
+                  },
+                  {
+                    label: isAr ? 'الإشارات المقيّمة' : 'Graded',
+                    val: `${scoreboard.gradedCount}`,
+                    sub: `${scoreboard.totalActionable} ${isAr ? 'قابلة للقياس' : 'actionable'}`,
+                    cls: 'text-white',
+                  },
+                ].map((k) => (
+                  <div
+                    key={k.label}
+                    className="rounded-xl border border-[#1e1e22] bg-[#101013] p-2.5"
+                  >
+                    <div className="text-[10px] text-[#a1a1aa]">{k.label}</div>
+                    <div
+                      className={`mt-1 font-mono text-base font-extrabold tabular-nums ${k.cls}`}
+                      dir="ltr"
+                    >
+                      {k.val}
+                    </div>
+                    <div className="font-mono text-[10px] text-[#71717a]" dir="ltr">
+                      {k.sub}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {signalsLoading ? (
               <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-5 text-center text-xs text-[#a1a1aa]">
-                {isAr ? 'جاري تحميل سجل التوصيات...' : 'Loading signal audit feed...'}
+                {isAr ? 'جاري تقييم وتحميل سجل التوصيات...' : 'Grading & loading signal audit feed...'}
               </div>
             ) : signals.length === 0 ? (
               <div className="rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-5 text-center text-xs text-[#a1a1aa]">
@@ -567,13 +834,35 @@ export function JournalBacktestDrawer({
                 {signals.map((sig) => {
                   const isBuy = sig.verdict === 'ENTER_BUY';
                   const isSell = sig.verdict === 'ENTER_SELL';
+                  const pill =
+                    sig.gradeStatus === 'HIT_TP2'
+                      ? {
+                          label: 'HIT TP2',
+                          cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
+                        }
+                      : sig.gradeStatus === 'HIT_TP1'
+                        ? {
+                            label: 'HIT TP1',
+                            cls: 'bg-[#F5B82E]/20 text-[#F5B82E] border-[#F5B82E]/40',
+                          }
+                        : sig.gradeStatus === 'HIT_SL'
+                          ? {
+                              label: 'HIT SL',
+                              cls: 'bg-red-500/20 text-red-300 border-red-500/40',
+                            }
+                          : sig.gradeStatus === 'OPEN'
+                            ? {
+                                label: 'OPEN',
+                                cls: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
+                              }
+                            : null;
                   return (
                     <div
                       key={sig.id}
                       className="rounded-xl border border-[#1e1e22] bg-[#0d0d11] p-3 text-xs"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 font-mono text-[11px]">
+                        <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
                           <span className="font-bold text-white">
                             {sig.symbol === 'XAUUSD' ? 'GOLD' : 'BTC'} ·{' '}
                             {sig.timeframe.toUpperCase()}
@@ -589,6 +878,16 @@ export function JournalBacktestDrawer({
                           >
                             {sig.verdict}
                           </span>
+                          {pill && (
+                            <span
+                              className={`rounded border px-1.5 py-0.5 text-[9px] font-bold ${pill.cls}`}
+                            >
+                              {pill.label}
+                              {sig.rMultiple !== null
+                                ? ` · ${sig.rMultiple >= 0 ? '+' : ''}${sig.rMultiple}R`
+                                : ''}
+                            </span>
+                          )}
                           {sig.confidence !== null && (
                             <span className="text-[#a1a1aa]">{sig.confidence}%</span>
                           )}

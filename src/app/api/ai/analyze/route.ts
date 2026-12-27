@@ -106,9 +106,20 @@ export async function POST(request: Request) {
       }
     }
 
+    const macroNews =
+      parsed.data.macroIntel?.news?.blackoutActive
+        ? {
+            active: true,
+            title: String(parsed.data.macroIntel.news.activeEvent?.title ?? 'USD High Impact'),
+            minutesUntil: Number(parsed.data.macroIntel.news.activeEvent?.minutesUntil ?? 0),
+          }
+        : null;
+
     const smc = analyzeMarketSmc(candles, parsed.data.activePosition ?? null, {
       symbol: parsed.data.symbol,
       htfBias,
+      newsBlackout: macroNews,
+      macroIntel: parsed.data.macroIntel ?? null,
     });
 
     let customStrategies: StrategyModule[] =
@@ -184,6 +195,8 @@ export async function POST(request: Request) {
           adx: response.analysis.regime.adx,
           session: response.analysis.session.activeSession,
           gateScore: response.analysis.disciplineGate.score,
+          playbookMode: response.analysis.playbookMode ?? 'REVERSAL',
+          macroDelta: response.analysis.macroAlignment?.scoreDelta ?? 0,
           citedStrategies: response.analysis.citedStrategies,
         },
       });

@@ -395,11 +395,19 @@ export function runStudioBacktest(
       filteredOutCounts.direction++;
       blocked = true;
     }
-    if (config.requireKillzone && !analysis.session.isKillzone) {
+    if (
+      config.symbol === 'XAUUSD' &&
+      config.requireKillzone &&
+      !analysis.session.isKillzone
+    ) {
       filteredOutCounts.killzone++;
       blocked = true;
     }
-    if (config.excludeDeadZone && analysis.session.activeSession === 'DEAD_ZONE') {
+    if (
+      config.symbol === 'XAUUSD' &&
+      config.excludeDeadZone &&
+      analysis.session.activeSession === 'DEAD_ZONE'
+    ) {
       filteredOutCounts.deadZone++;
       blocked = true;
     }
@@ -424,7 +432,18 @@ export function runStudioBacktest(
       blocked = true;
     }
     if (config.requirePremiumDiscount) {
-      const okPd = isBuy ? pdPct <= 55 : pdPct >= 45;
+      const strongAlignedTrend =
+        analysis.regime.adx >= 25 &&
+        (isBuy
+          ? analysis.regime.regime === 'TRENDING_BULL'
+          : analysis.regime.regime === 'TRENDING_BEAR');
+      const okPd = strongAlignedTrend
+        ? isBuy
+          ? pdPct <= 75
+          : pdPct >= 25
+        : isBuy
+          ? pdPct <= 55
+          : pdPct >= 45;
       if (!okPd) {
         filteredOutCounts.premiumDiscount++;
         blocked = true;

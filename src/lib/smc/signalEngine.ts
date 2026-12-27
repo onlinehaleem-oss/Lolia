@@ -1,3 +1,4 @@
+import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import type { Candle, SymbolId } from '@/lib/market/types';
 import { evaluateDisciplineGate } from '@/lib/strategy/disciplineGate';
 import { evaluateExitManager } from '@/lib/strategy/exitManager';
@@ -33,6 +34,89 @@ function fmt(value: number): string {
   });
 }
 
+export function computeMacroAlignment(params: {
+  symbol: SymbolId;
+  side: 'BUY' | 'SELL';
+  macroIntel?: MacroIntelResponse | null;
+}): {
+  scoreDelta: number;
+  aligned: boolean;
+  noteAr: string;
+  noteEn: string;
+} | null {
+  const { symbol, side, macroIntel } = params;
+  if (!macroIntel) return null;
+
+  let scoreDelta = 0;
+  const notesAr: string[] = [];
+  const notesEn: string[] = [];
+  const isBuy = side === 'BUY';
+
+  if (symbol === 'XAUUSD' && macroIntel.goldMacro?.dxyChangePercent !== null && macroIntel.goldMacro?.dxyChangePercent !== undefined) {
+    const dxyPct = macroIntel.goldMacro.dxyChangePercent;
+    if ((isBuy && dxyPct >= 0.35) || (!isBuy && dxyPct <= -0.35)) {
+      scoreDelta -= 15;
+      notesAr.push(`DXY معاكس (${dxyPct >= 0 ? '+' : ''}${dxyPct}%)`);
+      notesEn.push(`DXY opposing (${dxyPct >= 0 ? '+' : ''}${dxyPct}%)`);
+    } else if ((isBuy && dxyPct <= -0.25) || (!isBuy && dxyPct >= 0.25)) {
+      scoreDelta += 8;
+      notesAr.push(`DXY داعم (${dxyPct >= 0 ? '+' : ''}${dxyPct}%)`);
+      notesEn.push(`DXY supportive (${dxyPct >= 0 ? '+' : ''}${dxyPct}%)`);
+    }
+  }
+
+  if (symbol === 'BTCUSDT' && macroIntel.btcDerivatives) {
+    const flow = macroIntel.btcDerivatives.flowSignal;
+    const opposing =
+      (isBuy && (flow === 'CROWDED_LONG' || flow === 'SELLERS_DOMINANT')) ||
+      (!isBuy && (flow === 'CROWDED_SHORT' || flow === 'BUYERS_DOMINANT'));
+    const supportive =
+      (isBuy && (flow === 'CROWDED_SHORT' || flow === 'BUYERS_DOMINANT')) ||
+      (!isBuy && (flow === 'CROWDED_LONG' || flow === 'SELLERS_DOMINANT'));
+
+    if (opposing) {
+      scoreDelta -= 15;
+      notesAr.push(macroIntel.btcDerivatives.noteAr);
+      notesEn.push(macroIntel.btcDerivatives.noteEn);
+    } else if (supportive) {
+      scoreDelta += 8;
+      notesAr.push(macroIntel.btcDerivatives.noteAr);
+      notesEn.push(macroIntel.btcDerivatives.noteEn);
+    }
+  }
+
+  const mtf = macroIntel.mtfMatrix ?? [];
+  if (mtf.length >= 3) {
+    const targetBias = isBuy ? 'BULLISH' : 'BEARISH';
+    const oppBias = isBuy ? 'BEARISH' : 'BULLISH';
+    const alignedCount = mtf.filter((m) => m.bias === targetBias).length;
+    const oppCount = mtf.filter((m) => m.bias === oppBias).length;
+    if (alignedCount >= 3) {
+      scoreDelta += 7;
+      notesAr.push(`توافق فريمات ${alignedCount}/${mtf.length}`);
+      notesEn.push(`MTF aligned ${alignedCount}/${mtf.length}`);
+    } else if (oppCount >= 3) {
+      scoreDelta -= 12;
+      notesAr.push(`تعارض فريمات ${oppCount}/${mtf.length}`);
+      notesEn.push(`MTF opposing ${oppCount}/${mtf.length}`);
+    }
+  }
+
+  const aligned = scoreDelta > -15;
+  return {
+    scoreDelta,
+    aligned,
+    noteAr:
+      notesAr.length > 0
+        ? notesAr.join(' · ')
+        : 'الماكرو والفريمات في حالة حياد',
+    noteEn:
+      notesEn.length > 0
+        ? notesEn.join(' · ')
+        : 'Macro & MTF matrix neutral',
+  };
+}
+
 export function analyzeMarketSmc(
   candles: Candle[],
   activePosition?: ActivePosition | null,
@@ -41,6 +125,7 @@ export function analyzeMarketSmc(
     htfBias?: HtfBiasSnapshot | null;
     newsBlackout?: { active: boolean; title?: string; minutesUntil?: number } | null;
     dailyLossLocked?: boolean;
+    macroIntel?: MacroIntelResponse | null;
   },
 ): SmcAnalysisResult {
   const symbol: SymbolId = options?.symbol ?? activePosition?.symbol ?? 'XAUUSD';
@@ -281,48 +366,137 @@ export function analyzeMarketSmc(
     };
   }
 
-  // Confluence checklist
-  const completedChecks: string[] = [];
-  const missingChecks: string[] = [];
-  let confluence = 0;
+  // Dual Playbook Confluence: REVERSAL vs TREND_CONTINUATION
+  const targetBias = direction === 'BUY' ? 'BULLISH' : 'BEARISH';
+  const lastClosedEma20 =
+    ema20.length >= 2 && candles.length >= 9
+      ? ema20[ema20.length - 2].value
+      : ema20[ema20.length - 1]?.value ?? refPrice;
+
+  // 1) Reversal playbook score
+  const revCompleted: string[] = [];
+  const revMissing: string[] = [];
+  let reversalConfluence = 0;
 
   if (structure.doublePattern) {
-    confluence += 25;
-    completedChecks.push(
+    reversalConfluence += 25;
+    revCompleted.push(
       structure.doublePattern.type === 'DOUBLE_BOTTOM'
         ? 'DOUBLE_BOTTOM'
         : 'DOUBLE_TOP',
     );
   } else {
-    missingChecks.push(direction === 'BUY' ? 'DOUBLE_BOTTOM' : 'DOUBLE_TOP');
+    revMissing.push(direction === 'BUY' ? 'DOUBLE_BOTTOM' : 'DOUBLE_TOP');
   }
 
   if (trendBroken) {
-    confluence += 25;
-    completedChecks.push('TREND_BREAK');
+    reversalConfluence += 25;
+    revCompleted.push('TREND_BREAK');
   } else {
-    missingChecks.push('TREND_BREAK');
+    revMissing.push('TREND_BREAK');
   }
 
-  if (
-    lastChoch &&
-    lastChoch.direction === (direction === 'BUY' ? 'BULLISH' : 'BEARISH')
-  ) {
-    confluence += 25;
-    completedChecks.push('CHoCH');
+  if (lastChoch && lastChoch.direction === targetBias) {
+    reversalConfluence += 25;
+    revCompleted.push('CHoCH');
   } else {
-    missingChecks.push('CHoCH');
+    revMissing.push('CHoCH');
   }
 
   if (matchingFvg && fvgNearOrRetested) {
-    confluence += 25;
-    completedChecks.push('FVG_RETEST');
+    reversalConfluence += 25;
+    revCompleted.push('FVG_RETEST');
   } else if (matchingFvg) {
-    confluence += 10;
-    missingChecks.push('FVG_RETEST');
+    reversalConfluence += 10;
+    revMissing.push('FVG_RETEST');
   } else {
-    missingChecks.push('FVG');
+    revMissing.push('FVG');
   }
+
+  // 2) Trend Continuation playbook score (HTF + fresh BOS + FVG/OB pullback + ADX/rejection or EMA20 side)
+  const trendCompleted: string[] = [];
+  const trendMissing: string[] = [];
+  let trendConfluence = 0;
+
+  const mtfAligned3Plus = Boolean(
+    options?.macroIntel?.mtfMatrix &&
+      options.macroIntel.mtfMatrix.filter((m) => m.bias === targetBias).length >= 3,
+  );
+  const htfMatches = Boolean(
+    (htfBias && htfBias.bias === targetBias) || mtfAligned3Plus,
+  );
+  if (htfMatches) {
+    trendConfluence += 25;
+    trendCompleted.push('HTF_BIAS');
+  } else {
+    trendMissing.push('HTF_BIAS');
+  }
+
+  const freshBos = [...structure.breaks]
+    .reverse()
+    .find(
+      (b) =>
+        b.type === 'BOS' &&
+        b.direction === targetBias &&
+        b.breakIndex >= closedCandles.length - 25,
+    );
+  if (freshBos) {
+    trendConfluence += 25;
+    trendCompleted.push('BOS_TREND');
+  } else {
+    trendMissing.push('BOS_TREND');
+  }
+
+  const zoneRetested = Boolean(
+    (matchingFvg && fvgNearOrRetested) || (matchingOb && obIsNearby),
+  );
+  if (zoneRetested) {
+    trendConfluence += 25;
+    trendCompleted.push(matchingFvg && fvgNearOrRetested ? 'FVG_RETEST' : 'OB_RETEST');
+  } else if (matchingFvg || matchingOb) {
+    trendConfluence += 10;
+    trendMissing.push('ZONE_RETEST');
+  } else {
+    trendMissing.push('FVG_OR_OB');
+  }
+
+  const onEmaSide =
+    direction === 'BUY' ? refPrice >= lastClosedEma20 : refPrice <= lastClosedEma20;
+  const momentumOk =
+    regime.adx >= 22 && (Boolean(structure.rejectionConfirmed) || onEmaSide);
+  if (momentumOk) {
+    trendConfluence += 25;
+    trendCompleted.push(
+      structure.rejectionConfirmed ? 'REJECTION_CONFIRMED' : 'EMA20_MOMENTUM',
+    );
+  } else if (regime.adx >= 20) {
+    trendConfluence += 10;
+    trendMissing.push('REJECTION_TRIGGER');
+  } else {
+    trendMissing.push('ADX_TREND');
+  }
+
+  const playbookMode: 'REVERSAL' | 'TREND_CONTINUATION' =
+    trendConfluence > reversalConfluence && !hasDoubleBottom && !hasDoubleTop
+      ? 'TREND_CONTINUATION'
+      : 'REVERSAL';
+
+  const baseConfluence =
+    playbookMode === 'TREND_CONTINUATION' ? trendConfluence : reversalConfluence;
+  const completedChecks =
+    playbookMode === 'TREND_CONTINUATION' ? trendCompleted : revCompleted;
+  const missingChecks =
+    playbookMode === 'TREND_CONTINUATION' ? trendMissing : revMissing;
+
+  const macroAlignment = computeMacroAlignment({
+    symbol,
+    side: direction,
+    macroIntel: options?.macroIntel ?? null,
+  });
+  const confluence = Math.max(
+    15,
+    Math.min(95, baseConfluence + (macroAlignment?.scoreDelta ?? 0)),
+  );
 
   const disciplineGate = evaluateDisciplineGate({
     symbol,
@@ -330,10 +504,11 @@ export function analyzeMarketSmc(
     regime,
     session,
     htfBias,
-    confluence,
+    confluence: baseConfluence,
     hasDoublePattern: Boolean(structure.doublePattern),
     newsBlackout: options?.newsBlackout ?? null,
     dailyLossLocked: Boolean(options?.dailyLossLocked),
+    macroAlignment,
   });
 
   const bosCount = structure.breaks.filter((b) => b.type === 'BOS').length;
@@ -559,6 +734,8 @@ export function analyzeMarketSmc(
     activeStrategyAr: activeStrategy.ar,
     activeStrategyEn: activeStrategy.en,
     citedStrategies,
+    playbookMode,
+    macroAlignment,
   };
 
   // Active Position Monitoring -> EXIT / HOLD decisions take priority!
@@ -742,16 +919,24 @@ export function analyzeMarketSmc(
     };
   }
 
-  // Normal entry evaluation: MUST pass Discipline Gate + SMC Confluence + R:R >= 1.5 + FVG Retest + Not Missed/Invalidated
+  // Normal entry evaluation: MUST pass Discipline Gate + SMC Confluence + R:R >= 1.5 + Zone Retest + Not Missed/Invalidated
+  // Trend-continuation entries additionally require confirmed HTF/MTF alignment and closed-bar rejection/engulfing
+  // so the engine never chases straight into a bottom/top reversal.
   let verdict: SignalVerdict = 'WAIT';
+  const entryZoneConfirmed =
+    playbookMode === 'TREND_CONTINUATION'
+      ? (fvgNearOrRetested || obIsNearby) &&
+        htfMatches &&
+        Boolean(structure.rejectionConfirmed)
+      : fvgNearOrRetested;
   if (
     setup &&
     !setupIsInvalidated &&
     !setupIsMissed &&
     disciplineGate.approved &&
-    confluence >= 75 &&
+    baseConfluence >= 75 &&
     setup.riskReward >= 1.5 &&
-    fvgNearOrRetested
+    entryZoneConfirmed
   ) {
     verdict = setup.side === 'BUY' ? 'ENTER_BUY' : 'ENTER_SELL';
   }
@@ -838,23 +1023,28 @@ export function analyzeMarketSmc(
   }
 
   if (verdict === 'ENTER_BUY' && setup) {
+    const isTrend = playbookMode === 'TREND_CONTINUATION';
     return {
       lastPrice,
       lastCandleTime,
       structure,
       verdict,
-      confidence: Math.min(92, confluence),
+      confidence: Math.max(15, Math.min(95, confluence)),
       setup,
       positionMetrics: null,
       exitGuidance: null,
-      headlineAr: 'التأكيدات مكتملة — فرصة شراء على FVG',
-      headlineHighlightAr: 'فرصة شراء على FVG',
-      headlineEn: 'Confluence aligned — Buy on FVG retest',
-      headlineHighlightEn: 'Buy on FVG retest',
+      headlineAr: isTrend
+        ? 'استمرار اتجاه صاعد — فرصة شراء مؤكدة'
+        : 'التأكيدات مكتملة — فرصة شراء على FVG',
+      headlineHighlightAr: isTrend ? 'فرصة شراء مؤكدة' : 'فرصة شراء على FVG',
+      headlineEn: isTrend
+        ? 'Trend continuation aligned — Confirmed Buy'
+        : 'Confluence aligned — Buy on FVG retest',
+      headlineHighlightEn: isTrend ? 'Confirmed Buy' : 'Buy on FVG retest',
       actionTitleAr: 'ادخل شراء الآن (ENTER BUY)',
       actionTitleEn: 'ENTER BUY',
-      instructionAr: `اكتملت التأكيدات: دخول عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
-      instructionEn: `All SMC signals aligned: Enter BUY at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionAr: `اكتملت التأكيدات (${isTrend ? 'استمرار اتجاه' : 'انعكاس SMC'}): دخول عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionEn: `All SMC signals aligned (${isTrend ? 'Trend Continuation' : 'Reversal'}): Enter BUY at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
       invalidationAr: `تُلغى الفكرة فوراً بإغلاق شمعة أسفل ${fmt(setup.stopLoss)}.`,
       invalidationEn: `Setup invalidated on candle close below ${fmt(setup.stopLoss)}.`,
       steps,
@@ -866,23 +1056,28 @@ export function analyzeMarketSmc(
   }
 
   if (verdict === 'ENTER_SELL' && setup) {
+    const isTrend = playbookMode === 'TREND_CONTINUATION';
     return {
       lastPrice,
       lastCandleTime,
       structure,
       verdict,
-      confidence: Math.min(92, confluence),
+      confidence: Math.max(15, Math.min(95, confluence)),
       setup,
       positionMetrics: null,
       exitGuidance: null,
-      headlineAr: 'التأكيدات مكتملة — فرصة بيع على FVG',
-      headlineHighlightAr: 'فرصة بيع على FVG',
-      headlineEn: 'Confluence aligned — Sell on FVG retest',
-      headlineHighlightEn: 'Sell on FVG retest',
+      headlineAr: isTrend
+        ? 'استمرار اتجاه هابط — فرصة بيع مؤكدة'
+        : 'التأكيدات مكتملة — فرصة بيع على FVG',
+      headlineHighlightAr: isTrend ? 'فرصة بيع مؤكدة' : 'فرصة بيع على FVG',
+      headlineEn: isTrend
+        ? 'Trend continuation aligned — Confirmed Sell'
+        : 'Confluence aligned — Sell on FVG retest',
+      headlineHighlightEn: isTrend ? 'Confirmed Sell' : 'Sell on FVG retest',
       actionTitleAr: 'ادخل بيع الآن (ENTER SELL)',
       actionTitleEn: 'ENTER SELL',
-      instructionAr: `اكتملت التأكيدات: دخول بيع عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
-      instructionEn: `All SMC signals aligned: Enter SELL at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionAr: `اكتملت التأكيدات (${isTrend ? 'استمرار اتجاه' : 'انعكاس SMC'}): دخول بيع عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionEn: `All SMC signals aligned (${isTrend ? 'Trend Continuation' : 'Reversal'}): Enter SELL at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
       invalidationAr: `تُلغى الفكرة فوراً بإغلاق شمعة أعلى ${fmt(setup.stopLoss)}.`,
       invalidationEn: `Setup invalidated on candle close above ${fmt(setup.stopLoss)}.`,
       steps,
@@ -903,12 +1098,22 @@ export function analyzeMarketSmc(
             ? 'كسر الترند'
             : m === 'CHoCH'
               ? 'CHoCH'
-              : 'إعادة اختبار FVG',
+              : m === 'HTF_BIAS'
+                ? 'توافق الفريم الأكبر'
+                : m === 'BOS_TREND'
+                  ? 'كسر هيكل BOS'
+                  : m === 'ZONE_RETEST' || m === 'FVG_OR_OB'
+                    ? 'إعادة اختبار FVG/OB'
+                    : m === 'REJECTION_TRIGGER'
+                      ? 'شمعة رفض'
+                      : m === 'ADX_TREND'
+                        ? 'زخم ADX'
+                        : 'إعادة اختبار FVG',
     )
     .join(' + ');
 
   const blockedByGate =
-    confluence >= 75 && fvgNearOrRetested && !disciplineGate.approved;
+    baseConfluence >= 75 && entryZoneConfirmed && !disciplineGate.approved;
 
   const waitHeadlineAr = hasDoubleTop
     ? 'قمة مزدوجة؟ انتظر تأكيد الكسر'

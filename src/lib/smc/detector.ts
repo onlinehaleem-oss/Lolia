@@ -114,14 +114,17 @@ function detectStructureBreaks(
 function detectDoublePattern(
   swings: SwingPoint[],
   atr: number,
+  totalBars: number,
 ): DoublePattern | null {
   const tolerance = atr * 0.85;
+  const minSecondIndex = Math.max(0, totalBars - 30);
   const lows = swings.filter((s) => s.kind === 'LOW');
   const highs = swings.filter((s) => s.kind === 'HIGH');
 
   let bestBottom: DoublePattern | null = null;
   for (let i = lows.length - 1; i >= 1; i--) {
     const second = lows[i];
+    if (second.index < minSecondIndex) break;
     const first = lows[i - 1];
     if (second.index - first.index < 3) continue;
     if (Math.abs(second.price - first.price) <= tolerance) {
@@ -145,6 +148,7 @@ function detectDoublePattern(
   let bestTop: DoublePattern | null = null;
   for (let i = highs.length - 1; i >= 1; i--) {
     const second = highs[i];
+    if (second.index < minSecondIndex) break;
     const first = highs[i - 1];
     if (second.index - first.index < 3) continue;
     if (Math.abs(second.price - first.price) <= tolerance) {
@@ -280,13 +284,79 @@ function detectTrendline(
   return null;
 }
 
+function hasCandleDisplacement(candle: Candle, atr: number): boolean {
+  const range = Math.max(candle.high - candle.low, 0.0001);
+  const body = Math.abs(candle.close - candle.open);
+  return body >= atr * 0.7 && body / range >= 0.48;
+}
+
+export function detectRejectionConfirmation(
+  candles: Candle[],
+  direction: 'BUY' | 'SELL',
+): boolean {
+  if (candles.length < 2) return false;
+  const isBull = direction === 'BUY';
+
+  // Inspect the last 2 closed candles (array passed should be closed candles or full series where we check last 2)
+  const last = candles[candles.length - 1];
+  const prev = candles[candles.length - 2];
+
+  // 1) Pin-bar / rejection wick >= 40% of total range closing in direction
+  const checkPin = (c: Candle): boolean => {
+    const range = Math.max(c.high - c.low, 0);
+    if (range <= 0) return false;
+    const bodyTop = Math.max(c.open, c.close);
+    const bodyBottom = Math.min(c.open, c.close);
+    if (isBull) {
+      const lowerWick = bodyBottom - c.low;
+      const wickRatio = lowerWick / range;
+      const closedUpperHalf = c.close >= c.low + range * 0.5;
+      return wickRatio >= 0.4 && closedUpperHalf;
+    }
+    const upperWick = c.high - bodyTop;
+    const wickRatio = upperWick / range;
+    const closedLowerHalf = c.close <= c.high - range * 0.5;
+    return wickRatio >= 0.4 && closedLowerHalf;
+  };
+
+  if (checkPin(last)) return true;
+
+  // 2) Directional engulfing on last 2 bars
+  const lastBody = Math.abs(last.close - last.open);
+  const prevBody = Math.abs(prev.close - prev.open);
+  if (lastBody > 0 && lastBody >= prevBody * 0.9) {
+    if (
+      isBull &&
+      prev.close < prev.open &&
+      last.close > last.open &&
+      last.close >= prev.open &&
+      last.open <= prev.close
+    ) {
+      return true;
+    }
+    if (
+      !isBull &&
+      prev.close > prev.open &&
+      last.close < last.open &&
+      last.close <= prev.open &&
+      last.open >= prev.close
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function detectFvgs(candles: Candle[], atr: number): FairValueGap[] {
   const fvgs: FairValueGap[] = [];
-  const minGap = atr * 0.15;
+  const minGap = atr * 0.2;
 
   for (let i = 1; i < candles.length - 1; i++) {
     const prev = candles[i - 1];
+    const mid = candles[i];
     const next = candles[i + 1];
+    const hasDisplacement = hasCandleDisplacement(mid, atr);
 
     // Bullish FVG
     if (next.low > prev.high && next.low - prev.high >= minGap) {
@@ -313,6 +383,7 @@ function detectFvgs(candles: Candle[], atr: number): FairValueGap[] {
         bottom,
         retestIndex,
         mitigated,
+        hasDisplacement,
       });
     }
 
@@ -341,6 +412,7 @@ function detectFvgs(candles: Candle[], atr: number): FairValueGap[] {
         bottom,
         retestIndex,
         mitigated,
+        hasDisplacement,
       });
     }
   }
@@ -400,10 +472,14 @@ function computePreviousDayLevels(candles: Candle[]): {
 function detectLatestOrderBlock(
   structCandles: Candle[],
   breaks: StructureBreak[],
+  atr: number,
 ): OrderBlock | null {
   if (breaks.length === 0 || structCandles.length < 10) return null;
   const lastBreak = breaks[breaks.length - 1];
+  if (lastBreak.breakIndex < structCandles.length - 35) return null;
   const isBull = lastBreak.direction === 'BULLISH';
+  const breakBar = structCandles[lastBreak.breakIndex];
+  const hasDisplacement = breakBar ? hasCandleDisplacement(breakBar, atr) : false;
 
   for (
     let i = lastBreak.breakIndex - 1;
@@ -430,6 +506,7 @@ function detectLatestOrderBlock(
       top: c.high,
       bottom: c.low,
       mitigated,
+      hasDisplacement,
     };
   }
 
@@ -454,6 +531,7 @@ export function detectSmcStructure(
       premiumDiscount: null,
       pdh: null,
       pdl: null,
+      rejectionConfirmed: false,
     };
   }
 
@@ -463,12 +541,17 @@ export function detectSmcStructure(
   const atr = computeAtr(structCandles, 14);
   const swings = detectSwings(structCandles, 2, 2);
   const { breaks, bias } = detectStructureBreaks(structCandles, swings);
-  const doublePattern = detectDoublePattern(swings, atr);
+  const doublePattern = detectDoublePattern(swings, atr, structCandles.length);
   const trendline = detectTrendline(structCandles, swings, doublePattern);
   const fvgs = detectFvgs(structCandles, atr);
-  const orderBlock = detectLatestOrderBlock(structCandles, breaks);
+  const orderBlock = detectLatestOrderBlock(structCandles, breaks, atr);
   const premiumDiscount = computePremiumDiscount(structCandles);
   const { pdh, pdl } = computePreviousDayLevels(structCandles);
+  const rejectionDir: 'BUY' | 'SELL' = bias === 'BEARISH' ? 'SELL' : 'BUY';
+  const rejectionConfirmed = detectRejectionConfirmation(
+    structCandles,
+    rejectionDir,
+  );
 
   // Check if the live forming bar is retesting an unmitigated closed FVG
   // (never mark mitigated mid-candle; only closed candles mitigate FVGs)
@@ -509,5 +592,6 @@ export function detectSmcStructure(
     premiumDiscount,
     pdh,
     pdl,
+    rejectionConfirmed,
   };
 }

@@ -46,6 +46,7 @@ export interface FairValueGap {
   bottom: number;
   retestIndex: number | null;
   mitigated: boolean;
+  hasDisplacement?: boolean;
 }
 
 export interface OrderBlock {
@@ -54,6 +55,7 @@ export interface OrderBlock {
   top: number;
   bottom: number;
   mitigated: boolean;
+  hasDisplacement?: boolean;
 }
 
 export interface PremiumDiscountZone {
@@ -141,6 +143,7 @@ export interface SmcStructure {
   premiumDiscount: PremiumDiscountZone | null;
   pdh: number | null;
   pdl: number | null;
+  rejectionConfirmed?: boolean;
 }
 
 export interface PositionMetrics {
@@ -186,4 +189,11 @@ export interface SmcAnalysisResult {
   activeStrategyAr: string;
   activeStrategyEn: string;
   citedStrategies: string[];
+  playbookMode?: 'REVERSAL' | 'TREND_CONTINUATION';
+  macroAlignment?: {
+    scoreDelta: number;
+    aligned: boolean;
+    noteAr: string;
+    noteEn: string;
+  } | null;
 }
