@@ -1304,6 +1304,7 @@ export function PortalApp({
           citedStrategies: aiOverride.citedStrategies,
           steps: aiOverride.steps,
           recap: aiOverride.recap,
+          aiThesis: aiOverride.aiThesis ?? null,
         }
       : stableAnalysis;
 
@@ -1836,6 +1837,8 @@ export function PortalApp({
               <DecisionRail
                 lang={lang}
                 symbol={displaySymbol}
+                timeframe={timeframe}
+                macroIntel={activeMacroIntel}
                 analysis={effectiveAnalysis}
                 aiSource={aiSource}
                 aiProvider={aiProvider}

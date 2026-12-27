@@ -42,6 +42,7 @@ export interface BacktestFilterConfig {
   requireOrderBlock: boolean;
   requireFvg: boolean;
   requirePremiumDiscount: boolean;
+  requireActionableVerdict?: boolean;
   minRiskReward: number;
   maxRiskRewardCap: number;
   breakevenAtTp1: boolean;
@@ -64,6 +65,7 @@ export const DEFAULT_BACKTEST_CONFIG: BacktestFilterConfig = {
   requireOrderBlock: false,
   requireFvg: true,
   requirePremiumDiscount: false,
+  requireActionableVerdict: false,
   minRiskReward: 1.5,
   maxRiskRewardCap: 3.5,
   breakevenAtTp1: true,
@@ -413,6 +415,14 @@ export function runStudioBacktest(
     }
     if (config.requireHtfAlignment && causalHtfBias && causalHtfBias.bias !== targetDir) {
       filteredOutCounts.htf++;
+      blocked = true;
+    }
+    if (
+      config.requireActionableVerdict &&
+      analysis.verdict !== 'ENTER_BUY' &&
+      analysis.verdict !== 'ENTER_SELL'
+    ) {
+      filteredOutCounts.gate++;
       blocked = true;
     }
     if (

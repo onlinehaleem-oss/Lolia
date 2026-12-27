@@ -62,9 +62,17 @@ const aiPayloadSchema = z.object({
   invalidationAr: z.string(),
   invalidationEn: z.string(),
   citedStrategies: z.array(z.string()).max(8).optional(),
+  bullCaseAr: z.string().optional(),
+  bullCaseEn: z.string().optional(),
+  bearCaseAr: z.string().optional(),
+  bearCaseEn: z.string().optional(),
+  keyRiskAr: z.string().optional(),
+  keyRiskEn: z.string().optional(),
   steps: z.array(aiStepSchema).length(6).optional(),
   recap: z.array(aiRecapSchema).length(4).optional(),
 });
+
+export type ParsedAiPayload = z.infer<typeof aiPayloadSchema>;
 
 const AI_JSON_SCHEMA = {
   type: 'object',
@@ -92,6 +100,12 @@ const AI_JSON_SCHEMA = {
     invalidationAr: { type: 'string' },
     invalidationEn: { type: 'string' },
     citedStrategies: { type: 'array', items: { type: 'string' } },
+    bullCaseAr: { type: 'string' },
+    bullCaseEn: { type: 'string' },
+    bearCaseAr: { type: 'string' },
+    bearCaseEn: { type: 'string' },
+    keyRiskAr: { type: 'string' },
+    keyRiskEn: { type: 'string' },
     steps: {
       type: 'array',
       items: {
@@ -152,10 +166,17 @@ const OPENAI_SYSTEM_PROMPT = [
   '  "instructionEn": string,',
   '  "invalidationAr": string,',
   '  "invalidationEn": string,',
+  '  "bullCaseAr": string (1 crisp sentence bull thesis),',
+  '  "bullCaseEn": string,',
+  '  "bearCaseAr": string (1 crisp sentence bear thesis),',
+  '  "bearCaseEn": string,',
+  '  "keyRiskAr": string (1 crisp sentence main trap/risk),',
+  '  "keyRiskEn": string,',
   '  "citedStrategies": string[] (strategy IDs applied)',
   '}',
   'Optionally include "steps" (exact length 6: stepNumber 1..6 with titleAr, titleEn, bulletsAr[1..2], bulletsEn[1..2]) and "recap" (length 4: code "01".."04", labelAr, labelEn).',
   'Honor all [USER LEARNED STRATEGY] modules in ACTIVE_STRATEGY_PLAYBOOK with top priority and cite their IDs in citedStrategies whenever relevant.',
+  'Ground every claim in MARKET_DATA (signalQuality, liquiditySweep, rejectionConfirmed, vwap, rvol, playbookMode, macroAlignment).',
   'NEVER invent prices outside MARKET_DATA. If volatility is CRITICAL_SHOCK and activePosition is null, verdict MUST be WAIT.',
 ].join('\n');
 
@@ -190,6 +211,13 @@ function buildUserPrompt(params: {
     deterministicVerdict: params.smc.verdict,
     confidence: params.smc.confidence,
     activeStrategy: params.smc.activeStrategyEn,
+    playbookMode: params.smc.playbookMode ?? 'REVERSAL',
+    signalQuality: params.smc.signalQuality ?? null,
+    macroAlignment: params.smc.macroAlignment ?? null,
+    liquiditySweep: params.smc.structure.liquiditySweep ?? null,
+    rejectionConfirmed: Boolean(params.smc.structure.rejectionConfirmed),
+    rvol: params.smc.structure.rvol ?? null,
+    vwap: params.smc.structure.vwap ?? null,
     regime: params.smc.regime,
     session: params.smc.session,
     htfBias: params.smc.htfBias,
@@ -239,19 +267,62 @@ function buildUserPrompt(params: {
   ].join('\n\n');
 }
 
-function mergeAiOutput(
+function containsHallucinatedPrice(
+  text: string,
   base: SmcAnalysisResult,
-  rawText: string,
-  activeStrategies: StrategyModule[],
-): SmcAnalysisResult {
-  const cleaned = extractJsonObject(rawText);
-  const parsed = aiPayloadSchema.safeParse(JSON.parse(cleaned));
-  if (!parsed.success) {
-    throw new Error('AI JSON failed schema validation');
+): boolean {
+  if (!text || !Number.isFinite(base.lastPrice) || base.lastPrice <= 0) return false;
+  const refs = [
+    base.lastPrice,
+    base.setup?.entry,
+    base.setup?.stopLoss,
+    base.setup?.tp1,
+    base.setup?.tp2,
+    base.structure.pdh,
+    base.structure.pdl,
+    base.structure.vwap,
+    base.structure.liquiditySweep?.sweptLevel,
+    base.structure.activeFvg?.top,
+    base.structure.activeFvg?.bottom,
+    base.structure.orderBlock?.top,
+    base.structure.orderBlock?.bottom,
+    base.session.asianHigh,
+    base.session.asianLow,
+  ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+  if (refs.length === 0) return false;
+
+  const minRef = Math.min(...refs) * 0.85;
+  const maxRef = Math.max(...refs) * 1.15;
+  const minCandidate = base.lastPrice * 0.25;
+
+  const matches = text.match(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d{3,6}(?:\.\d+)?\b/g);
+  if (!matches) return false;
+
+  for (const m of matches) {
+    const val = Number(m.replace(/,/g, ''));
+    if (!Number.isFinite(val)) continue;
+    // Skip small integers (percentages, periods, years like 2026 on BTC)
+    if (val < minCandidate) continue;
+    if (val >= 2020 && val <= 2035 && base.lastPrice > 10_000) continue;
+    if (val < minRef || val > maxRef) {
+      return true;
+    }
   }
+  return false;
+}
 
-  const aiData = parsed.data;
-
+export function validateAndClampAiOutput(
+  base: SmcAnalysisResult,
+  aiData: ParsedAiPayload,
+): {
+  safeVerdict: SmcAnalysisResult['verdict'];
+  safeConfidence: number;
+  instructionAr: string;
+  instructionEn: string;
+  invalidationAr: string;
+  invalidationEn: string;
+  hallucinationGuarded: boolean;
+} {
   // Risk-first guardrail: AI may NEVER override a blocked gate or volatility shock into an entry,
   // and may cautiously downgrade a deterministic entry to WAIT.
   let safeVerdict = aiData.verdict;
@@ -271,6 +342,64 @@ function mergeAiOutput(
   ) {
     safeVerdict = 'WAIT';
   }
+
+  // Clamp AI confidence within ±12 of quantitative quality score, and <= 65% on WAIT
+  const refScore = base.signalQuality?.score ?? base.confidence;
+  const lo = Math.max(15, refScore - 12);
+  const hi = Math.min(95, refScore + 12);
+  let safeConfidence = Math.round(Math.max(lo, Math.min(hi, aiData.confidence)));
+  if (safeVerdict === 'WAIT' && base.positionMetrics === null) {
+    safeConfidence = Math.min(safeConfidence, 65);
+  }
+
+  let hallucinationGuarded = false;
+  let instructionAr = aiData.instructionAr;
+  let instructionEn = aiData.instructionEn;
+  let invalidationAr = aiData.invalidationAr;
+  let invalidationEn = aiData.invalidationEn;
+
+  if (containsHallucinatedPrice(instructionAr, base)) {
+    instructionAr = base.instructionAr;
+    hallucinationGuarded = true;
+  }
+  if (containsHallucinatedPrice(instructionEn, base)) {
+    instructionEn = base.instructionEn;
+    hallucinationGuarded = true;
+  }
+  if (containsHallucinatedPrice(invalidationAr, base)) {
+    invalidationAr = base.invalidationAr;
+    hallucinationGuarded = true;
+  }
+  if (containsHallucinatedPrice(invalidationEn, base)) {
+    invalidationEn = base.invalidationEn;
+    hallucinationGuarded = true;
+  }
+
+  return {
+    safeVerdict,
+    safeConfidence,
+    instructionAr,
+    instructionEn,
+    invalidationAr,
+    invalidationEn,
+    hallucinationGuarded,
+  };
+}
+
+function mergeAiOutput(
+  base: SmcAnalysisResult,
+  rawText: string,
+  activeStrategies: StrategyModule[],
+  failoverUsed?: string | null,
+): SmcAnalysisResult {
+  const cleaned = extractJsonObject(rawText);
+  const parsed = aiPayloadSchema.safeParse(JSON.parse(cleaned));
+  if (!parsed.success) {
+    throw new Error('AI JSON failed schema validation');
+  }
+
+  const aiData = parsed.data;
+  const guarded = validateAndClampAiOutput(base, aiData);
 
   const safeHighlightAr = aiData.headlineAr.includes(aiData.headlineHighlightAr)
     ? aiData.headlineHighlightAr
@@ -293,26 +422,46 @@ function mergeAiOutput(
       })
     : base.steps;
 
+  const hasThesis = Boolean(
+    aiData.bullCaseAr ||
+      aiData.bearCaseAr ||
+      aiData.keyRiskAr ||
+      guarded.hallucinationGuarded ||
+      failoverUsed,
+  );
+
   return {
     ...base,
-    verdict: safeVerdict,
-    confidence: Math.round(aiData.confidence),
+    verdict: guarded.safeVerdict,
+    confidence: guarded.safeConfidence,
     headlineAr: aiData.headlineAr,
     headlineHighlightAr: safeHighlightAr,
     headlineEn: aiData.headlineEn,
     headlineHighlightEn: safeHighlightEn,
     actionTitleAr: aiData.actionTitleAr,
     actionTitleEn: aiData.actionTitleEn,
-    instructionAr: aiData.instructionAr,
-    instructionEn: aiData.instructionEn,
-    invalidationAr: aiData.invalidationAr,
-    invalidationEn: aiData.invalidationEn,
+    instructionAr: guarded.instructionAr,
+    instructionEn: guarded.instructionEn,
+    invalidationAr: guarded.invalidationAr,
+    invalidationEn: guarded.invalidationEn,
     citedStrategies:
       aiData.citedStrategies && aiData.citedStrategies.length > 0
         ? aiData.citedStrategies
         : activeStrategies.map((s) => s.id),
     steps: mergedSteps,
     recap: aiData.recap ?? base.recap,
+    aiThesis: hasThesis
+      ? {
+          bullCaseAr: aiData.bullCaseAr ?? '',
+          bullCaseEn: aiData.bullCaseEn ?? '',
+          bearCaseAr: aiData.bearCaseAr ?? '',
+          bearCaseEn: aiData.bearCaseEn ?? '',
+          keyRiskAr: aiData.keyRiskAr ?? '',
+          keyRiskEn: aiData.keyRiskEn ?? '',
+          hallucinationGuarded: guarded.hallucinationGuarded,
+          failoverUsed: failoverUsed ?? null,
+        }
+      : null,
   };
 }
 
@@ -375,210 +524,172 @@ export async function runGeminiAnalyst(params: {
 
   const userPrompt = buildUserPrompt({ ...params, activeStrategies });
 
-  try {
-    // 1. Groq (OpenAI-compatible fast inference — supports reasoning models)
-    if (provider === 'groq') {
-      const apiKey = process.env.GROQ_API_KEY;
-      if (!apiKey) {
-        return deterministicFallback('GROQ_API_KEY not configured');
-      }
-      const res = await callOpenAiCompatibleChat({
-        baseUrl: 'https://api.groq.com/openai/v1',
-        apiKey,
-        model,
-        systemPrompt: OPENAI_SYSTEM_PROMPT,
-        userPrompt,
-        maxCompletionTokens: 2400,
-        expectJson: model !== 'allam-2-7b',
-        useMaxCompletionTokensField: true,
-      });
-      if (!res.ok || !res.text) {
-        return deterministicFallback(`Groq error: ${res.errorMessage}`);
-      }
-      const merged = mergeAiOutput(params.smc, res.text, activeStrategies);
-      const out: AiAnalysisResponse = {
-        source: `groq:${model}`,
-        provider: 'groq',
-        model,
-        latencyMs: res.latencyMs,
-        cached: false,
-        generatedAt: Date.now(),
-        analysis: merged,
-      };
-      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
-      return out;
-    }
+  // Ordered failover queue: requested provider/model -> Groq 120B -> NVIDIA 120B -> Groq Qwen 27B
+  const attempts: Array<{ provider: AiProviderId; model: string }> = [];
+  const pushAttempt = (p: AiProviderId, m: string) => {
+    if (attempts.some((a) => a.provider === p && a.model === m)) return;
+    if (p === 'groq' && !process.env.GROQ_API_KEY) return;
+    if (p === 'nvidia' && !process.env.NVIDIA_API_KEY) return;
+    if (p === 'opencode' && !process.env.OPENCODE_API_KEY) return;
+    if (p === 'gemini' && !process.env.GEMINI_API_KEY) return;
+    if (p === 'custom' && (!process.env.AI_CUSTOM_BASE_URL || !process.env.AI_CUSTOM_API_KEY)) return;
+    attempts.push({ provider: p, model: m });
+  };
+  pushAttempt(provider, model);
+  pushAttempt('groq', 'openai/gpt-oss-120b');
+  pushAttempt('nvidia', 'nvidia/nemotron-3.5-super-vl-120b-a12b');
+  pushAttempt('groq', 'qwen/qwen3.8-27b');
 
-    // 1b. NVIDIA NIM (OpenAI-compatible — Nemotron 3.5 / GLM / Qwen4 / Kimi / MiniMax)
-    if (provider === 'nvidia') {
-      const apiKey = process.env.NVIDIA_API_KEY;
-      if (!apiKey) {
-        return deterministicFallback('NVIDIA_API_KEY not configured');
-      }
-      const res = await callOpenAiCompatibleChat({
-        baseUrl: 'https://integrate.api.nvidia.com/v1',
-        apiKey,
-        model,
-        systemPrompt: OPENAI_SYSTEM_PROMPT,
-        userPrompt,
-        maxCompletionTokens: 2400,
-        expectJson: false,
-        useMaxCompletionTokensField: false,
-        extraBody: model.startsWith('nvidia/')
-          ? { chat_template_kwargs: { enable_thinking: false } }
-          : undefined,
-        timeoutMs: 30_000,
-      });
-      if (!res.ok || !res.text) {
-        const isTimeout =
-          res.statusCode === 0 &&
-          /abort|timeout/i.test(res.errorMessage ?? '');
-        const hint = isTimeout
-          ? 'Preview model timed out (cold/queued on NVIDIA NIM). Try Nemotron 3.5 Super 120B or Nemotron 3.5 Lightning 30B (~1–2s).'
-          : res.errorMessage;
-        return deterministicFallback(`NVIDIA NIM (${model}): ${hint}`);
-      }
-      const merged = mergeAiOutput(params.smc, res.text, activeStrategies);
-      const out: AiAnalysisResponse = {
-        source: `nvidia:${model}`,
-        provider: 'nvidia',
-        model,
-        latencyMs: res.latencyMs,
-        cached: false,
-        generatedAt: Date.now(),
-        analysis: merged,
-      };
-      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
-      return out;
-    }
-
-    // 2. OpenCode Console API (official endpoint, standard Bearer auth)
-    if (provider === 'opencode') {
-      const apiKey = process.env.OPENCODE_API_KEY;
-      if (!apiKey) {
-        return deterministicFallback('OPENCODE_API_KEY not configured');
-      }
-      const res = await callOpenAiCompatibleChat({
-        baseUrl: 'https://opencode.ai/inference/openai/v1',
-        apiKey,
-        model,
-        systemPrompt: OPENAI_SYSTEM_PROMPT,
-        userPrompt,
-        maxCompletionTokens: 2000,
-        expectJson: false,
-        useMaxCompletionTokensField: false,
-      });
-      if (!res.ok || !res.text) {
-        const hint =
-          res.statusCode === 429
-            ? 'OpenCode free-tier models require the official OpenCode app (or credits/BYOK). Switch to Groq for live external inference.'
-            : res.errorMessage;
-        return deterministicFallback(`OpenCode: ${hint}`);
-      }
-      const merged = mergeAiOutput(params.smc, res.text, activeStrategies);
-      const out: AiAnalysisResponse = {
-        source: `opencode:${model}`,
-        provider: 'opencode',
-        model,
-        latencyMs: res.latencyMs,
-        cached: false,
-        generatedAt: Date.now(),
-        analysis: merged,
-      };
-      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
-      return out;
-    }
-
-    // 3. Custom OpenAI-compatible provider
-    if (provider === 'custom') {
-      const baseUrl = process.env.AI_CUSTOM_BASE_URL;
-      const apiKey = process.env.AI_CUSTOM_API_KEY;
-      if (!baseUrl || !apiKey) {
-        return deterministicFallback('AI_CUSTOM_BASE_URL / AI_CUSTOM_API_KEY not configured');
-      }
-      const res = await callOpenAiCompatibleChat({
-        baseUrl,
-        apiKey,
-        model,
-        systemPrompt: OPENAI_SYSTEM_PROMPT,
-        userPrompt,
-        maxCompletionTokens: 2200,
-        expectJson: true,
-        useMaxCompletionTokensField: false,
-      });
-      if (!res.ok || !res.text) {
-        return deterministicFallback(`Custom AI: ${res.errorMessage}`);
-      }
-      const merged = mergeAiOutput(params.smc, res.text, activeStrategies);
-      const out: AiAnalysisResponse = {
-        source: `custom:${model}`,
-        provider: 'custom',
-        model,
-        latencyMs: res.latencyMs,
-        cached: false,
-        generatedAt: Date.now(),
-        analysis: merged,
-      };
-      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
-      return out;
-    }
-
-    // 4. Google Gemini (@google/genai — supports AI Studio & Vertex Express AQ.*)
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return deterministicFallback('GEMINI_API_KEY not configured');
-    }
-    const start = Date.now();
-    const useVertexExpress =
-      apiKey.startsWith('AQ.') ||
-      process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
-
-    let rawText: string | null | undefined;
-    const fullPrompt = `${OPENAI_SYSTEM_PROMPT}\n\n${userPrompt}`;
-
-    if (useVertexExpress) {
-      const ai = new GoogleGenAI({ vertexai: true, apiKey });
-      const response = await ai.models.generateContent({
-        model,
-        contents: fullPrompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseJsonSchema: AI_JSON_SCHEMA,
-        },
-      });
-      rawText = response.text;
-    } else {
-      const ai = new GoogleGenAI({ apiKey });
-      const interaction = await ai.interactions.create({
-        model,
-        input: fullPrompt,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: AI_JSON_SCHEMA,
-        },
-      });
-      rawText = interaction.output_text;
-    }
-
-    if (!rawText) {
-      throw new Error('Empty response from Gemini API');
-    }
-
-    const merged = mergeAiOutput(params.smc, rawText, activeStrategies);
-    const out: AiAnalysisResponse = {
-      source: `gemini:${model}`,
-      provider: 'gemini',
-      model,
-      latencyMs: Date.now() - start,
-      cached: false,
-      generatedAt: Date.now(),
-      analysis: merged,
-    };
-    aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
-    return out;
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'AI call failed';
-    return deterministicFallback(`Fallback (${provider}/${model}): ${message}`);
+  if (attempts.length === 0) {
+    return deterministicFallback('No configured AI provider keys available');
   }
+
+  let lastErr = '';
+  for (let idx = 0; idx < attempts.length; idx++) {
+    const attempt = attempts[idx];
+    const isFailover = idx > 0;
+    const failoverLabel = isFailover
+      ? `${provider}/${model} -> ${attempt.provider}/${attempt.model}`
+      : null;
+
+    try {
+      let rawText: string | null = null;
+      let latencyMs = 0;
+
+      if (attempt.provider === 'groq') {
+        const res = await callOpenAiCompatibleChat({
+          baseUrl: 'https://api.groq.com/openai/v1',
+          apiKey: process.env.GROQ_API_KEY!,
+          model: attempt.model,
+          systemPrompt: OPENAI_SYSTEM_PROMPT,
+          userPrompt,
+          maxCompletionTokens: 2400,
+          expectJson: attempt.model !== 'allam-2-7b',
+          useMaxCompletionTokensField: true,
+        });
+        latencyMs = res.latencyMs;
+        if (!res.ok || !res.text) {
+          lastErr = `Groq (${attempt.model}): ${res.errorMessage}`;
+          continue;
+        }
+        rawText = res.text;
+      } else if (attempt.provider === 'nvidia') {
+        const res = await callOpenAiCompatibleChat({
+          baseUrl: 'https://integrate.api.nvidia.com/v1',
+          apiKey: process.env.NVIDIA_API_KEY!,
+          model: attempt.model,
+          systemPrompt: OPENAI_SYSTEM_PROMPT,
+          userPrompt,
+          maxCompletionTokens: 2400,
+          expectJson: false,
+          useMaxCompletionTokensField: false,
+          extraBody: attempt.model.startsWith('nvidia/')
+            ? { chat_template_kwargs: { enable_thinking: false } }
+            : undefined,
+          timeoutMs: 25_000,
+        });
+        latencyMs = res.latencyMs;
+        if (!res.ok || !res.text) {
+          lastErr = `NVIDIA (${attempt.model}): ${res.errorMessage}`;
+          continue;
+        }
+        rawText = res.text;
+      } else if (attempt.provider === 'opencode') {
+        const res = await callOpenAiCompatibleChat({
+          baseUrl: 'https://opencode.ai/inference/openai/v1',
+          apiKey: process.env.OPENCODE_API_KEY!,
+          model: attempt.model,
+          systemPrompt: OPENAI_SYSTEM_PROMPT,
+          userPrompt,
+          maxCompletionTokens: 2000,
+          expectJson: false,
+          useMaxCompletionTokensField: false,
+        });
+        latencyMs = res.latencyMs;
+        if (!res.ok || !res.text) {
+          lastErr =
+            res.statusCode === 429
+              ? 'OpenCode free-tier gated to app'
+              : `OpenCode: ${res.errorMessage}`;
+          continue;
+        }
+        rawText = res.text;
+      } else if (attempt.provider === 'custom') {
+        const res = await callOpenAiCompatibleChat({
+          baseUrl: process.env.AI_CUSTOM_BASE_URL!,
+          apiKey: process.env.AI_CUSTOM_API_KEY!,
+          model: attempt.model,
+          systemPrompt: OPENAI_SYSTEM_PROMPT,
+          userPrompt,
+          maxCompletionTokens: 2200,
+          expectJson: true,
+          useMaxCompletionTokensField: false,
+        });
+        latencyMs = res.latencyMs;
+        if (!res.ok || !res.text) {
+          lastErr = `Custom AI: ${res.errorMessage}`;
+          continue;
+        }
+        rawText = res.text;
+      } else if (attempt.provider === 'gemini') {
+        const apiKey = process.env.GEMINI_API_KEY!;
+        const start = Date.now();
+        const useVertexExpress =
+          apiKey.startsWith('AQ.') ||
+          process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
+        const fullPrompt = `${OPENAI_SYSTEM_PROMPT}\n\n${userPrompt}`;
+        if (useVertexExpress) {
+          const ai = new GoogleGenAI({ vertexai: true, apiKey });
+          const response = await ai.models.generateContent({
+            model: attempt.model,
+            contents: fullPrompt,
+            config: {
+              responseMimeType: 'application/json',
+              responseJsonSchema: AI_JSON_SCHEMA,
+            },
+          });
+          rawText = response.text ?? null;
+        } else {
+          const ai = new GoogleGenAI({ apiKey });
+          const interaction = await ai.interactions.create({
+            model: attempt.model,
+            input: fullPrompt,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: AI_JSON_SCHEMA,
+            },
+          });
+          rawText = interaction.output_text ?? null;
+        }
+        latencyMs = Date.now() - start;
+        if (!rawText) {
+          lastErr = 'Gemini returned empty content';
+          continue;
+        }
+      }
+
+      if (!rawText) continue;
+
+      const merged = mergeAiOutput(params.smc, rawText, activeStrategies, failoverLabel);
+      const out: AiAnalysisResponse = {
+        source: `${attempt.provider}:${attempt.model}`,
+        provider: attempt.provider,
+        model: attempt.model,
+        latencyMs,
+        cached: false,
+        generatedAt: Date.now(),
+        analysis: merged,
+        modelNote: failoverLabel
+          ? `Auto-failover: ${failoverLabel}`
+          : undefined,
+      };
+      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
+      return out;
+    } catch (err) {
+      lastErr = `${attempt.provider}/${attempt.model}: ${err instanceof Error ? err.message : 'failed'}`;
+    }
+  }
+
+  return deterministicFallback(`All AI providers failed — ${lastErr}`);
 }

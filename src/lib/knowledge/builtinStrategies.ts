@@ -16,8 +16,8 @@ export const BUILTIN_STRATEGIES: StrategyModule[] = [
       '1. Mark Asian Session High & Low (Tokyo 09:00–15:00 local time, DST-safe IANA).',
       '2. Do NOT chase mid-range breakouts during the Asian session or Dead Zone.',
       '3. During London Open (07:00–10:00 London) or London–NY Overlap (13:00–16:00 London), wait for price to sweep Asian High (sell setup) or Asian Low (buy setup) with a rejection wick closing back inside the range.',
-      '4. Require lower-timeframe CHoCH + unmitigated 3-candle FVG retest before entry.',
-      '5. Target opposing Asian boundary or prior H1 liquidity pool with min R:R 1:1.8.',
+      '4. Require lower-timeframe CHoCH + unmitigated displacement 3-candle FVG retest aligned with Session VWAP before entry.',
+      '5. Target opposing Asian boundary or prior H1 liquidity pool with min R:R 1:2.0.',
     ].join('\n'),
   },
   {
@@ -36,7 +36,7 @@ export const BUILTIN_STRATEGIES: StrategyModule[] = [
       '2. Wait for Signal 01: descending/ascending trendline break on candle close.',
       '3. Wait for Signal 02: Change of Character (CHoCH) closing past the opposing structural swing.',
       '4. Wait for Signal 03: controlled pullback into the 3-candle Fair Value Gap (FVG) with rejection wick.',
-      '5. Place SL strictly beyond the Double Bottom/Top + 0.3x ATR buffer. TP1 = 1:1 R:R, TP2 = opposing major swing.',
+      '5. Place SL strictly beyond the Double Bottom/Top with min 1.15x ATR buffer. TP1 = 1:1.2 R:R, TP2 >= 1:2.0 R:R. Block entries opposing a fresh liquidity sweep (<= 5 bars).',
     ].join('\n'),
   },
   {
@@ -88,7 +88,7 @@ export const BUILTIN_STRATEGIES: StrategyModule[] = [
     builtin: true,
     rules: [
       '1. Respect SL unconditionally — never widen a stop loss.',
-      '2. At TP1 (1:1 R:R): secure partial profit and shift stop to breakeven or 1.5x ATR trailing stop.',
+      '2. At TP1 (1:1.2 R:R): secure partial profit and shift stop to breakeven or 1.5x ATR trailing stop.',
       '3. Exit immediately on opposing CHoCH invalidation, SL breach, or TP2 hit.',
       '4. During CRITICAL_SHOCK volatility spikes while in a trade: take partial profit and tighten stop.',
       '5. Flag stale trades held 24+ bars without momentum progress (< 0.15% move).',

@@ -172,6 +172,13 @@ export function AiCopilotDrawer({
           asianSweep: analysis.session.asianSweep,
         },
         htfBias: analysis.htfBias,
+        playbookMode: analysis.playbookMode ?? 'REVERSAL',
+        signalQuality: analysis.signalQuality ?? null,
+        liquiditySweep: analysis.structure.liquiditySweep ?? null,
+        rejectionConfirmed: Boolean(analysis.structure.rejectionConfirmed),
+        vwap: analysis.structure.vwap ?? null,
+        rvol: analysis.structure.rvol ?? null,
+        macroAlignment: analysis.macroAlignment ?? null,
         premiumDiscount: analysis.structure.premiumDiscount,
         orderBlock: analysis.structure.orderBlock,
         disciplineGate: {

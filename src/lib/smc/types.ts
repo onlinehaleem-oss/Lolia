@@ -179,6 +179,17 @@ export interface PositionMetrics {
   distanceToTp2Percent: number;
 }
 
+export interface AiThesisSummary {
+  bullCaseAr: string;
+  bullCaseEn: string;
+  bearCaseAr: string;
+  bearCaseEn: string;
+  keyRiskAr: string;
+  keyRiskEn: string;
+  hallucinationGuarded?: boolean;
+  failoverUsed?: string | null;
+}
+
 export interface SmcAnalysisResult {
   lastPrice: number;
   lastCandleTime: number;
@@ -221,4 +232,5 @@ export interface SmcAnalysisResult {
   } | null;
   signalQuality?: SignalQualitySummary;
   vwapSeries?: EmaPoint[];
+  aiThesis?: AiThesisSummary | null;
 }

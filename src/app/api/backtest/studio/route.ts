@@ -20,6 +20,7 @@ const configSchema = z.object({
   requireOrderBlock: z.boolean(),
   requireFvg: z.boolean(),
   requirePremiumDiscount: z.boolean(),
+  requireActionableVerdict: z.boolean().optional(),
   minRiskReward: z.number().min(1).max(4),
   maxRiskRewardCap: z.number().min(1.5).max(6),
   breakevenAtTp1: z.boolean(),
@@ -94,6 +95,7 @@ export async function POST(request: Request) {
         requireOrderBlock: false,
         requireFvg: false,
         requirePremiumDiscount: false,
+        requireActionableVerdict: false,
       };
       const baselineResult = runStudioBacktest(
         primaryData.candles,

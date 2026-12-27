@@ -9,7 +9,11 @@ import {
 import { detectMarketRegime } from '@/lib/strategy/regimeDetector';
 import { analyzeTradingSession } from '@/lib/strategy/sessions';
 import type { HtfBiasSnapshot } from '@/lib/strategy/types';
-import { detectSmcStructure, computeSessionVwap } from './detector';
+import {
+  detectSmcStructure,
+  computeSessionVwap,
+  detectRejectionConfirmation,
+} from './detector';
 import type {
   ActivePosition,
   PlaybookStep,
@@ -139,6 +143,8 @@ export function computeSignalQuality(params: {
   } | null;
   playbookMode: 'REVERSAL' | 'TREND_CONTINUATION';
   hasDisplacement?: boolean;
+  opposingSweepTrap?: boolean;
+  extremePdTrap?: boolean;
 }): SignalQualitySummary {
   const {
     verdict,
@@ -152,6 +158,8 @@ export function computeSignalQuality(params: {
     disciplineGate,
     macroAlignment,
     hasDisplacement = false,
+    opposingSweepTrap = false,
+    extremePdTrap = false,
   } = params;
 
   const safeAtr = Math.max(atr, 0.0001);
@@ -184,7 +192,9 @@ export function computeSignalQuality(params: {
     (rvolStrong ? 5 : 0) +
     (vwapAligned ? 4 : 0) +
     (htfAligned ? 6 : 0) +
-    (macroAlignment?.scoreDelta ?? 0);
+    (macroAlignment?.scoreDelta ?? 0) -
+    (opposingSweepTrap ? 20 : 0) -
+    (extremePdTrap ? 12 : 0);
   const score = Math.max(0, Math.min(100, Math.round(rawScore)));
 
   const isEnter = verdict === 'ENTER_BUY' || verdict === 'ENTER_SELL';
@@ -250,6 +260,15 @@ export function computeSignalQuality(params: {
   if (macroAlignment && macroAlignment.scoreDelta !== 0) {
     reasonsAr.push(macroAlignment.noteAr);
     reasonsEn.push(macroAlignment.noteEn);
+  }
+  if (extremePdTrap) {
+    const pdVal = structure.premiumDiscount?.pct ?? 50;
+    reasonsAr.unshift(`السعر عند طرف النطاق (${pdVal}%) — تجنب الشراء من القمة أو البيع من القاع`);
+    reasonsEn.unshift(`Extreme range zone (${pdVal}%) — avoid buying tops or selling bottoms`);
+  }
+  if (opposingSweepTrap) {
+    reasonsAr.unshift('فخ سيولة معاكس خلال آخر 5 شموع — حظر الدخول');
+    reasonsEn.unshift('Opposing liquidity sweep within last 5 bars — trap guard active');
   }
   if (!isEnter && !disciplineGate.approved && disciplineGate.blockedReasonAr) {
     reasonsAr.unshift(disciplineGate.blockedReasonAr);
@@ -386,7 +405,31 @@ export function analyzeMarketSmc(
                     ? 'SELL'
                     : 'BUY';
 
-  const dirFvgs = [...structure.fvgs]
+  // Compute directional rejection strictly for the FINAL trade direction so a bullish pin-bar
+  // NEVER confirms a SELL trade (and vice versa).
+  const directionalRejection = detectRejectionConfirmation(closedCandles, direction);
+  const dirStructure: SmcStructure = {
+    ...structure,
+    rejectionConfirmed: directionalRejection,
+  };
+
+  // Opposing Liquidity Sweep Trap Guard: block entries fighting a fresh stop-hunt sweep (<= 5 bars)
+  const opposingSweepTrap = Boolean(
+    dirStructure.liquiditySweep &&
+      closedLen - 1 - dirStructure.liquiditySweep.index <= 5 &&
+      ((direction === 'SELL' &&
+        dirStructure.liquiditySweep.type === 'BULLISH_SSL_SWEEP') ||
+        (direction === 'BUY' &&
+          dirStructure.liquiditySweep.type === 'BEARISH_BSL_SWEEP')),
+  );
+
+  // Extreme Range Premium/Discount Trap Guard: avoid chasing tops (>= 85%) or bottoms (<= 15%)
+  const pdPctNow = dirStructure.premiumDiscount?.pct ?? 50;
+  const extremePdTrap =
+    (direction === 'BUY' && pdPctNow >= 85) ||
+    (direction === 'SELL' && pdPctNow <= 15);
+
+  const dirFvgs = [...dirStructure.fvgs]
     .reverse()
     .filter(
       (f) =>
@@ -666,11 +709,11 @@ export function analyzeMarketSmc(
   const onEmaSide =
     direction === 'BUY' ? refPrice >= lastClosedEma20 : refPrice <= lastClosedEma20;
   const momentumOk =
-    regime.adx >= 22 && (Boolean(structure.rejectionConfirmed) || onEmaSide);
+    regime.adx >= 22 && (Boolean(dirStructure.rejectionConfirmed) || onEmaSide);
   if (momentumOk) {
     trendConfluence += 25;
     trendCompleted.push(
-      structure.rejectionConfirmed ? 'REJECTION_CONFIRMED' : 'EMA20_MOMENTUM',
+      dirStructure.rejectionConfirmed ? 'REJECTION_CONFIRMED' : 'EMA20_MOMENTUM',
     );
   } else if (regime.adx >= 20) {
     trendConfluence += 10;
@@ -938,13 +981,15 @@ export function analyzeMarketSmc(
       setup: s,
       lastPrice,
       atr,
-      structure,
+      structure: dirStructure,
       session,
       htfBias,
       disciplineGate,
       macroAlignment,
       playbookMode,
       hasDisplacement: Boolean(matchingFvg?.hasDisplacement || matchingOb?.hasDisplacement),
+      opposingSweepTrap,
+      extremePdTrap,
     });
 
   const baseIntel = {
@@ -1162,21 +1207,24 @@ export function analyzeMarketSmc(
   const institutionalTrigger =
     sweepAlignedNow ||
     asianSweepAlignedNow ||
-    (Boolean(matchingFvg?.hasDisplacement) && Boolean(structure.rejectionConfirmed));
+    (Boolean(matchingFvg?.hasDisplacement) && Boolean(dirStructure.rejectionConfirmed));
 
   let verdict: SignalVerdict = 'WAIT';
   const entryZoneConfirmed =
     playbookMode === 'TREND_CONTINUATION'
       ? (fvgNearOrRetested || obIsNearby) &&
         htfMatches &&
-        Boolean(structure.rejectionConfirmed)
+        Boolean(dirStructure.rejectionConfirmed)
       : baseConfluence >= 100
         ? fvgNearOrRetested
         : fvgNearOrRetested && institutionalTrigger;
+  const blockedByTrap =
+    opposingSweepTrap || (extremePdTrap && baseConfluence < 100);
   if (
     setup &&
     !setupIsInvalidated &&
     !setupIsMissed &&
+    !blockedByTrap &&
     disciplineGate.approved &&
     baseConfluence >= 75 &&
     setup.riskReward >= 1.5 &&
@@ -1361,42 +1409,50 @@ export function analyzeMarketSmc(
   const blockedByGate =
     baseConfluence >= 75 && entryZoneConfirmed && !disciplineGate.approved;
 
-  const waitHeadlineAr = hasDoubleTop
-    ? 'قمة مزدوجة؟ انتظر تأكيد الكسر'
-    : hasDoubleBottom
-      ? 'قاع مزدوج؟ انتظر تأكيد الاختراق'
-      : blockedByGate
-        ? 'انتظر: بوابة الانضباط لم تعتمد الدخول'
-        : 'انتظر اكتمال التأكيدات قبل الدخول';
+  const waitHeadlineAr = opposingSweepTrap
+    ? 'فخ سيولة معاكس — تجنّب الدخول الآن'
+    : hasDoubleTop
+      ? 'قمة مزدوجة؟ انتظر تأكيد الكسر'
+      : hasDoubleBottom
+        ? 'قاع مزدوج؟ انتظر تأكيد الاختراق'
+        : blockedByGate
+          ? 'انتظر: بوابة الانضباط لم تعتمد الدخول'
+          : 'انتظر اكتمال التأكيدات قبل الدخول';
 
-  const waitHighlightAr = hasDoubleTop
-    ? 'انتظر تأكيد الكسر'
-    : hasDoubleBottom
-      ? 'انتظر تأكيد الاختراق'
-      : blockedByGate
-        ? 'بوابة الانضباط لم تعتمد الدخول'
-        : 'قبل الدخول';
+  const waitHighlightAr = opposingSweepTrap
+    ? 'فخ سيولة معاكس'
+    : hasDoubleTop
+      ? 'انتظر تأكيد الكسر'
+      : hasDoubleBottom
+        ? 'انتظر تأكيد الاختراق'
+        : blockedByGate
+          ? 'بوابة الانضباط لم تعتمد الدخول'
+          : 'قبل الدخول';
 
-  const waitHeadlineEn = hasDoubleTop
-    ? 'Double top forming? Wait for breakdown'
-    : hasDoubleBottom
-      ? 'Double bottom forming? Wait for confirmation'
-      : blockedByGate
-        ? 'Wait: Discipline Gate blocked entry'
-        : 'Wait for SMC confirmation before entry';
+  const waitHeadlineEn = opposingSweepTrap
+    ? 'Opposing liquidity sweep trap — Stand aside'
+    : hasDoubleTop
+      ? 'Double top forming? Wait for breakdown'
+      : hasDoubleBottom
+        ? 'Double bottom forming? Wait for confirmation'
+        : blockedByGate
+          ? 'Wait: Discipline Gate blocked entry'
+          : 'Wait for SMC confirmation before entry';
 
-  const waitHighlightEn = hasDoubleTop
-    ? 'Wait for breakdown'
-    : hasDoubleBottom
-      ? 'Wait for confirmation'
-      : blockedByGate
-        ? 'Discipline Gate blocked entry'
-        : 'before entry';
+  const waitHighlightEn = opposingSweepTrap
+    ? 'Stand aside'
+    : hasDoubleTop
+      ? 'Wait for breakdown'
+      : hasDoubleBottom
+        ? 'Wait for confirmation'
+        : blockedByGate
+          ? 'Discipline Gate blocked entry'
+          : 'before entry';
 
   return {
     lastPrice,
     lastCandleTime,
-    structure,
+    structure: dirStructure,
     verdict: 'WAIT',
     confidence: Math.max(25, confluence),
     setup,
@@ -1406,18 +1462,26 @@ export function analyzeMarketSmc(
     headlineHighlightAr: waitHighlightAr,
     headlineEn: waitHeadlineEn,
     headlineHighlightEn: waitHighlightEn,
-    actionTitleAr: 'انتظر · لا تدخل الآن (WAIT)',
-    actionTitleEn: 'WAIT · NO ENTRY YET',
-    instructionAr: blockedByGate && disciplineGate.blockedReasonAr
-      ? `تم حجب الدخول لحماية الحساب: ${disciplineGate.blockedReasonAr}.`
-      : missingAr
-        ? `لا تتسرع في الدخول. بانتظار اكتمال: ${missingAr}.`
-        : `العائد للمخاطرة أو موقع السعر الحالي غير مناسب للدخول. انتظر إعادة اختبار FVG.`,
-    instructionEn: blockedByGate && disciplineGate.blockedReasonEn
-      ? `Entry blocked to protect capital: ${disciplineGate.blockedReasonEn}.`
-      : missingChecks.length > 0
-        ? `Stay patient. Waiting for: ${missingChecks.join(' + ')}.`
-        : `Price location or R:R is not optimal yet. Wait for clean FVG retest.`,
+    actionTitleAr: opposingSweepTrap
+      ? 'انتظار · فخ سيولة (WAIT)'
+      : 'انتظر · لا تدخل الآن (WAIT)',
+    actionTitleEn: opposingSweepTrap
+      ? 'WAIT · SWEEP TRAP'
+      : 'WAIT · NO ENTRY YET',
+    instructionAr: opposingSweepTrap
+      ? 'تم رصد سحب سيولة معاكس خلال آخر 5 شموع — تجنّب الدخول في فخ السيولة الآن.'
+      : blockedByGate && disciplineGate.blockedReasonAr
+        ? `تم حجب الدخول لحماية الحساب: ${disciplineGate.blockedReasonAr}.`
+        : missingAr
+          ? `لا تتسرع في الدخول. بانتظار اكتمال: ${missingAr}.`
+          : `العائد للمخاطرة أو موقع السعر الحالي غير مناسب للدخول. انتظر إعادة اختبار FVG.`,
+    instructionEn: opposingSweepTrap
+      ? 'Fresh opposing liquidity sweep detected within last 5 bars — stand aside to avoid a stop-hunt trap.'
+      : blockedByGate && disciplineGate.blockedReasonEn
+        ? `Entry blocked to protect capital: ${disciplineGate.blockedReasonEn}.`
+        : missingChecks.length > 0
+          ? `Stay patient. Waiting for: ${missingChecks.join(' + ')}.`
+          : `Price location or R:R is not optimal yet. Wait for clean FVG retest.`,
     invalidationAr: setup
       ? `مراقبة مستوى وقف الخسارة المقترح: ${fmt(setup.stopLoss)}`
       : 'لا توجد صفقة نشطة حالياً — رأس مالك في أمان.',

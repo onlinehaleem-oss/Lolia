@@ -25,7 +25,8 @@ import { BRAND, type Lang } from '@/config/brand';
 import { AI_MODEL_CATALOG, findModelOption, type AiProviderId } from '@/lib/ai/providers';
 import { computeTradeRMultiple } from '@/lib/journal/analytics';
 import type { StrategyModule } from '@/lib/knowledge/types';
-import type { SymbolId } from '@/lib/market/types';
+import type { MacroIntelResponse } from '@/lib/market/macroIntel';
+import type { SymbolId, Timeframe } from '@/lib/market/types';
 import type { ActivePosition, SignalVerdict, SmcAnalysisResult } from '@/lib/smc/types';
 import { calculatePositionSize } from '@/lib/strategy/positionSizer';
 import {
@@ -45,9 +46,29 @@ interface AiTestResult {
   errorDetail: string | null;
 }
 
+interface ConsensusResult {
+  ok: boolean;
+  agreement: 'AGREED' | 'SPLIT' | 'SINGLE';
+  recommendedVerdict: 'ENTER_BUY' | 'ENTER_SELL' | 'WAIT';
+  votes: Array<{
+    provider: 'groq' | 'nvidia';
+    model: string;
+    verdict: 'ENTER_BUY' | 'ENTER_SELL' | 'WAIT';
+    confidence: number;
+    latencyMs: number;
+    summaryAr: string;
+    summaryEn: string;
+    devilAdvocateAr: string;
+    devilAdvocateEn: string;
+  }>;
+  error?: string;
+}
+
 interface DecisionRailProps {
   lang: Lang;
   symbol: SymbolId;
+  timeframe?: Timeframe;
+  macroIntel?: MacroIntelResponse | null;
   analysis: SmcAnalysisResult;
   aiSource: string;
   aiProvider: AiProviderId;
@@ -131,6 +152,8 @@ function verdictStyle(verdict: SignalVerdict) {
 export function DecisionRail({
   lang,
   symbol,
+  timeframe = '15m',
+  macroIntel = null,
   analysis,
   aiSource,
   aiProvider,
@@ -159,6 +182,61 @@ export function DecisionRail({
   const [tab, setTab] = useState<RailTab>('setup');
   const [testingApi, setTestingApi] = useState(false);
   const [testResult, setTestResult] = useState<AiTestResult | null>(null);
+  const [consensusLoading, setConsensusLoading] = useState(false);
+  const [consensusResult, setConsensusResult] = useState<ConsensusResult | null>(null);
+  const [consensusError, setConsensusError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConsensusResult(null);
+    setConsensusError(null);
+  }, [symbol, timeframe]);
+
+  const handleRunConsensus = async () => {
+    setConsensusLoading(true);
+    setConsensusError(null);
+    try {
+      const res = await fetch('/api/ai/consensus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol,
+          timeframe,
+          lang,
+          analysis: {
+            verdict: analysis.verdict,
+            confidence: analysis.confidence,
+            lastPrice: analysis.lastPrice,
+            playbookMode: analysis.playbookMode,
+            setup: analysis.setup,
+            regime: analysis.regime,
+            session: analysis.session,
+            htfBias: analysis.htfBias,
+            signalQuality: analysis.signalQuality,
+            macroAlignment: analysis.macroAlignment,
+            disciplineGate: analysis.disciplineGate,
+            liquiditySweep: analysis.structure.liquiditySweep ?? null,
+            rejectionConfirmed: Boolean(analysis.structure.rejectionConfirmed),
+            vwap: analysis.structure.vwap ?? null,
+            rvol: analysis.structure.rvol ?? null,
+            premiumDiscount: analysis.structure.premiumDiscount,
+          },
+          macroIntel,
+        }),
+      });
+      const data = (await res.json()) as ConsensusResult;
+      if (!res.ok || !data.ok) {
+        setConsensusError(
+          data.error ?? (isAr ? 'تعذر تشغيل التحكيم المزدوج' : 'Consensus call failed'),
+        );
+        return;
+      }
+      setConsensusResult(data);
+    } catch {
+      setConsensusError(isAr ? 'خطأ في الاتصال بالخادم' : 'Network error');
+    } finally {
+      setConsensusLoading(false);
+    }
+  };
   const [accountEquity, setAccountEquity] = useState<number>(1000);
   const [riskPercent, setRiskPercent] = useState<number>(1);
   const [showCustomEntry, setShowCustomEntry] = useState(false);
@@ -1179,6 +1257,128 @@ export function DecisionRail({
               {aiModelNote && !testResult && (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2 text-[10px] text-amber-200 leading-relaxed">
                   {aiModelNote}
+                </div>
+              )}
+            </div>
+
+            {/* Structured Bull / Bear / Key Risk AI Thesis */}
+            {analysis.aiThesis &&
+              (analysis.aiThesis.bullCaseAr ||
+                analysis.aiThesis.bearCaseAr ||
+                analysis.aiThesis.keyRiskAr ||
+                analysis.aiThesis.hallucinationGuarded) && (
+                <div className="rounded-xl border border-[#24242d] bg-[#0a0a0e] p-3 space-y-2 text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-bold text-[#F5B82E]">
+                      {isAr ? 'رؤية الذكاء المؤسسية (صعود / هبوط / مخاطرة)' : 'AI Thesis (Bull / Bear / Risk)'}
+                    </span>
+                    {analysis.aiThesis.hallucinationGuarded && (
+                      <span className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[9px] font-bold text-emerald-300">
+                        {isAr ? 'محمي ضد هلوسة الأسعار' : 'PRICE GUARDED'}
+                      </span>
+                    )}
+                  </div>
+                  {(isAr ? analysis.aiThesis.bullCaseAr : analysis.aiThesis.bullCaseEn) && (
+                    <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-2.5 py-1.5 text-emerald-200">
+                      <span className="font-bold">{isAr ? 'السيناريو الصاعد: ' : 'Bull Case: '}</span>
+                      {isAr ? analysis.aiThesis.bullCaseAr : analysis.aiThesis.bullCaseEn}
+                    </div>
+                  )}
+                  {(isAr ? analysis.aiThesis.bearCaseAr : analysis.aiThesis.bearCaseEn) && (
+                    <div className="rounded-lg border border-red-500/20 bg-red-500/5 px-2.5 py-1.5 text-red-200">
+                      <span className="font-bold">{isAr ? 'السيناريو الهابط: ' : 'Bear Case: '}</span>
+                      {isAr ? analysis.aiThesis.bearCaseAr : analysis.aiThesis.bearCaseEn}
+                    </div>
+                  )}
+                  {(isAr ? analysis.aiThesis.keyRiskAr : analysis.aiThesis.keyRiskEn) && (
+                    <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-amber-200">
+                      <span className="font-bold">{isAr ? 'الخطر الرئيسي: ' : 'Key Risk: '}</span>
+                      {isAr ? analysis.aiThesis.keyRiskAr : analysis.aiThesis.keyRiskEn}
+                    </div>
+                  )}
+                </div>
+              )}
+
+            {/* 2-Model AI Consensus Committee */}
+            <div className="rounded-xl border border-[#2c2c38] bg-[#0c0c11] p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-bold text-white">
+                  {isAr ? 'لجنة الإجماع المزدوج (2 AI)' : '2-Model Consensus Committee'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleRunConsensus()}
+                  disabled={consensusLoading}
+                  className="rounded-lg border border-[#F5B82E]/50 bg-[#F5B82E]/15 px-2.5 py-1 text-[10px] font-extrabold text-[#F5B82E] transition hover:bg-[#F5B82E] hover:text-[#060606] disabled:opacity-50 cursor-pointer"
+                >
+                  {consensusLoading
+                    ? isAr
+                      ? 'جارٍ التحكيم...'
+                      : 'Polling 2 AIs...'
+                    : isAr
+                      ? 'تحكيم مزدوج (2 AI)'
+                      : 'Run 2-AI Vote'}
+                </button>
+              </div>
+              {consensusError && (
+                <p className="text-[10px] text-red-300">{consensusError}</p>
+              )}
+              {consensusResult && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-extrabold ${
+                        consensusResult.agreement === 'AGREED'
+                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                          : consensusResult.agreement === 'SPLIT'
+                            ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                            : 'border-sky-400/40 bg-sky-500/10 text-sky-300'
+                      }`}
+                    >
+                      {consensusResult.agreement === 'AGREED'
+                        ? isAr ? 'اتفاق 2/2 · AGREED' : 'AGREED 2/2'
+                        : consensusResult.agreement === 'SPLIT'
+                          ? isAr ? 'انقسام 1/2 · SPLIT (حذر)' : 'SPLIT 1/2 · CAUTION'
+                          : isAr ? 'تصويت نموذج واحد' : 'SINGLE VOTE'}
+                    </span>
+                    <span className="font-bold text-white">
+                      {consensusResult.recommendedVerdict}
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {consensusResult.votes.map((v) => (
+                      <div
+                        key={v.provider}
+                        className="rounded-lg border border-[#1f1f26] bg-[#08080b] p-2 text-[10px]"
+                      >
+                        <div className="flex items-center justify-between font-mono font-bold" dir="ltr">
+                          <span className="text-[#F5B82E]">
+                            {v.provider.toUpperCase()} 120B
+                          </span>
+                          <span
+                            className={
+                              v.verdict === 'ENTER_BUY'
+                                ? 'text-emerald-300'
+                                : v.verdict === 'ENTER_SELL'
+                                  ? 'text-red-300'
+                                  : 'text-amber-300'
+                            }
+                          >
+                            {v.verdict} · {v.confidence}% · {v.latencyMs}ms
+                          </span>
+                        </div>
+                        <p className="mt-1 leading-relaxed text-[#e4e4e7]">
+                          {isAr ? v.summaryAr : v.summaryEn}
+                        </p>
+                        <p className="mt-1 text-amber-200/90">
+                          <span className="font-bold">
+                            {isAr ? 'محامي الشيطان: ' : 'Devil\'s Advocate: '}
+                          </span>
+                          {isAr ? v.devilAdvocateAr : v.devilAdvocateEn}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

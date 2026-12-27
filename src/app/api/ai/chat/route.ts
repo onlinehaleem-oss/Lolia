@@ -147,9 +147,20 @@ export async function POST(request: Request) {
     ...BUILTIN_STRATEGIES,
     ...(customStrategies ?? []),
   ];
+  const rawRegime = String(
+    (marketContext as { regime?: { regime?: string } } | undefined)?.regime
+      ?.regime ?? 'RANGING',
+  );
+  const safeRegime =
+    rawRegime === 'TRENDING_BULL' ||
+    rawRegime === 'TRENDING_BEAR' ||
+    rawRegime === 'VOLATILITY_SHOCK'
+      ? rawRegime
+      : 'RANGING';
+
   const activeStrategies = selectActiveStrategies(allModules, {
     symbol,
-    regime: 'RANGING',
+    regime: safeRegime,
     maxCount: 8,
   });
 

@@ -536,6 +536,7 @@ export function BacktestStudioDrawer({
                 { key: 'requireFvg', ar: 'فجوة FVG', en: 'FVG Confluence' },
                 { key: 'requirePremiumDiscount', ar: 'خصم/علاوة P/D', en: 'Prem / Discount' },
                 { key: 'breakevenAtTp1', ar: 'تأمين TP1 (BE)', en: 'TP1 Breakeven' },
+                { key: 'requireActionableVerdict', ar: 'إشارات ENTER فقط', en: 'ENTER Only (Sniper)' },
               ] as const
             ).map((f) => {
               const active = Boolean(config[f.key]);
