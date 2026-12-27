@@ -125,6 +125,19 @@ export function OpportunityRadarBar({
                       ? 'SELL'
                       : `${c.gateScore}/${c.gateMax}`}
                 </span>
+                {c.grade && c.grade !== 'WAIT' && (
+                  <span
+                    className={`rounded px-1 py-px text-[8px] font-extrabold leading-none ${
+                      c.grade === 'A+'
+                        ? 'bg-[#F5B82E] text-[#060606]'
+                        : c.grade === 'A'
+                          ? 'bg-emerald-400 text-[#060606]'
+                          : 'bg-white/10 text-[#d4d4d8]'
+                    }`}
+                  >
+                    {c.grade}
+                  </span>
+                )}
               </button>
             );
           })

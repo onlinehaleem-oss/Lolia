@@ -91,6 +91,7 @@ const persistedLayerPrefs = {
   showAsianBySymbol: { XAUUSD: true, BTCUSDT: false } as Record<SymbolId, boolean>,
   showVol: true,
   showKeyLevels: true,
+  showVwap: true,
 };
 
 export interface InteractiveChartHandle {
@@ -232,6 +233,7 @@ export const InteractiveChart = forwardRef<
   const volumeSeriesRef = useRef<ISeriesApi<'Histogram', Time> | null>(null);
   const ema20Ref = useRef<ISeriesApi<'Line', Time> | null>(null);
   const ema50Ref = useRef<ISeriesApi<'Line', Time> | null>(null);
+  const vwapRef = useRef<ISeriesApi<'Line', Time> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const primitiveRef = useRef<SmcOverlayPrimitive | null>(null);
   const priceLinesRef = useRef<IPriceLine[]>([]);
@@ -284,6 +286,7 @@ export const InteractiveChart = forwardRef<
   );
   const [showVol, setShowVol] = useState(() => persistedLayerPrefs.showVol);
   const [showKeyLevels, setShowKeyLevels] = useState(() => persistedLayerPrefs.showKeyLevels);
+  const [showVwap, setShowVwap] = useState(() => persistedLayerPrefs.showVwap);
   const [chartTheme, setChartTheme] = useState<ChartThemeId>('gold');
   const chartThemeRef = useRef<ChartThemeId>('gold');
   chartThemeRef.current = chartTheme;
@@ -322,7 +325,8 @@ export const InteractiveChart = forwardRef<
     persistedLayerPrefs.showAsianBySymbol[symbol] = showAsian;
     persistedLayerPrefs.showVol = showVol;
     persistedLayerPrefs.showKeyLevels = showKeyLevels;
-  }, [showTrend, showMarkers, showFvg, showLevels, showEma, showAsian, showVol, showKeyLevels, symbol]);
+    persistedLayerPrefs.showVwap = showVwap;
+  }, [showTrend, showMarkers, showFvg, showLevels, showEma, showAsian, showVol, showKeyLevels, showVwap, symbol]);
 
   useEffect(() => {
     chartStyleRef.current = chartStyle;
@@ -636,6 +640,15 @@ export const InteractiveChart = forwardRef<
       crosshairMarkerVisible: false,
     });
 
+    const vwapSeries = chart.addSeries(LineSeries, {
+      color: 'rgba(34, 211, 238, 0.78)',
+      lineWidth: 1,
+      lineStyle: LineStyle.Dashed,
+      priceLineVisible: false,
+      lastValueVisible: false,
+      crosshairMarkerVisible: false,
+    });
+
     const markersPlugin = createSeriesMarkers(candleSeries, []);
     const overlayPrimitive = new SmcOverlayPrimitive();
     candleSeries.attachPrimitive(overlayPrimitive);
@@ -699,6 +712,7 @@ export const InteractiveChart = forwardRef<
     volumeSeriesRef.current = volumeSeries;
     ema20Ref.current = ema20Series;
     ema50Ref.current = ema50Series;
+    vwapRef.current = vwapSeries;
     markersRef.current = markersPlugin;
     primitiveRef.current = overlayPrimitive;
 
@@ -714,6 +728,7 @@ export const InteractiveChart = forwardRef<
       volumeSeriesRef.current = null;
       ema20Ref.current = null;
       ema50Ref.current = null;
+      vwapRef.current = null;
       markersRef.current = null;
       primitiveRef.current = null;
       priceLinesRef.current = [];
@@ -728,8 +743,10 @@ export const InteractiveChart = forwardRef<
   }, []);
 
   // Keep candleSeries ALWAYS visible so overlays, price lines, crosshair & click-to-draw work in Area mode too
+  // Also preserve the user's selected candle palette when switching Area -> Candles/HA
   useEffect(() => {
     const isArea = chartStyle === 'area';
+    const pal = CHART_THEMES[chartThemeRef.current];
     candleSeriesRef.current?.applyOptions(
       isArea
         ? {
@@ -745,10 +762,10 @@ export const InteractiveChart = forwardRef<
           }
         : {
             visible: true,
-            upColor: '#F5B82E',
-            downColor: '#E4E4E7',
-            wickUpColor: '#F5B82E',
-            wickDownColor: '#E4E4E7',
+            upColor: pal.upColor,
+            downColor: pal.downColor,
+            wickUpColor: pal.upColor,
+            wickDownColor: pal.downColor,
             borderVisible: false,
             priceLineVisible: true,
             lastValueVisible: true,
@@ -757,6 +774,9 @@ export const InteractiveChart = forwardRef<
     );
     areaSeriesRef.current?.applyOptions({
       visible: isArea,
+      lineColor: pal.areaLine,
+      topColor: pal.areaTop,
+      bottomColor: pal.areaBottom,
       priceLineVisible: isArea,
       lastValueVisible: isArea,
       priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
@@ -764,7 +784,7 @@ export const InteractiveChart = forwardRef<
     volumeSeriesRef.current?.applyOptions({
       visible: showVol,
     });
-  }, [chartStyle, showVol, symbol]);
+  }, [chartStyle, showVol, symbol, chartTheme]);
 
   // Populate initial/switched dataset cleanly keyed by explicit datasetId
   useEffect(() => {
@@ -798,6 +818,7 @@ export const InteractiveChart = forwardRef<
       volumeSeries.setData([]);
       ema20Ref.current?.setData([]);
       ema50Ref.current?.setData([]);
+      vwapRef.current?.setData([]);
       markersRef.current?.setMarkers([]);
       for (const line of priceLinesRef.current) {
         try {
@@ -913,16 +934,18 @@ export const InteractiveChart = forwardRef<
     }
   }, [cleanCandles, candles.length, datasetId, symbol, timeframe, chartMode, replaySource, chartStyle, isReplay]);
 
-  // Update EMA 20 / 50 overlays (incremental update on live ticks, full setData on reset)
+  // Update EMA 20 / 50 & Session VWAP overlays (incremental update on live ticks, full setData on reset)
   useEffect(() => {
     const e20 = ema20Ref.current;
     const e50 = ema50Ref.current;
+    const vw = vwapRef.current;
     if (!e20 || !e50) return;
 
-    const emaKey = `${datasetId}:${symbol}:${timeframe}:${chartMode}:${replaySource}:${showEma ? 1 : 0}`;
-    if (!showEma || candles.length === 0) {
+    const emaKey = `${datasetId}:${symbol}:${timeframe}:${chartMode}:${replaySource}:${showEma ? 1 : 0}:${showVwap ? 1 : 0}`;
+    if (candles.length === 0) {
       e20.setData([]);
       e50.setData([]);
+      vw?.setData([]);
       lastEmaDatasetKeyRef.current = emaKey;
       return;
     }
@@ -939,12 +962,14 @@ export const InteractiveChart = forwardRef<
         .map(([t, v]) => ({ time: t as UTCTimestamp, value: v }));
     };
 
-    const d20 = sortDedup(analysis.ema20);
-    const d50 = sortDedup(analysis.ema50);
+    const d20 = showEma ? sortDedup(analysis.ema20) : [];
+    const d50 = showEma ? sortDedup(analysis.ema50) : [];
+    const dVw = showVwap && analysis.vwapSeries ? sortDedup(analysis.vwapSeries) : [];
 
     if (emaKey !== lastEmaDatasetKeyRef.current || isReplay) {
       e20.setData(d20);
       e50.setData(d50);
+      vw?.setData(dVw);
       lastEmaDatasetKeyRef.current = emaKey;
       return;
     }
@@ -952,13 +977,16 @@ export const InteractiveChart = forwardRef<
     try {
       const last20 = d20[d20.length - 1];
       const last50 = d50[d50.length - 1];
-      if (last20) e20.update(last20);
-      if (last50) e50.update(last50);
+      const lastVw = dVw[dVw.length - 1];
+      if (showEma && last20) e20.update(last20);
+      if (showEma && last50) e50.update(last50);
+      if (showVwap && lastVw) vw?.update(lastVw);
     } catch {
       e20.setData(d20);
       e50.setData(d50);
+      vw?.setData(dVw);
     }
-  }, [analysis.ema20, analysis.ema50, showEma, datasetId, symbol, timeframe, chartMode, replaySource, isReplay, candles.length]);
+  }, [analysis.ema20, analysis.ema50, analysis.vwapSeries, showEma, showVwap, datasetId, symbol, timeframe, chartMode, replaySource, isReplay, candles.length]);
 
   // Update SMC markers ONLY when their signature changes (zero flicker)
   useEffect(() => {
@@ -976,12 +1004,14 @@ export const InteractiveChart = forwardRef<
 
     const breaks = analysis.structure.breaks.slice(-6);
     const dp = analysis.structure.doublePattern;
+    const sweep = analysis.structure.liquiditySweep ?? null;
     const brkIdx = showTrend ? analysis.structure.trendline?.breakIndex ?? null : null;
     const sig = JSON.stringify({
       id: datasetId,
       sym: symbol,
       b: breaks.map((x) => `${x.type}:${x.breakIndex}`),
       d: dp ? `${dp.type}:${dp.firstIndex}:${dp.secondIndex}` : null,
+      sw: sweep ? `${sweep.type}:${sweep.index}` : null,
       t: brkIdx,
     });
 
@@ -1031,6 +1061,16 @@ export const InteractiveChart = forwardRef<
         color: '#60a5fa',
         shape: 'arrowUp',
         text: 'BREAK',
+      });
+    }
+    if (sweep && candles[sweep.index]) {
+      const isBullSweep = sweep.type === 'BULLISH_SSL_SWEEP';
+      markers.push({
+        time: candles[sweep.index].time as UTCTimestamp,
+        position: isBullSweep ? 'belowBar' : 'aboveBar',
+        color: '#a855f7',
+        shape: isBullSweep ? 'arrowUp' : 'arrowDown',
+        text: isBullSweep ? 'SWEEP↑' : 'SWEEP↓',
       });
     }
     markers.sort((a, b) => Number(a.time) - Number(b.time));
@@ -1648,6 +1688,7 @@ export const InteractiveChart = forwardRef<
             { label: 'FVG', active: showFvg, toggle: () => setShowFvg((v) => !v), cls: 'border-sky-400/50 bg-sky-400/10 text-sky-300' },
             { label: 'TREND', active: showTrend, toggle: () => setShowTrend((v) => !v), cls: 'border-blue-400/50 bg-blue-400/10 text-blue-300' },
             { label: 'EMA', active: showEma, toggle: () => setShowEma((v) => !v), cls: 'border-amber-300/50 bg-amber-300/10 text-amber-200' },
+            { label: 'VWAP', active: showVwap, toggle: () => setShowVwap((v) => !v), cls: 'border-cyan-400/50 bg-cyan-400/10 text-cyan-300' },
             { label: 'ASIA', active: showAsian, toggle: () => setShowAsian((v) => !v), cls: 'border-violet-400/50 bg-violet-400/10 text-violet-300' },
             { label: 'PDH/EQ', active: showKeyLevels, toggle: () => setShowKeyLevels((v) => !v), cls: 'border-sky-300/50 bg-sky-300/10 text-sky-200' },
             { label: 'VOL', active: showVol, toggle: () => setShowVol((v) => !v), cls: 'border-zinc-400/50 bg-zinc-400/10 text-zinc-200' },

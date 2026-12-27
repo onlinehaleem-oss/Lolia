@@ -130,6 +130,26 @@ export interface RecapItem {
   labelEn: string;
 }
 
+export interface LiquiditySweepEvent {
+  type: 'BULLISH_SSL_SWEEP' | 'BEARISH_BSL_SWEEP';
+  index: number;
+  time: number;
+  sweptLevel: number;
+  source: 'SWING' | 'EQ_POOL' | 'PDL_PDH' | 'ASIAN';
+}
+
+export type SignalGrade = 'A+' | 'A' | 'B' | 'WAIT';
+
+export interface SignalQualitySummary {
+  grade: SignalGrade;
+  score: number;
+  reasonsAr: string[];
+  reasonsEn: string[];
+  entryDistanceUsd: number | null;
+  entryDistancePct: number | null;
+  proximityState: 'AT_ZONE' | 'APPROACHING' | 'FAR' | 'EXTENDED' | 'NONE';
+}
+
 export interface SmcStructure {
   atr: number;
   bias: 'BULLISH' | 'BEARISH' | 'RANGING';
@@ -144,6 +164,9 @@ export interface SmcStructure {
   pdh: number | null;
   pdl: number | null;
   rejectionConfirmed?: boolean;
+  liquiditySweep?: LiquiditySweepEvent | null;
+  rvol?: number | null;
+  vwap?: number | null;
 }
 
 export interface PositionMetrics {
@@ -196,4 +219,6 @@ export interface SmcAnalysisResult {
     noteAr: string;
     noteEn: string;
   } | null;
+  signalQuality?: SignalQualitySummary;
+  vwapSeries?: EmaPoint[];
 }

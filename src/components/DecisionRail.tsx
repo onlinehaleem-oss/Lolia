@@ -372,10 +372,40 @@ export function DecisionRail({
           </div>
         </div>
 
-        {/* Active Strategy Pill */}
-        <div className="mt-2.5 inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#F5B82E]/90">
-          <Sparkles className="h-3 w-3" />
-          <span>{isAr ? analysis.activeStrategyAr : analysis.activeStrategyEn}</span>
+        {/* Active Strategy Pill + Grade Badge + Playbook Tag */}
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+          {analysis.signalQuality && (
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
+                analysis.signalQuality.grade === 'A+'
+                  ? 'border-[#F5B82E] bg-[#F5B82E]/20 text-[#F5B82E] shadow-[0_0_12px_rgba(245,184,46,0.28)]'
+                  : analysis.signalQuality.grade === 'A'
+                    ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-300'
+                    : analysis.signalQuality.grade === 'B'
+                      ? 'border-sky-400/50 bg-sky-500/15 text-sky-300'
+                      : 'border-[#2c2c34] bg-[#141418] text-[#a1a1aa]'
+              }`}
+            >
+              {analysis.signalQuality.grade === 'A+'
+                ? isAr ? 'A+ قناص' : 'A+ SNIPER'
+                : analysis.signalQuality.grade === 'A'
+                  ? isAr ? 'A قوي' : 'A STRONG'
+                  : analysis.signalQuality.grade === 'B'
+                    ? isAr ? 'B قيد التشكّل' : 'B BUILDING'
+                    : 'WAIT'}
+            </span>
+          )}
+          {analysis.playbookMode && (
+            <span className="rounded-md border border-[#26262e] bg-[#101014] px-1.5 py-0.5 text-[10px] font-semibold text-[#d4d4d8]">
+              {analysis.playbookMode === 'TREND_CONTINUATION'
+                ? isAr ? 'استمرار اتجاه' : 'Trend Cont.'
+                : isAr ? 'انعكاس SMC' : 'SMC Reversal'}
+            </span>
+          )}
+          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#F5B82E]/90">
+            <Sparkles className="h-3 w-3" />
+            <span>{isAr ? analysis.activeStrategyAr : analysis.activeStrategyEn}</span>
+          </span>
         </div>
 
         <h2 className="mt-1 text-lg font-extrabold leading-snug text-white">
@@ -385,6 +415,29 @@ export function DecisionRail({
         <p className="mt-1.5 text-[13px] leading-relaxed text-[#e4e4e7]">
           {isAr ? analysis.instructionAr : analysis.instructionEn}
         </p>
+
+        {/* Compact Signal Proof ("لماذا هذه الإشارة؟") */}
+        {analysis.signalQuality && analysis.signalQuality.reasonsAr.length > 0 && (
+          <div className="mt-2.5 rounded-xl border border-[#1f1f26] bg-[#0a0a0d] px-2.5 py-2">
+            <div className="mb-1 flex items-center justify-between text-[10px] font-bold text-[#a1a1aa]">
+              <span>{isAr ? 'لماذا هذه الإشارة؟' : 'Signal Proof'}</span>
+              <span className="font-mono text-[#F5B82E]" dir="ltr">
+                {analysis.signalQuality.score}/100
+              </span>
+            </div>
+            <ul className="space-y-0.5 text-[11px] text-[#e4e4e7]">
+              {(isAr
+                ? analysis.signalQuality.reasonsAr
+                : analysis.signalQuality.reasonsEn
+              ).map((r, i) => (
+                <li key={i} className="flex items-start gap-1.5">
+                  <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
+                  <span>{r}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
         {/* 3-Second Quick Summary Strip */}
         <div className="mt-3 grid grid-cols-3 gap-1.5 text-center">
@@ -425,7 +478,18 @@ export function DecisionRail({
                         ? isAr ? 'قاع مزدوج' : 'Double Btm'
                         : analysis.missingChecks[0] === 'DOUBLE_TOP'
                           ? isAr ? 'قمة مزدوجة' : 'Double Top'
-                          : isAr ? 'البوابة' : 'Gate'}
+                          : analysis.missingChecks[0] === 'HTF_BIAS'
+                            ? isAr ? 'اتجاه HTF' : 'HTF Bias'
+                            : analysis.missingChecks[0] === 'BOS_TREND'
+                              ? isAr ? 'كسر BOS' : 'BOS Break'
+                              : analysis.missingChecks[0] === 'ZONE_RETEST' ||
+                                  analysis.missingChecks[0] === 'FVG_OR_OB'
+                                ? isAr ? 'اختبار FVG/OB' : 'Zone Retest'
+                                : analysis.missingChecks[0] === 'REJECTION_TRIGGER'
+                                  ? isAr ? 'شمعة رفض' : 'Rejection'
+                                  : analysis.missingChecks[0] === 'ADX_TREND'
+                                    ? isAr ? 'زخم ADX' : 'ADX Trend'
+                                    : isAr ? 'البوابة' : 'Gate'}
             </div>
           </div>
           <div className="rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-2 py-1.5">
@@ -594,7 +658,39 @@ export function DecisionRail({
                 {(activePosition ||
                   (analysis.setup.status !== 'MISSED_RAN_AWAY' &&
                     analysis.setup.status !== 'INVALIDATED')) && (
-                  <div className="mt-2.5">
+                  <div className="mt-2.5 space-y-2">
+                    {!activePosition &&
+                      analysis.signalQuality &&
+                      analysis.signalQuality.entryDistanceUsd !== null && (
+                        <div className="flex items-center justify-between rounded-lg border border-[#1f1f26] bg-[#0a0a0d] px-2.5 py-1.5 text-[11px]">
+                          <span className="font-semibold text-[#a1a1aa]">
+                            {isAr ? 'القرب من الدخول' : 'Entry Proximity'}
+                          </span>
+                          <span
+                            className={`font-mono text-[10px] font-bold tabular-nums ${
+                              analysis.signalQuality.proximityState === 'AT_ZONE'
+                                ? 'text-emerald-300'
+                                : analysis.signalQuality.proximityState === 'APPROACHING'
+                                  ? 'text-[#F5B82E]'
+                                  : analysis.signalQuality.proximityState === 'EXTENDED'
+                                    ? 'text-red-300'
+                                    : 'text-[#d4d4d8]'
+                            }`}
+                          >
+                            {analysis.signalQuality.proximityState === 'AT_ZONE'
+                              ? isAr
+                                ? 'في منطقة الدخول الآن'
+                                : 'AT ENTRY ZONE'
+                              : analysis.signalQuality.proximityState === 'EXTENDED'
+                                ? isAr
+                                  ? 'ممتد — لا تطارد'
+                                  : 'EXTENDED — SKIP'
+                                : isAr
+                                  ? `يبعد $${fmt(analysis.signalQuality.entryDistanceUsd)} (${analysis.signalQuality.entryDistancePct}%)`
+                                  : `$${fmt(analysis.signalQuality.entryDistanceUsd)} (${analysis.signalQuality.entryDistancePct}%) away`}
+                          </span>
+                        </div>
+                      )}
                     <VisualPriceLadder
                       lang={lang}
                       side={activePosition?.side ?? analysis.setup.side}

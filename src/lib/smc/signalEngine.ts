@@ -9,17 +9,21 @@ import {
 import { detectMarketRegime } from '@/lib/strategy/regimeDetector';
 import { analyzeTradingSession } from '@/lib/strategy/sessions';
 import type { HtfBiasSnapshot } from '@/lib/strategy/types';
-import { detectSmcStructure } from './detector';
+import { detectSmcStructure, computeSessionVwap } from './detector';
 import type {
   ActivePosition,
   PlaybookStep,
   PositionMetrics,
   RecapItem,
   SetupStatus,
+  SignalGrade,
+  SignalQualitySummary,
   SignalVerdict,
   SmcAnalysisResult,
+  SmcStructure,
   TradeSetup,
 } from './types';
+import type { DisciplineGateResult, SessionSnapshot } from '@/lib/strategy/types';
 
 function roundPrice(value: number): number {
   if (value >= 1000) return Number(value.toFixed(2));
@@ -117,6 +121,183 @@ export function computeMacroAlignment(params: {
   };
 }
 
+export function computeSignalQuality(params: {
+  verdict: SignalVerdict;
+  baseConfluence: number;
+  setup: TradeSetup | null;
+  lastPrice: number;
+  atr: number;
+  structure: SmcStructure;
+  session: SessionSnapshot;
+  htfBias: HtfBiasSnapshot | null;
+  disciplineGate: DisciplineGateResult;
+  macroAlignment: {
+    scoreDelta: number;
+    aligned: boolean;
+    noteAr: string;
+    noteEn: string;
+  } | null;
+  playbookMode: 'REVERSAL' | 'TREND_CONTINUATION';
+  hasDisplacement?: boolean;
+}): SignalQualitySummary {
+  const {
+    verdict,
+    baseConfluence,
+    setup,
+    lastPrice,
+    atr,
+    structure,
+    session,
+    htfBias,
+    disciplineGate,
+    macroAlignment,
+    hasDisplacement = false,
+  } = params;
+
+  const safeAtr = Math.max(atr, 0.0001);
+  const side = setup?.side ?? (verdict === 'ENTER_SELL' ? 'SELL' : 'BUY');
+  const isBuy = side === 'BUY';
+  const targetDir = isBuy ? 'BULLISH' : 'BEARISH';
+
+  const sweepAligned = Boolean(
+    structure.liquiditySweep &&
+      ((isBuy && structure.liquiditySweep.type === 'BULLISH_SSL_SWEEP') ||
+        (!isBuy && structure.liquiditySweep.type === 'BEARISH_BSL_SWEEP')),
+  );
+  const asianSweepAligned = Boolean(
+    (isBuy && session.asianSweep === 'SWEPT_LOW_BULLISH') ||
+      (!isBuy && session.asianSweep === 'SWEPT_HIGH_BEARISH'),
+  );
+  const vwapAligned = Boolean(
+    structure.vwap !== null &&
+      structure.vwap !== undefined &&
+      (isBuy ? lastPrice >= structure.vwap : lastPrice <= structure.vwap),
+  );
+  const htfAligned = Boolean(htfBias && htfBias.bias === targetDir);
+  const rvolStrong = Boolean(structure.rvol !== null && structure.rvol !== undefined && structure.rvol >= 1.3);
+
+  const rawScore =
+    baseConfluence +
+    (sweepAligned || asianSweepAligned ? 10 : 0) +
+    (hasDisplacement ? 6 : 0) +
+    (structure.rejectionConfirmed ? 8 : 0) +
+    (rvolStrong ? 5 : 0) +
+    (vwapAligned ? 4 : 0) +
+    (htfAligned ? 6 : 0) +
+    (macroAlignment?.scoreDelta ?? 0);
+  const score = Math.max(0, Math.min(100, Math.round(rawScore)));
+
+  const isEnter = verdict === 'ENTER_BUY' || verdict === 'ENTER_SELL';
+  let grade: SignalGrade = 'WAIT';
+  const eliteSniperConfirm =
+    (sweepAligned || asianSweepAligned) &&
+    (Boolean(structure.rejectionConfirmed) || hasDisplacement) &&
+    macroAlignment?.aligned !== false;
+  const fullReversalConfirm =
+    baseConfluence >= 100 &&
+    Boolean(hasDisplacement) &&
+    (Boolean(structure.rejectionConfirmed) || sweepAligned || asianSweepAligned || htfAligned) &&
+    macroAlignment?.aligned !== false;
+
+  if (
+    isEnter &&
+    disciplineGate.approved &&
+    score >= 94 &&
+    (eliteSniperConfirm || fullReversalConfirm)
+  ) {
+    grade = 'A+';
+  } else if (isEnter && disciplineGate.approved && score >= 75) {
+    grade = 'A';
+  } else if (
+    !isEnter &&
+    setup &&
+    setup.status === 'PENDING_PULLBACK' &&
+    baseConfluence >= 50
+  ) {
+    grade = 'B';
+  }
+
+  const reasonsAr: string[] = [];
+  const reasonsEn: string[] = [];
+
+  if (sweepAligned && structure.liquiditySweep) {
+    reasonsAr.push(`سحب سيولة ${structure.liquiditySweep.source === 'EQ_POOL' ? 'EQH/EQL' : structure.liquiditySweep.source === 'PDL_PDH' ? 'PDH/PDL' : 'قمة/قاع'} عند ${fmt(structure.liquiditySweep.sweptLevel)}`);
+    reasonsEn.push(`${structure.liquiditySweep.source} liquidity swept at ${fmt(structure.liquiditySweep.sweptLevel)}`);
+  } else if (asianSweepAligned) {
+    reasonsAr.push('سحب سيولة جلسة آسيا وإغلاق داخل النطاق');
+    reasonsEn.push('Asian session liquidity sweep confirmed');
+  }
+  if (hasDisplacement) {
+    reasonsAr.push('فجوة FVG اندفاعية بزخم مؤسسي (Displacement)');
+    reasonsEn.push('Institutional displacement FVG active');
+  }
+  if (structure.rejectionConfirmed) {
+    reasonsAr.push('شمعة رفض / ابتلاعية مغلقة تؤكد الاتجاه');
+    reasonsEn.push('Closed-bar rejection/engulfing trigger confirmed');
+  }
+  if (htfAligned && htfBias) {
+    reasonsAr.push(`توافق مع الفريم الأكبر ${htfBias.timeframe.toUpperCase()} (${htfBias.bias})`);
+    reasonsEn.push(`Aligned with HTF ${htfBias.timeframe.toUpperCase()} (${htfBias.bias})`);
+  }
+  if (rvolStrong && structure.rvol) {
+    reasonsAr.push(`حجم تداول نسبي مرتفع (RVOL ${structure.rvol}x)`);
+    reasonsEn.push(`Strong relative volume (RVOL ${structure.rvol}x)`);
+  }
+  if (vwapAligned && structure.vwap) {
+    reasonsAr.push(`السعر متوافق مع VWAP اليومي (${fmt(structure.vwap)})`);
+    reasonsEn.push(`Price aligned with Session VWAP (${fmt(structure.vwap)})`);
+  }
+  if (macroAlignment && macroAlignment.scoreDelta !== 0) {
+    reasonsAr.push(macroAlignment.noteAr);
+    reasonsEn.push(macroAlignment.noteEn);
+  }
+  if (!isEnter && !disciplineGate.approved && disciplineGate.blockedReasonAr) {
+    reasonsAr.unshift(disciplineGate.blockedReasonAr);
+    if (disciplineGate.blockedReasonEn) reasonsEn.unshift(disciplineGate.blockedReasonEn);
+  }
+  if (reasonsAr.length === 0) {
+    reasonsAr.push(
+      isEnter
+        ? `توافق هيكل SMC بنسبة ${baseConfluence}% واجتياز بوابة الانضباط`
+        : 'بانتظار سحب سيولة أو كسر هيكل طازج (≤ 18 شمعة)',
+    );
+    reasonsEn.push(
+      isEnter
+        ? `${baseConfluence}% SMC confluence & Discipline Gate approved`
+        : 'Awaiting liquidity sweep or fresh break (<= 18 bars)',
+    );
+  }
+
+  let entryDistanceUsd: number | null = null;
+  let entryDistancePct: number | null = null;
+  let proximityState: SignalQualitySummary['proximityState'] = 'NONE';
+  if (setup && Number.isFinite(lastPrice) && lastPrice > 0) {
+    entryDistanceUsd = roundPrice(Math.abs(lastPrice - setup.entry));
+    entryDistancePct = Number(
+      ((entryDistanceUsd / Math.max(setup.entry, 1)) * 100).toFixed(2),
+    );
+    if (setup.status === 'MISSED_RAN_AWAY') {
+      proximityState = 'EXTENDED';
+    } else if (entryDistanceUsd <= safeAtr * 0.35) {
+      proximityState = 'AT_ZONE';
+    } else if (entryDistanceUsd <= safeAtr * 1.25) {
+      proximityState = 'APPROACHING';
+    } else {
+      proximityState = 'FAR';
+    }
+  }
+
+  return {
+    grade,
+    score,
+    reasonsAr: reasonsAr.slice(0, 4),
+    reasonsEn: reasonsEn.slice(0, 4),
+    entryDistanceUsd,
+    entryDistancePct,
+    proximityState,
+  };
+}
+
 export function analyzeMarketSmc(
   candles: Candle[],
   activePosition?: ActivePosition | null,
@@ -138,11 +319,18 @@ export function analyzeMarketSmc(
   const session = analyzeTradingSession(candles);
   const ema20 = computeEmaSeries(candles, 20);
   const ema50 = computeEmaSeries(candles, 50);
+  const vwapData = computeSessionVwap(candles);
 
   const lastCandle = candles[candles.length - 1];
   const lastPrice = lastCandle ? lastCandle.close : 0;
   const lastCandleTime = lastCandle ? lastCandle.time : 0;
   const atr = structure.atr || 1;
+
+  const closedCandles = candles.length >= 9 ? candles.slice(0, -1) : candles;
+  const closedLen = closedCandles.length;
+  const lastClosedBar = closedCandles[closedCandles.length - 1];
+  const refPrice = lastClosedBar ? lastClosedBar.close : lastPrice;
+  const anchorBarTime = lastClosedBar ? lastClosedBar.time : lastCandleTime;
 
   const lastChoch = [...structure.breaks]
     .reverse()
@@ -153,6 +341,16 @@ export function analyzeMarketSmc(
     structure.trendline?.breakIndex !== null &&
     structure.trendline?.breakIndex !== undefined;
 
+  const freshChoch = Boolean(
+    lastChoch && closedLen - 1 - lastChoch.breakIndex <= 18,
+  );
+  const freshTrendBroken = Boolean(
+    trendBroken &&
+      structure.trendline?.breakIndex !== null &&
+      structure.trendline?.breakIndex !== undefined &&
+      closedLen - 1 - structure.trendline.breakIndex <= 18,
+  );
+
   const activeStrategy = selectActiveStrategyLabel({
     symbol,
     regime,
@@ -161,37 +359,42 @@ export function analyzeMarketSmc(
     hasFvg: Boolean(structure.activeFvg),
   });
 
-  // Determine preferred direction from Asian sweep, CHoCH, double pattern, or bias
+  // Determine preferred direction from double pattern, liquidity sweep, Asian sweep, fresh CHoCH, or bias
+  const sweepDir: 'BUY' | 'SELL' | null =
+    structure.liquiditySweep?.type === 'BULLISH_SSL_SWEEP'
+      ? 'BUY'
+      : structure.liquiditySweep?.type === 'BEARISH_BSL_SWEEP'
+        ? 'SELL'
+        : null;
+
   const direction: 'BUY' | 'SELL' =
     hasDoubleBottom && (!hasDoubleTop || lastChoch?.direction !== 'BEARISH')
       ? 'BUY'
       : hasDoubleTop && (!hasDoubleBottom || lastChoch?.direction !== 'BULLISH')
         ? 'SELL'
-        : session.asianSweep === 'SWEPT_LOW_BULLISH'
-          ? 'BUY'
-          : session.asianSweep === 'SWEPT_HIGH_BEARISH'
-            ? 'SELL'
-            : lastChoch?.direction === 'BEARISH'
+        : sweepDir
+          ? sweepDir
+          : session.asianSweep === 'SWEPT_LOW_BULLISH'
+            ? 'BUY'
+            : session.asianSweep === 'SWEPT_HIGH_BEARISH'
               ? 'SELL'
-              : lastChoch?.direction === 'BULLISH'
-                ? 'BUY'
-                : structure.bias === 'BEARISH'
-                  ? 'SELL'
-                  : 'BUY';
+              : lastChoch?.direction === 'BEARISH'
+                ? 'SELL'
+                : lastChoch?.direction === 'BULLISH'
+                  ? 'BUY'
+                  : structure.bias === 'BEARISH'
+                    ? 'SELL'
+                    : 'BUY';
 
-  const closedCandles = candles.length >= 9 ? candles.slice(0, -1) : candles;
-  const lastClosedBar = closedCandles[closedCandles.length - 1];
-  const refPrice = lastClosedBar ? lastClosedBar.close : lastPrice;
-  const anchorBarTime = lastClosedBar ? lastClosedBar.time : lastCandleTime;
-
+  const dirFvgs = [...structure.fvgs]
+    .reverse()
+    .filter(
+      (f) =>
+        !f.mitigated &&
+        f.type === (direction === 'BUY' ? 'BULLISH' : 'BEARISH'),
+    );
   const matchingFvg =
-    [...structure.fvgs]
-      .reverse()
-      .find(
-        (f) =>
-          !f.mitigated &&
-          f.type === (direction === 'BUY' ? 'BULLISH' : 'BEARISH'),
-      ) ?? null;
+    dirFvgs.find((f) => Boolean(f.hasDisplacement)) ?? dirFvgs[0] ?? null;
 
   const fvgMid = matchingFvg
     ? (matchingFvg.top + matchingFvg.bottom) / 2
@@ -243,13 +446,13 @@ export function analyzeMarketSmc(
         Math.abs(entry - structure.doublePattern.level) <= atr * 4
           ? structure.doublePattern.level
           : recentLow;
-      const rawSl = Math.min(patternLow - atr * 0.3, entry - atr * 0.8);
-      const risk = Math.max(atr * 0.8, Math.min(entry - rawSl, atr * 3.5));
+      const rawSl = Math.min(patternLow - atr * 0.3, entry - atr * 1.15);
+      const risk = Math.max(atr * 1.15, Math.min(entry - rawSl, atr * 3.5));
       const stopLoss = roundPrice(entry - risk);
-      const tp1 = roundPrice(entry + risk);
+      const tp1 = roundPrice(entry + risk * 1.2);
       const recentHigh = Math.max(...closedCandles.slice(-45).map((c) => c.high));
       const tp2 = roundPrice(
-        Math.min(entry + risk * 4.0, Math.max(recentHigh, entry + risk * 1.8)),
+        Math.min(entry + risk * 4.0, Math.max(recentHigh, entry + risk * 2.0)),
       );
       const riskReward = Number(((tp2 - entry) / risk).toFixed(1));
 
@@ -274,8 +477,8 @@ export function analyzeMarketSmc(
               : 'إغلاق هيكل السوق',
         stopRationaleEn: hasDoubleBottom ? 'BELOW BOTTOMS' : 'BELOW SWING LOW',
         stopRationaleAr: hasDoubleBottom ? 'تحت القاع المزدوج' : 'تحت آخر قاع',
-        tp1RationaleEn: '1 : 1',
-        tp1RationaleAr: '1 : 1 تأمين جزئي',
+        tp1RationaleEn: '1 : 1.2',
+        tp1RationaleAr: '1 : 1.2 تأمين جزئي',
         tp2RationaleEn: 'RECENT HIGH',
         tp2RationaleAr: 'القمة الهيكلية القريبة',
         anchorBarTime,
@@ -301,13 +504,13 @@ export function analyzeMarketSmc(
         Math.abs(structure.doublePattern.level - entry) <= atr * 4
           ? structure.doublePattern.level
           : recentHigh;
-      const rawSl = Math.max(patternHigh + atr * 0.3, entry + atr * 0.8);
-      const risk = Math.max(atr * 0.8, Math.min(rawSl - entry, atr * 3.5));
+      const rawSl = Math.max(patternHigh + atr * 0.3, entry + atr * 1.15);
+      const risk = Math.max(atr * 1.15, Math.min(rawSl - entry, atr * 3.5));
       const stopLoss = roundPrice(entry + risk);
-      const tp1 = roundPrice(entry - risk);
+      const tp1 = roundPrice(entry - risk * 1.2);
       const recentLow = Math.min(...closedCandles.slice(-45).map((c) => c.low));
       const tp2 = roundPrice(
-        Math.max(entry - risk * 4.0, Math.min(recentLow, entry - risk * 1.8)),
+        Math.max(entry - risk * 4.0, Math.min(recentLow, entry - risk * 2.0)),
       );
       const riskReward = Number(((entry - tp2) / risk).toFixed(1));
 
@@ -332,8 +535,8 @@ export function analyzeMarketSmc(
               : 'إغلاق هيكل السوق',
         stopRationaleEn: hasDoubleTop ? 'ABOVE TOPS' : 'ABOVE SWING HIGH',
         stopRationaleAr: hasDoubleTop ? 'فوق القمة المزدوجة' : 'فوق آخر قمة',
-        tp1RationaleEn: '1 : 1',
-        tp1RationaleAr: '1 : 1 تأمين جزئي',
+        tp1RationaleEn: '1 : 1.2',
+        tp1RationaleAr: '1 : 1.2 تأمين جزئي',
         tp2RationaleEn: 'RECENT LOW',
         tp2RationaleAr: 'القاع الهيكلي القريب',
         anchorBarTime,
@@ -350,12 +553,12 @@ export function analyzeMarketSmc(
     setupIsInvalidated = isBuy
       ? lastPrice <= setup.stopLoss
       : lastPrice >= setup.stopLoss;
-    const tp1Dist = Math.abs(setup.tp1 - setup.entry);
+    const riskDist = Math.abs(setup.entry - setup.stopLoss);
     const favorableMove = isBuy
       ? lastPrice - setup.entry
       : setup.entry - lastPrice;
     setupIsMissed =
-      !setupIsInvalidated && tp1Dist > 0 && favorableMove >= tp1Dist * 0.85;
+      !setupIsInvalidated && riskDist > 0 && favorableMove >= riskDist * 0.85;
     setup = {
       ...setup,
       status: setupIsInvalidated
@@ -389,14 +592,14 @@ export function analyzeMarketSmc(
     revMissing.push(direction === 'BUY' ? 'DOUBLE_BOTTOM' : 'DOUBLE_TOP');
   }
 
-  if (trendBroken) {
+  if (freshTrendBroken) {
     reversalConfluence += 25;
     revCompleted.push('TREND_BREAK');
   } else {
     revMissing.push('TREND_BREAK');
   }
 
-  if (lastChoch && lastChoch.direction === targetBias) {
+  if (freshChoch && lastChoch && lastChoch.direction === targetBias) {
     reversalConfluence += 25;
     revCompleted.push('CHoCH');
   } else {
@@ -477,7 +680,8 @@ export function analyzeMarketSmc(
   }
 
   const playbookMode: 'REVERSAL' | 'TREND_CONTINUATION' =
-    trendConfluence > reversalConfluence && !hasDoubleBottom && !hasDoubleTop
+    (trendConfluence >= 75 && trendConfluence > reversalConfluence) ||
+    (trendConfluence > reversalConfluence && !hasDoubleBottom && !hasDoubleTop)
       ? 'TREND_CONTINUATION'
       : 'REVERSAL';
 
@@ -724,6 +928,25 @@ export function analyzeMarketSmc(
     'pre-trade-discipline',
   ];
 
+  const makeQuality = (
+    v: SignalVerdict,
+    s: TradeSetup | null,
+  ): SignalQualitySummary =>
+    computeSignalQuality({
+      verdict: v,
+      baseConfluence,
+      setup: s,
+      lastPrice,
+      atr,
+      structure,
+      session,
+      htfBias,
+      disciplineGate,
+      macroAlignment,
+      playbookMode,
+      hasDisplacement: Boolean(matchingFvg?.hasDisplacement || matchingOb?.hasDisplacement),
+    });
+
   const baseIntel = {
     regime,
     session,
@@ -731,11 +954,13 @@ export function analyzeMarketSmc(
     disciplineGate,
     ema20,
     ema50,
+    vwapSeries: vwapData.series,
     activeStrategyAr: activeStrategy.ar,
     activeStrategyEn: activeStrategy.en,
     citedStrategies,
     playbookMode,
     macroAlignment,
+    signalQuality: makeQuality('WAIT', setup),
   };
 
   // Active Position Monitoring -> EXIT / HOLD decisions take priority!
@@ -920,15 +1145,34 @@ export function analyzeMarketSmc(
   }
 
   // Normal entry evaluation: MUST pass Discipline Gate + SMC Confluence + R:R >= 1.5 + Zone Retest + Not Missed/Invalidated
-  // Trend-continuation entries additionally require confirmed HTF/MTF alignment and closed-bar rejection/engulfing
-  // so the engine never chases straight into a bottom/top reversal.
+  // Classic 100% 4/4 Reversal fires immediately on FVG retest. Partial 75% Reversal requires an institutional
+  // trigger (Liquidity Sweep, Asian Sweep, or Displacement FVG + Closed Rejection) to eliminate stale noise.
+  // Trend-continuation entries additionally require confirmed HTF/MTF alignment and closed-bar rejection/engulfing.
+  const sweepAlignedNow = Boolean(
+    setup &&
+      structure.liquiditySweep &&
+      ((setup.side === 'BUY' && structure.liquiditySweep.type === 'BULLISH_SSL_SWEEP') ||
+        (setup.side === 'SELL' && structure.liquiditySweep.type === 'BEARISH_BSL_SWEEP')),
+  );
+  const asianSweepAlignedNow = Boolean(
+    setup &&
+      ((setup.side === 'BUY' && session.asianSweep === 'SWEPT_LOW_BULLISH') ||
+        (setup.side === 'SELL' && session.asianSweep === 'SWEPT_HIGH_BEARISH')),
+  );
+  const institutionalTrigger =
+    sweepAlignedNow ||
+    asianSweepAlignedNow ||
+    (Boolean(matchingFvg?.hasDisplacement) && Boolean(structure.rejectionConfirmed));
+
   let verdict: SignalVerdict = 'WAIT';
   const entryZoneConfirmed =
     playbookMode === 'TREND_CONTINUATION'
       ? (fvgNearOrRetested || obIsNearby) &&
         htfMatches &&
         Boolean(structure.rejectionConfirmed)
-      : fvgNearOrRetested;
+      : baseConfluence >= 100
+        ? fvgNearOrRetested
+        : fvgNearOrRetested && institutionalTrigger;
   if (
     setup &&
     !setupIsInvalidated &&
@@ -951,6 +1195,8 @@ export function analyzeMarketSmc(
           : 'PENDING_PULLBACK';
     setup = { ...setup, status };
   }
+
+  baseIntel.signalQuality = makeQuality(verdict, setup);
 
   if (setup?.status === 'MISSED_RAN_AWAY') {
     const patternPrefixAr = hasDoubleTop

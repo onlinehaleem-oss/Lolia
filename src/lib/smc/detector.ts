@@ -1,7 +1,9 @@
 import type { Candle } from '@/lib/market/types';
+import type { EmaPoint } from '@/lib/strategy/goldPlaybook';
 import type {
   DoublePattern,
   FairValueGap,
+  LiquiditySweepEvent,
   OrderBlock,
   PremiumDiscountZone,
   SmcStructure,
@@ -513,6 +515,168 @@ function detectLatestOrderBlock(
   return null;
 }
 
+export function detectLiquiditySweep(
+  structCandles: Candle[],
+  swings: SwingPoint[],
+  pdh: number | null,
+  pdl: number | null,
+  atr: number,
+): LiquiditySweepEvent | null {
+  if (structCandles.length < 8) return null;
+  const safeAtr = Math.max(atr, 0.0001);
+  const wickTol = safeAtr * 0.05;
+  const eqTol = safeAtr * 0.25;
+  const scanStart = Math.max(5, structCandles.length - 10);
+
+  for (let i = structCandles.length - 1; i >= scanStart; i--) {
+    const bar = structCandles[i];
+    const priorLows = swings.filter(
+      (s) => s.kind === 'LOW' && s.index < i - 1 && s.index >= i - 45,
+    );
+    const priorHighs = swings.filter(
+      (s) => s.kind === 'HIGH' && s.index < i - 1 && s.index >= i - 45,
+    );
+
+    const sslLevels: Array<{ price: number; source: LiquiditySweepEvent['source'] }> = [];
+    if (pdl !== null && Number.isFinite(pdl)) {
+      sslLevels.push({ price: pdl, source: 'PDL_PDH' });
+    }
+    for (let a = 0; a < priorLows.length; a++) {
+      let isEq = false;
+      for (let b = a + 1; b < priorLows.length; b++) {
+        if (Math.abs(priorLows[a].price - priorLows[b].price) <= eqTol) {
+          isEq = true;
+          break;
+        }
+      }
+      if (isEq) {
+        sslLevels.push({ price: priorLows[a].price, source: 'EQ_POOL' });
+      }
+    }
+    const recentLow = priorLows[priorLows.length - 1];
+    if (recentLow) {
+      sslLevels.push({ price: recentLow.price, source: 'SWING' });
+    }
+
+    const bslLevels: Array<{ price: number; source: LiquiditySweepEvent['source'] }> = [];
+    if (pdh !== null && Number.isFinite(pdh)) {
+      bslLevels.push({ price: pdh, source: 'PDL_PDH' });
+    }
+    for (let a = 0; a < priorHighs.length; a++) {
+      let isEq = false;
+      for (let b = a + 1; b < priorHighs.length; b++) {
+        if (Math.abs(priorHighs[a].price - priorHighs[b].price) <= eqTol) {
+          isEq = true;
+          break;
+        }
+      }
+      if (isEq) {
+        bslLevels.push({ price: priorHighs[a].price, source: 'EQ_POOL' });
+      }
+    }
+    const recentHigh = priorHighs[priorHighs.length - 1];
+    if (recentHigh) {
+      bslLevels.push({ price: recentHigh.price, source: 'SWING' });
+    }
+
+    const sslHit = sslLevels.find(
+      (lvl) => bar.low < lvl.price - wickTol && bar.close > lvl.price,
+    );
+    const bslHit = bslLevels.find(
+      (lvl) => bar.high > lvl.price + wickTol && bar.close < lvl.price,
+    );
+
+    if (sslHit && !bslHit) {
+      return {
+        type: 'BULLISH_SSL_SWEEP',
+        index: i,
+        time: bar.time,
+        sweptLevel: Number(sslHit.price.toFixed(2)),
+        source: sslHit.source,
+      };
+    }
+    if (bslHit && !sslHit) {
+      return {
+        type: 'BEARISH_BSL_SWEEP',
+        index: i,
+        time: bar.time,
+        sweptLevel: Number(bslHit.price.toFixed(2)),
+        source: bslHit.source,
+      };
+    }
+    if (sslHit && bslHit) {
+      const mid = (bar.high + bar.low) / 2;
+      const pickBull = bar.close >= mid;
+      return {
+        type: pickBull ? 'BULLISH_SSL_SWEEP' : 'BEARISH_BSL_SWEEP',
+        index: i,
+        time: bar.time,
+        sweptLevel: Number((pickBull ? sslHit.price : bslHit.price).toFixed(2)),
+        source: pickBull ? sslHit.source : bslHit.source,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function computeRelativeVolume(
+  structCandles: Candle[],
+  period = 20,
+): number | null {
+  if (structCandles.length < 6) return null;
+  const last = structCandles[structCandles.length - 1];
+  if (!last || !Number.isFinite(last.volume) || last.volume <= 0) return null;
+
+  const prior = structCandles
+    .slice(Math.max(0, structCandles.length - 1 - period), structCandles.length - 1)
+    .map((c) => c.volume)
+    .filter((v) => Number.isFinite(v) && v > 0)
+    .sort((a, b) => a - b);
+
+  if (prior.length < 5) return null;
+  const mid = Math.floor(prior.length / 2);
+  const median =
+    prior.length % 2 === 0 ? (prior[mid - 1] + prior[mid]) / 2 : prior[mid];
+  if (median <= 0) return null;
+  return Number((last.volume / median).toFixed(2));
+}
+
+export function computeSessionVwap(candles: Candle[]): {
+  current: number | null;
+  series: EmaPoint[];
+} {
+  if (candles.length === 0) return { current: null, series: [] };
+  const series: EmaPoint[] = [];
+  let curDay = -1;
+  let cumPv = 0;
+  let cumVol = 0;
+
+  for (const c of candles) {
+    const day = Math.floor(c.time / 86_400);
+    if (day !== curDay) {
+      curDay = day;
+      cumPv = 0;
+      cumVol = 0;
+    }
+    const tp = (c.high + c.low + c.close) / 3;
+    const w = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 1;
+    cumPv += tp * w;
+    cumVol += w;
+    const val = cumVol > 0 ? cumPv / cumVol : c.close;
+    const decimals = c.close >= 10 ? 2 : 4;
+    series.push({
+      time: c.time,
+      value: Number(val.toFixed(decimals)),
+    });
+  }
+
+  return {
+    current: series[series.length - 1]?.value ?? null,
+    series,
+  };
+}
+
 export function detectSmcStructure(
   candles: Candle[],
   options?: { excludeFormingBar?: boolean },
@@ -532,6 +696,9 @@ export function detectSmcStructure(
       pdh: null,
       pdl: null,
       rejectionConfirmed: false,
+      liquiditySweep: null,
+      rvol: null,
+      vwap: null,
     };
   }
 
@@ -547,7 +714,17 @@ export function detectSmcStructure(
   const orderBlock = detectLatestOrderBlock(structCandles, breaks, atr);
   const premiumDiscount = computePremiumDiscount(structCandles);
   const { pdh, pdl } = computePreviousDayLevels(structCandles);
-  const rejectionDir: 'BUY' | 'SELL' = bias === 'BEARISH' ? 'SELL' : 'BUY';
+  const liquiditySweep = detectLiquiditySweep(structCandles, swings, pdh, pdl, atr);
+  const rvol = computeRelativeVolume(structCandles, 20);
+  const vwap = computeSessionVwap(structCandles).current;
+  const rejectionDir: 'BUY' | 'SELL' =
+    liquiditySweep?.type === 'BULLISH_SSL_SWEEP'
+      ? 'BUY'
+      : liquiditySweep?.type === 'BEARISH_BSL_SWEEP'
+        ? 'SELL'
+        : bias === 'BEARISH'
+          ? 'SELL'
+          : 'BUY';
   const rejectionConfirmed = detectRejectionConfirmation(
     structCandles,
     rejectionDir,
@@ -573,11 +750,23 @@ export function detectSmcStructure(
       .reverse()
       .find((f) =>
         bias === 'BULLISH'
+          ? f.type === 'BULLISH' && Boolean(f.hasDisplacement)
+          : bias === 'BEARISH'
+            ? f.type === 'BEARISH' && Boolean(f.hasDisplacement)
+            : Boolean(f.hasDisplacement),
+      ) ??
+    unmitigated
+      .slice()
+      .reverse()
+      .find((f) =>
+        bias === 'BULLISH'
           ? f.type === 'BULLISH'
           : bias === 'BEARISH'
             ? f.type === 'BEARISH'
             : true,
-      ) ?? unmitigated[unmitigated.length - 1] ?? null;
+      ) ??
+    unmitigated[unmitigated.length - 1] ??
+    null;
 
   return {
     atr,
@@ -593,5 +782,8 @@ export function detectSmcStructure(
     pdh,
     pdl,
     rejectionConfirmed,
+    liquiditySweep,
+    rvol,
+    vwap,
   };
 }

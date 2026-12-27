@@ -37,6 +37,8 @@ interface HeaderBarProps {
   activeStrategyCount: number;
   alertsEnabled?: boolean;
   onToggleAlerts?: () => void;
+  sniperAlertsOnly?: boolean;
+  onToggleSniperAlerts?: () => void;
   dailyLossLocked?: boolean;
   zenMode?: boolean;
   onToggleZenMode?: () => void;
@@ -69,6 +71,8 @@ export function HeaderBar({
   activeStrategyCount,
   alertsEnabled = false,
   onToggleAlerts,
+  sniperAlertsOnly = true,
+  onToggleSniperAlerts,
   dailyLossLocked = false,
   zenMode = false,
   onToggleZenMode,
@@ -171,6 +175,25 @@ export function HeaderBar({
                   ) : (
                     <BellOff className="h-4 w-4" />
                   )}
+                </button>
+              )}
+              {alertsEnabled && onToggleSniperAlerts && (
+                <button
+                  type="button"
+                  onClick={onToggleSniperAlerts}
+                  className={`flex h-9 items-center justify-center rounded-lg border px-1.5 font-mono text-[10px] font-extrabold transition cursor-pointer ${
+                    sniperAlertsOnly
+                      ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-300'
+                      : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa]'
+                  }`}
+                  title={
+                    sniperAlertsOnly
+                      ? isAr ? 'تنبيهات A+/A فقط' : 'Alerts: A+/A Sniper Only'
+                      : isAr ? 'كل التنبيهات' : 'Alerts: All Signals'
+                  }
+                  aria-label="Toggle Sniper Alerts Filter"
+                >
+                  {sniperAlertsOnly ? 'A+' : 'ALL'}
                 </button>
               )}
 
@@ -346,6 +369,25 @@ export function HeaderBar({
                 ) : (
                   <BellOff className="h-3.5 w-3.5" />
                 )}
+              </button>
+            )}
+            {alertsEnabled && onToggleSniperAlerts && (
+              <button
+                type="button"
+                onClick={onToggleSniperAlerts}
+                className={`flex h-8 items-center justify-center rounded-lg border px-1.5 font-mono text-[10px] font-extrabold transition cursor-pointer ${
+                  sniperAlertsOnly
+                    ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-300'
+                    : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
+                }`}
+                title={
+                  sniperAlertsOnly
+                    ? isAr ? 'تنبيهات A+/A فقط (اضغط لتفعيل الكل)' : 'Sniper A+/A alerts only'
+                    : isAr ? 'كل التنبيهات مفعّلة' : 'All signal alerts active'
+                }
+                aria-label="Toggle Sniper Alerts Filter"
+              >
+                {sniperAlertsOnly ? 'A+' : 'ALL'}
               </button>
             )}
 

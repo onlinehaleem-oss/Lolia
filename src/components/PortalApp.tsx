@@ -71,6 +71,7 @@ import { TradingViewEmbed } from './TradingViewEmbed';
 const STORAGE_POS_KEY = 'trading-os:active-positions:v1';
 const STORAGE_CLOSED_KEY = 'lolia:closed-trades:v1';
 const STORAGE_ALERTS_KEY = 'lolia:alerts-enabled:v1';
+const STORAGE_SNIPER_ALERTS_KEY = 'lolia:sniper-alerts:v1';
 const STORAGE_CUSTOM_STRAT_KEY = 'lolia:custom-strategies:v1';
 const STORAGE_DISABLED_BUILTIN_KEY = 'lolia:disabled-builtins:v1';
 const STORAGE_AI_SELECTION_KEY = 'lolia:ai-selection:v1';
@@ -135,6 +136,7 @@ export function PortalApp({
   const [closedTrades, setClosedTrades] = useState<ClosedTradeRecord[]>([]);
   const [killSwitchBypassed, setKillSwitchBypassed] = useState(false);
   const [alertsEnabled, setAlertsEnabled] = useState(false);
+  const [sniperAlertsOnly, setSniperAlertsOnly] = useState(true);
   const lastAlertKeyRef = useRef<string>('');
   const alertsEnabledRef = useRef(false);
   alertsEnabledRef.current = alertsEnabled;
@@ -326,6 +328,8 @@ export function PortalApp({
       if (window.localStorage.getItem(STORAGE_ALERTS_KEY) === '1') {
         setAlertsEnabled(true);
       }
+      const savedSniper = window.localStorage.getItem(STORAGE_SNIPER_ALERTS_KEY);
+      if (savedSniper === '0') setSniperAlertsOnly(false);
     } catch {
       // Ignore storage errors
     }
@@ -1406,13 +1410,18 @@ export function PortalApp({
     ) {
       return;
     }
+    const isExit = v === 'EXIT_PROFIT' || v === 'EXIT_INVALIDATED';
+    const grade = effectiveAnalysis.signalQuality?.grade ?? 'WAIT';
+    if (!isExit && sniperAlertsOnly && grade !== 'A+' && grade !== 'A') {
+      return;
+    }
     const alertKey = `${symbol}:${timeframe}:${effectiveAnalysis.lastCandleTime}:${v}`;
     if (alertKey === lastAlertKeyRef.current) return;
     lastAlertKeyRef.current = alertKey;
 
-    const isExit = v === 'EXIT_PROFIT' || v === 'EXIT_INVALIDATED';
     playAlertTone(isExit ? 'exit' : 'entry');
-    const title = `LOLIA · ${symbol === 'XAUUSD' ? 'GOLD' : 'BTC'} · ${v}`;
+    const gradeTag = !isExit ? ` [${grade}]` : '';
+    const title = `LOLIA${gradeTag} · ${symbol === 'XAUUSD' ? 'GOLD' : 'BTC'} · ${v}`;
     const body = lang === 'ar' ? effectiveAnalysis.instructionAr : effectiveAnalysis.instructionEn;
     sendBrowserNotification(title, body);
 
@@ -1423,11 +1432,13 @@ export function PortalApp({
     }).catch(() => {});
   }, [
     alertsEnabled,
+    sniperAlertsOnly,
     isReplay,
     isMarketSynced,
     symbol,
     timeframe,
     effectiveAnalysis.verdict,
+    effectiveAnalysis.signalQuality?.grade,
     effectiveAnalysis.lastCandleTime,
     effectiveAnalysis.instructionAr,
     effectiveAnalysis.instructionEn,
@@ -1644,6 +1655,18 @@ export function PortalApp({
         activeStrategyCount={allStrategies.filter((s) => s.enabled).length}
         alertsEnabled={alertsEnabled}
         onToggleAlerts={handleToggleAlerts}
+        sniperAlertsOnly={sniperAlertsOnly}
+        onToggleSniperAlerts={() => {
+          setSniperAlertsOnly((prev) => {
+            const next = !prev;
+            try {
+              window.localStorage.setItem(STORAGE_SNIPER_ALERTS_KEY, next ? '1' : '0');
+            } catch {
+              // Ignore
+            }
+            return next;
+          });
+        }}
         dailyLossLocked={dailyLossLocked}
         zenMode={zenMode}
         onToggleZenMode={handleToggleZenMode}

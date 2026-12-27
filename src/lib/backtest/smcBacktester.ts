@@ -502,19 +502,20 @@ export function runStudioBacktest(
       }
     }
 
+    const tp1R = Math.abs(s.tp1 - s.entry) / risk;
     let rawR = 0;
     if (outcome === 'TP2') {
       rawR = config.breakevenAtTp1
-        ? 0.5 * 1 + 0.5 * (Math.abs(cappedTp2 - s.entry) / risk)
+        ? 0.5 * tp1R + 0.5 * (Math.abs(cappedTp2 - s.entry) / risk)
         : Math.abs(cappedTp2 - s.entry) / risk;
     } else if (outcome === 'TP1_BE') {
-      rawR = 0.5;
+      rawR = 0.5 * tp1R;
     } else if (outcome === 'SL') {
       rawR = -1.0;
     } else {
       const move = isBuy ? exitPrice - s.entry : s.entry - exitPrice;
       const markR = move / risk;
-      rawR = hitTp1 && config.breakevenAtTp1 ? 0.5 * 1 + 0.5 * markR : markR;
+      rawR = hitTp1 && config.breakevenAtTp1 ? 0.5 * tp1R + 0.5 * markR : markR;
     }
 
     const roundTripFrictionR =
@@ -736,13 +737,14 @@ export function runInstantSmcBacktest(
         }
       }
 
+      const tp1R = Math.abs(s.tp1 - s.entry) / risk;
       let rMultiple = 0;
       if (outcome === 'TP2') {
         rMultiple = Number(
-          (0.5 * 1 + 0.5 * (Math.abs(s.tp2 - s.entry) / risk)).toFixed(2),
+          (0.5 * tp1R + 0.5 * (Math.abs(s.tp2 - s.entry) / risk)).toFixed(2),
         );
       } else if (outcome === 'TP1_BE') {
-        rMultiple = 0.5;
+        rMultiple = Number((0.5 * tp1R).toFixed(2));
       } else if (outcome === 'SL') {
         rMultiple = -1.0;
       } else {

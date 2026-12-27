@@ -1,8 +1,8 @@
-import { getMacroIntel } from './macroIntel';
+import { getMacroIntel, type MacroIntelResponse } from './macroIntel';
 import { getMarketCandles } from './providers';
 import type { SymbolId } from './types';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
-import type { SignalVerdict } from '@/lib/smc/types';
+import type { SignalGrade, SignalVerdict } from '@/lib/smc/types';
 import { computeHtfBias } from '@/lib/strategy/goldPlaybook';
 
 export interface RadarCell {
@@ -12,6 +12,8 @@ export interface RadarCell {
   verdict: SignalVerdict;
   side: 'BUY' | 'SELL' | null;
   confidence: number;
+  grade: SignalGrade;
+  playbookMode?: 'REVERSAL' | 'TREND_CONTINUATION';
   gateScore: number;
   gateMax: number;
   gateApproved: boolean;
@@ -33,8 +35,9 @@ export function pickBestOpportunity(cells: RadarCell[]): RadarCell | null {
   const rank = (c: RadarCell): number => {
     const actionable =
       c.verdict === 'ENTER_BUY' || c.verdict === 'ENTER_SELL' ? 1000 : 0;
+    const gradeBoost = c.grade === 'A+' ? 300 : c.grade === 'A' ? 150 : 0;
     const approved = c.gateApproved ? 200 : 0;
-    return actionable + approved + c.gateScore * 20 + c.confidence;
+    return actionable + gradeBoost + approved + c.gateScore * 20 + c.confidence;
   };
   return [...cells].sort((a, b) => rank(b) - rank(a))[0] ?? null;
 }
@@ -47,28 +50,35 @@ export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
   const symbols: SymbolId[] = ['XAUUSD', 'BTCUSDT'];
   const timeframes: Array<'5m' | '15m' | '1h'> = ['5m', '15m', '1h'];
 
-  const [goldIntel] = await Promise.allSettled([getMacroIntel('XAUUSD')]);
-  const goldNews =
-    goldIntel.status === 'fulfilled' && goldIntel.value.news.blackoutActive
-      ? {
-          active: true,
-          title: goldIntel.value.news.activeEvent?.title,
-          minutesUntil: goldIntel.value.news.activeEvent?.minutesUntil,
-        }
-      : null;
+  const [goldRes, btcRes] = await Promise.allSettled([
+    getMacroIntel('XAUUSD'),
+    getMacroIntel('BTCUSDT'),
+  ]);
+  const macroBySymbol: Record<SymbolId, MacroIntelResponse | null> = {
+    XAUUSD: goldRes.status === 'fulfilled' ? goldRes.value : null,
+    BTCUSDT: btcRes.status === 'fulfilled' ? btcRes.value : null,
+  };
+  const goldNews = macroBySymbol.XAUUSD?.news.blackoutActive
+    ? {
+        active: true,
+        title: macroBySymbol.XAUUSD.news.activeEvent?.title,
+        minutesUntil: macroBySymbol.XAUUSD.news.activeEvent?.minutesUntil,
+      }
+    : null;
 
   const jobs = symbols.flatMap((symbol) =>
     timeframes.map(async (timeframe): Promise<RadarCell> => {
       const htfTf: '1h' | '4h' = timeframe === '1h' ? '4h' : '1h';
       const [feed, htfFeed] = await Promise.all([
-        getMarketCandles(symbol, timeframe, 120),
-        getMarketCandles(symbol, htfTf, 60).catch(() => null),
+        getMarketCandles(symbol, timeframe, 120, { preferSpot: false }),
+        getMarketCandles(symbol, htfTf, 60, { preferSpot: false }).catch(() => null),
       ]);
       const htfBias = htfFeed ? computeHtfBias(htfFeed.candles, htfTf) : null;
       const smc = analyzeMarketSmc(feed.candles, null, {
         symbol,
         htfBias,
         newsBlackout: symbol === 'XAUUSD' ? goldNews : null,
+        macroIntel: macroBySymbol[symbol],
       });
       return {
         symbol,
@@ -77,6 +87,8 @@ export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
         verdict: smc.verdict,
         side: smc.setup?.side ?? null,
         confidence: smc.confidence,
+        grade: smc.signalQuality?.grade ?? 'WAIT',
+        playbookMode: smc.playbookMode,
         gateScore: smc.disciplineGate.score,
         gateMax: smc.disciplineGate.maxScore,
         gateApproved: smc.disciplineGate.approved,
