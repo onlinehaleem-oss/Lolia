@@ -163,6 +163,8 @@ describe('viewPrefs', () => {
         maxRiskRewardCap: 3.5,
         breakevenAtTp1: true,
         slippageBps: 5,
+        costProfile: 'RAW_ECN',
+        strategyEngine: 'SMC_REVERSAL',
         maxHoldBars: 48,
         directionFilter: 'BUY_ONLY',
         strategyId: 'yt-1',

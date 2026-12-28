@@ -35,6 +35,7 @@ import { REPLAY_PRESET_CANDLES, REPLAY_STEP_REVEAL } from '@/lib/market/replayPr
 import {
   DEFAULT_VIEW_PREFS,
   loadChartCustomLines,
+  loadFrozenForwardProfile,
   loadUiTabs,
   loadViewPrefsClient,
   readRawViewPrefsClient,
@@ -1611,7 +1612,8 @@ export function PortalApp({
 
       setAiLoading(true);
       try {
-        const res = await fetch('/api/ai/analyze', {
+        const frozenProfile = loadFrozenForwardProfile();
+      const res = await fetch('/api/ai/analyze', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
@@ -1625,6 +1627,12 @@ export function PortalApp({
               macroIntel && macroIntel.symbol === reqSymbol ? macroIntel : null,
             customStrategies: customStrategies.filter((s) => s.enabled).slice(0, 40),
             disabledBuiltinIds: disabledBuiltins,
+            ...(frozenProfile
+              ? {
+                  frozenConfigId: frozenProfile.id,
+                  configHash: frozenProfile.configHash,
+                }
+              : {}),
             provider: aiSelection.provider,
             model: aiSelection.model,
             forceRefresh,

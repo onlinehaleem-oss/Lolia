@@ -1,4 +1,11 @@
 import type { Candle, SymbolId } from '@/lib/market/types';
+import {
+  computeExpectancyStats,
+  estimateRoundTripCostPerUnit,
+  wilsonConfidenceInterval,
+  type BrokerCostProfileId,
+  type WilsonCi,
+} from '@/lib/quant/statsAndCosts';
 
 export type GradedSignalStatus =
   | 'HIT_TP2'
@@ -43,12 +50,23 @@ export interface AccuracyScoreboard {
   gradedCount: number;
   wins: number;
   losses: number;
+  tp2Count: number;
+  tp1BeCount: number;
   openCount: number;
   tp1HitRate: number;
   winRate: number;
+  winRateCi95: WilsonCi;
   avgR: number;
   netR: number;
+  tStat: number;
+  pValue: number;
+  costProfileUsed: BrokerCostProfileId;
+  forwardSampleTarget: number;
   bySymbol: Record<SymbolId, SymbolAccuracyBucket>;
+}
+
+export interface GradeSignalsOptions {
+  costProfile?: BrokerCostProfileId;
 }
 
 const TF_SECONDS: Record<string, number> = {
@@ -72,16 +90,21 @@ function toNum(v: number | string | null | undefined): number | null {
 export function gradeSignalsAgainstCandles(
   signals: SignalSnapshotRow[],
   candlesBySymbolTf: Map<string, Candle[]>,
+  options?: GradeSignalsOptions,
 ): {
   signals: GradedSignalRow[];
   scoreboard: AccuracyScoreboard;
 } {
+  const costProfile: BrokerCostProfileId = options?.costProfile ?? 'ZERO';
   const gradedRows: GradedSignalRow[] = [];
+  const gradedRList: number[] = [];
 
   let totalActionable = 0;
   let gradedCount = 0;
   let wins = 0;
   let losses = 0;
+  let tp2Count = 0;
+  let tp1BeCount = 0;
   let openCount = 0;
   let tp1Hits = 0;
   let netR = 0;
@@ -191,6 +214,7 @@ export function gradeSignalsAgainstCandles(
     let activeSl = stopLoss;
     let closedStatus: GradedSignalStatus | null = null;
     let exitPrice: number | null = null;
+    let exitBarIdx = fillIdx;
     let rMultiple = 0;
 
     const fillBar = forward[fillIdx];
@@ -198,6 +222,7 @@ export function gradeSignalsAgainstCandles(
     if (slOnFillBar) {
       closedStatus = 'HIT_SL';
       exitPrice = round2(activeSl);
+      exitBarIdx = fillIdx;
       rMultiple = -1.0;
     } else {
       for (let idx = fillIdx + 1; idx < forward.length; idx++) {
@@ -210,12 +235,14 @@ export function gradeSignalsAgainstCandles(
         if (slHit) {
           closedStatus = hitTp1 ? 'HIT_TP1' : 'HIT_SL';
           exitPrice = round2(activeSl);
+          exitBarIdx = idx;
           rMultiple = hitTp1 ? round2(0.5 * tp1R) : -1.0;
           break;
         }
         if (tp2Hit) {
           closedStatus = 'HIT_TP2';
           exitPrice = round2(tp2);
+          exitBarIdx = idx;
           rMultiple = round2(0.5 * tp1R + 0.5 * (Math.abs(tp2 - entry) / risk));
           break;
         }
@@ -226,8 +253,24 @@ export function gradeSignalsAgainstCandles(
       }
     }
 
+    const symKey: SymbolId = sig.symbol === 'BTCUSDT' ? 'BTCUSDT' : 'XAUUSD';
     let finalStatus: GradedSignalStatus;
     if (closedStatus) {
+      if (costProfile !== 'ZERO') {
+        const holdHours = Math.max(
+          0,
+          (forward[exitBarIdx].time - fillBar.time) / 3600,
+        );
+        const cost = estimateRoundTripCostPerUnit({
+          symbol: symKey,
+          entryPrice: entry,
+          stopDistance: risk,
+          costProfile,
+          slippageBps: 0,
+          holdHours,
+        });
+        rMultiple = round2(rMultiple - cost.totalCostPerUnit / risk);
+      }
       finalStatus = closedStatus;
     } else {
       // Unclosed trades (even post-TP1) stay OPEN until finalized by BE-SL or TP2
@@ -239,16 +282,22 @@ export function gradeSignalsAgainstCandles(
       finalStatus = 'OPEN';
     }
 
-    const symKey: SymbolId = sig.symbol === 'BTCUSDT' ? 'BTCUSDT' : 'XAUUSD';
     if (finalStatus === 'OPEN') {
       openCount++;
     } else {
       gradedCount++;
+      gradedRList.push(rMultiple);
       netR = round2(netR + rMultiple);
       bySymbol[symKey].graded++;
       bySymbol[symKey].netR = round2(bySymbol[symKey].netR + rMultiple);
-      if (finalStatus === 'HIT_TP2' || finalStatus === 'HIT_TP1') {
+      if (finalStatus === 'HIT_TP2') {
         wins++;
+        tp2Count++;
+        tp1Hits++;
+        bySymbol[symKey].wins++;
+      } else if (finalStatus === 'HIT_TP1') {
+        wins++;
+        tp1BeCount++;
         tp1Hits++;
         bySymbol[symKey].wins++;
       } else {
@@ -270,6 +319,9 @@ export function gradeSignalsAgainstCandles(
     b.winRate = b.graded > 0 ? Number(((b.wins / b.graded) * 100).toFixed(1)) : 0;
   }
 
+  const expStats = computeExpectancyStats(gradedRList);
+  const winRateCi95 = wilsonConfidenceInterval(wins, gradedCount);
+
   return {
     signals: gradedRows,
     scoreboard: {
@@ -277,13 +329,20 @@ export function gradeSignalsAgainstCandles(
       gradedCount,
       wins,
       losses,
+      tp2Count,
+      tp1BeCount,
       openCount,
       tp1HitRate:
         gradedCount > 0 ? Number(((tp1Hits / gradedCount) * 100).toFixed(1)) : 0,
       winRate:
         gradedCount > 0 ? Number(((wins / gradedCount) * 100).toFixed(1)) : 0,
-      avgR: gradedCount > 0 ? round2(netR / gradedCount) : 0,
+      winRateCi95,
+      avgR: expStats.meanR,
       netR,
+      tStat: expStats.tStat,
+      pValue: expStats.pValue,
+      costProfileUsed: costProfile,
+      forwardSampleTarget: 200,
       bySymbol,
     },
   };

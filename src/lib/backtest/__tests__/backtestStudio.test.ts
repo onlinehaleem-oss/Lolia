@@ -263,4 +263,72 @@ describe('Backtest Studio', () => {
       expect(highSlip.totalTrades).toBe(0);
     }
   });
+
+  it('attaches deterministic Random-Entry Placebo, Buy&Hold, 70/30 Holdout, and enforces n<30 verdict gate', () => {
+    const cfg: BacktestFilterConfig = {
+      ...DEFAULT_BACKTEST_CONFIG,
+      bars: 500,
+      requireKillzone: false,
+      excludeDeadZone: false,
+      requireHtfAlignment: false,
+      requireDisciplineGate: false,
+      requireOrderBlock: false,
+      requireFvg: false,
+      requirePremiumDiscount: false,
+      costProfile: 'RAW_ECN',
+      strategyEngine: 'SMC_REVERSAL',
+      minRiskReward: 1.0,
+      slippageBps: 0,
+    };
+    const r1 = runStudioBacktest(candles, cfg, htfCandles);
+    const r2 = runStudioBacktest(candles, cfg, htfCandles);
+
+    expect(r1.benchmarks.randomPlacebo.trials).toBe(200);
+    expect(r1.benchmarks.randomPlacebo.meanExpectancyR).toBe(
+      r2.benchmarks.randomPlacebo.meanExpectancyR,
+    );
+    expect(r1.benchmarks.buyAndHold).toHaveProperty('returnPct');
+    expect(r1.holdoutAudit.splitRatio).toBe(0.7);
+    expect(r1.holdoutAudit.inSample.trades + r1.holdoutAudit.holdout.trades).toBe(
+      r1.totalTrades,
+    );
+    expect(r1.tp2Wins + r1.tp1BePartials + r1.slLosses + r1.timeoutExits).toBe(
+      r1.totalTrades,
+    );
+    if (r1.totalTrades < 30) {
+      expect(r1.verdict).toBe('INSUFFICIENT_SAMPLE');
+    }
+  });
+
+  it('supports SWEEP_CONTINUATION and TSMOM_TREND research engines cleanly', () => {
+    const baseCfg: BacktestFilterConfig = {
+      ...DEFAULT_BACKTEST_CONFIG,
+      bars: 500,
+      requireKillzone: false,
+      excludeDeadZone: false,
+      requireHtfAlignment: false,
+      requireDisciplineGate: false,
+      requireOrderBlock: false,
+      requireFvg: false,
+      requirePremiumDiscount: false,
+      costProfile: 'FIXED_SPREAD',
+      minRiskReward: 1.0,
+      slippageBps: 1,
+    };
+
+    const sweepCont = runStudioBacktest(candles, {
+      ...baseCfg,
+      strategyEngine: 'SWEEP_CONTINUATION',
+    });
+    const tsmom = runStudioBacktest(candles, {
+      ...baseCfg,
+      strategyEngine: 'TSMOM_TREND',
+    });
+
+    expect(sweepCont.strategyEngineUsed).toBe('SWEEP_CONTINUATION');
+    expect(sweepCont.costProfileUsed).toBe('FIXED_SPREAD');
+    expect(tsmom.strategyEngineUsed).toBe('TSMOM_TREND');
+    expect(tsmom.totalTrades).toBeGreaterThanOrEqual(0);
+    expect(tsmom.benchmarks.randomPlacebo.trials).toBe(200);
+  });
 });

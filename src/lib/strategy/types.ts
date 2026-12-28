@@ -78,7 +78,12 @@ export interface PositionSizePlan {
   riskPercent: number;
   volatilityMultiplier: number;
   effectiveRiskPercent: number;
+  budgetRiskUsd: number;
   dollarRisk: number;
+  actualRiskPercent: number;
+  minLotTooWide: boolean;
+  estimatedCostPerUnit: number;
+  costPctOf1R: number;
   stopDistance: number;
   units: number;
   unitLabel: string;

@@ -1,6 +1,13 @@
 import { compileUserStrategy } from '@/lib/knowledge/strategyCompiler';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
+import {
+  computeExpectancyStats,
+  estimateRoundTripCostPerUnit,
+  wilsonConfidenceInterval,
+  type BrokerCostProfileId,
+  type WilsonCi,
+} from '@/lib/quant/statsAndCosts';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import { computeEmaSeries } from '@/lib/strategy/goldPlaybook';
 import type { HtfBiasSnapshot, SessionName } from '@/lib/strategy/types';
@@ -33,6 +40,37 @@ export interface BacktestSummary {
 
 export type ExecutionMode = 'REALISTIC_LIMIT' | 'NEXT_BAR_OPEN';
 export type PoiMatchMode = 'AND' | 'OR';
+export type StrategyEngineMode = 'SMC_REVERSAL' | 'SWEEP_CONTINUATION' | 'TSMOM_TREND';
+
+export interface BenchmarkRandomPlacebo {
+  trials: number;
+  meanWinRate: number;
+  meanExpectancyR: number;
+  meanNetR: number;
+  alphaVsRandomR: number;
+  percentileRank: number;
+}
+
+export interface BenchmarkBuyAndHold {
+  returnPct: number;
+  maxDrawdownPct: number;
+}
+
+export interface SplitMetrics {
+  bars: number;
+  trades: number;
+  winRate: number;
+  expectancyR: number;
+  netR: number;
+  profitFactor: number;
+}
+
+export interface HoldoutAudit {
+  splitRatio: number;
+  inSample: SplitMetrics;
+  holdout: SplitMetrics;
+  degraded: boolean;
+}
 
 export interface BacktestFilterConfig {
   symbol: SymbolId;
@@ -56,6 +94,8 @@ export interface BacktestFilterConfig {
   maxRiskRewardCap: number;
   breakevenAtTp1: boolean;
   slippageBps: number;
+  costProfile?: BrokerCostProfileId;
+  strategyEngine?: StrategyEngineMode;
   maxHoldBars: number;
   directionFilter: 'BOTH' | 'BUY_ONLY' | 'SELL_ONLY';
   strategyId?: string;
@@ -84,6 +124,8 @@ export const DEFAULT_BACKTEST_CONFIG: BacktestFilterConfig = {
   maxRiskRewardCap: 3.5,
   breakevenAtTp1: true,
   slippageBps: 2,
+  costProfile: 'RAW_ECN',
+  strategyEngine: 'SMC_REVERSAL',
   maxHoldBars: 36,
   directionFilter: 'BOTH',
 };
@@ -130,6 +172,7 @@ export interface FilteredOutCounts {
 
 export type BacktestVerdict =
   | 'READY'
+  | 'PRELIMINARY'
   | 'NEEDS_TUNING'
   | 'UNPROFITABLE'
   | 'INSUFFICIENT_SAMPLE';
@@ -156,9 +199,23 @@ export interface BacktestStudioResult {
   totalTrades: number;
   wins: number;
   losses: number;
+  tp2Wins: number;
+  tp1BePartials: number;
+  slLosses: number;
+  timeoutExits: number;
   winRate: number;
+  winRateCi95: WilsonCi;
   netR: number;
   expectancyR: number;
+  tStat: number;
+  pValue: number;
+  impliedAnnualSharpe: number;
+  sharpeWarningAr: string | null;
+  sharpeWarningEn: string | null;
+  avgCostPctOf1R: number;
+  totalCostR: number;
+  costProfileUsed: BrokerCostProfileId;
+  strategyEngineUsed: StrategyEngineMode;
   profitFactor: number;
   avgWinR: number;
   avgLossR: number;
@@ -170,6 +227,11 @@ export interface BacktestStudioResult {
   drawdownCurveR: number[];
   sessionBreakdown: SessionPerfBucket[];
   filteredOutCounts: FilteredOutCounts;
+  benchmarks: {
+    randomPlacebo: BenchmarkRandomPlacebo;
+    buyAndHold: BenchmarkBuyAndHold;
+  };
+  holdoutAudit: HoldoutAudit;
   verdict: BacktestVerdict;
   verdictAr: string;
   verdictEn: string;
@@ -192,6 +254,230 @@ const HTF_TF_SECONDS: Record<'1h' | '4h' | '1d', number> = {
 
 function round2(v: number): number {
   return Number(v.toFixed(2));
+}
+
+/** Deterministic PRNG (Mulberry32) so Monte Carlo placebo benchmarks are reproducible. */
+function createSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function computeAtrAt(candles: readonly Candle[], idx: number, period = 14): number {
+  const start = Math.max(1, idx - period + 1);
+  let sum = 0;
+  let count = 0;
+  for (let k = start; k <= idx; k++) {
+    const cur = candles[k];
+    const prev = candles[k - 1];
+    if (!cur || !prev) continue;
+    const tr = Math.max(
+      cur.high - cur.low,
+      Math.abs(cur.high - prev.close),
+      Math.abs(cur.low - prev.close),
+    );
+    sum += tr;
+    count++;
+  }
+  return count > 0 ? sum / count : 0;
+}
+
+function computeBuyAndHold(
+  candles: readonly Candle[],
+  startIdx: number,
+): BenchmarkBuyAndHold {
+  if (candles.length <= startIdx + 1) {
+    return { returnPct: 0, maxDrawdownPct: 0 };
+  }
+  const startPrice = candles[startIdx].close;
+  const endPrice = candles[candles.length - 1].close;
+  const returnPct =
+    startPrice > 0 ? round2(((endPrice - startPrice) / startPrice) * 100) : 0;
+  let peak = startPrice;
+  let maxDd = 0;
+  for (let k = startIdx; k < candles.length; k++) {
+    const c = candles[k].close;
+    if (c > peak) peak = c;
+    if (peak > 0) {
+      const dd = ((peak - c) / peak) * 100;
+      if (dd > maxDd) maxDd = dd;
+    }
+  }
+  return { returnPct, maxDrawdownPct: round2(maxDd) };
+}
+
+function computeSplitMetrics(
+  trades: readonly StudioBacktestTrade[],
+  bars: number,
+): SplitMetrics {
+  const n = trades.length;
+  if (n === 0) {
+    return { bars, trades: 0, winRate: 0, expectancyR: 0, netR: 0, profitFactor: 0 };
+  }
+  const wins = trades.filter((t) => t.rMultiple > 0);
+  const losses = trades.filter((t) => t.rMultiple < 0);
+  const grossWin = wins.reduce((a, t) => a + t.rMultiple, 0);
+  const grossLoss = Math.abs(losses.reduce((a, t) => a + t.rMultiple, 0));
+  const netR = round2(trades.reduce((a, t) => a + t.rMultiple, 0));
+  return {
+    bars,
+    trades: n,
+    winRate: Number(((wins.length / n) * 100).toFixed(1)),
+    expectancyR: round2(netR / n),
+    netR,
+    profitFactor:
+      grossLoss > 0 ? round2(grossWin / grossLoss) : grossWin > 0 ? 9.99 : 0,
+  };
+}
+
+function runRandomEntryPlacebo(params: {
+  candles: readonly Candle[];
+  startIdx: number;
+  tradesCount: number;
+  buyRatio: number;
+  stopPct: number;
+  targetRr: number;
+  breakevenAtTp1: boolean;
+  maxHoldBars: number;
+  symbol: SymbolId;
+  costProfile: BrokerCostProfileId;
+  slippageBps: number;
+  strategyExpectancyR: number;
+  strategyNetR: number;
+  hasStrategyTrades: boolean;
+}): BenchmarkRandomPlacebo {
+  const {
+    candles,
+    startIdx,
+    symbol,
+    costProfile,
+    slippageBps,
+    targetRr,
+    breakevenAtTp1,
+    maxHoldBars,
+  } = params;
+  const maxEntryIdx = candles.length - 3;
+  if (maxEntryIdx <= startIdx) {
+    return {
+      trials: 0,
+      meanWinRate: 0,
+      meanExpectancyR: 0,
+      meanNetR: 0,
+      alphaVsRandomR: 0,
+      percentileRank: 50,
+    };
+  }
+
+  const trials = 200;
+  const sampleN = Math.max(15, Math.min(params.tradesCount || 20, 80));
+  const safeStopPct = Math.max(0.0008, Math.min(params.stopPct || 0.003, 0.05));
+  const rng = createSeededRng(0x5eed1234);
+
+  let sumWinRate = 0;
+  let sumExpR = 0;
+  let sumNetR = 0;
+  let beatenCount = 0;
+
+  for (let tr = 0; tr < trials; tr++) {
+    let wins = 0;
+    let netR = 0;
+    for (let k = 0; k < sampleN; k++) {
+      const idx = startIdx + Math.floor(rng() * (maxEntryIdx - startIdx));
+      const fillBar = candles[idx + 1];
+      const fillPrice = fillBar.open;
+      const isBuy = rng() < params.buyRatio;
+      const risk = Math.max(fillPrice * safeStopPct, fillPrice * 0.0005);
+      let activeSl = isBuy ? fillPrice - risk : fillPrice + risk;
+      const tp2 = isBuy ? fillPrice + risk * targetRr : fillPrice - risk * targetRr;
+      const tp1 = isBuy
+        ? fillPrice + risk * Math.min(1.2, targetRr * 0.6)
+        : fillPrice - risk * Math.min(1.2, targetRr * 0.6);
+      const tp1R = Math.abs(tp1 - fillPrice) / risk;
+
+      let hitTp1 = false;
+      const lastCheck = Math.min(idx + maxHoldBars, candles.length - 1);
+      let exitIdx = lastCheck;
+      let exitPrice = candles[lastCheck].close;
+      let rawR = 0;
+      let closed = false;
+
+      for (let j = idx + 1; j <= lastCheck; j++) {
+        const bar = candles[j];
+        const slHit = isBuy ? bar.low <= activeSl : bar.high >= activeSl;
+        const tp2Hit = isBuy ? bar.high >= tp2 : bar.low <= tp2;
+        const tp1HitNow =
+          breakevenAtTp1 &&
+          !hitTp1 &&
+          (isBuy ? bar.high >= tp1 : bar.low <= tp1);
+        if (slHit) {
+          exitIdx = j;
+          rawR = hitTp1 ? 0.5 * tp1R : -1.0;
+          closed = true;
+          break;
+        }
+        if (tp2Hit) {
+          exitIdx = j;
+          rawR = breakevenAtTp1 ? 0.5 * tp1R + 0.5 * targetRr : targetRr;
+          closed = true;
+          break;
+        }
+        if (tp1HitNow) {
+          hitTp1 = true;
+          activeSl = fillPrice;
+        }
+      }
+
+      if (!closed) {
+        const move = isBuy ? exitPrice - fillPrice : fillPrice - exitPrice;
+        const markR = move / risk;
+        rawR = hitTp1 && breakevenAtTp1 ? 0.5 * tp1R + 0.5 * markR : markR;
+      }
+
+      const holdHours = Math.max(0, (candles[exitIdx].time - fillBar.time) / 3600);
+      const cost = estimateRoundTripCostPerUnit({
+        symbol,
+        entryPrice: fillPrice,
+        stopDistance: risk,
+        costProfile,
+        slippageBps,
+        holdHours,
+      });
+      const tradeR = rawR - cost.totalCostPerUnit / risk;
+      netR += tradeR;
+      if (tradeR > 0) wins++;
+    }
+
+    const trialExpR = netR / sampleN;
+    sumWinRate += (wins / sampleN) * 100;
+    sumExpR += trialExpR;
+    sumNetR += netR;
+    if (params.hasStrategyTrades && params.strategyExpectancyR > trialExpR) {
+      beatenCount++;
+    }
+  }
+
+  const meanWinRate = Number((sumWinRate / trials).toFixed(1));
+  const meanExpectancyR = round2(sumExpR / trials);
+  const meanNetR = round2(sumNetR / trials);
+  const alphaVsRandomR = params.hasStrategyTrades
+    ? round2(params.strategyExpectancyR - meanExpectancyR)
+    : 0;
+  const percentileRank = params.hasStrategyTrades
+    ? Number(((beatenCount / trials) * 100).toFixed(1))
+    : 50;
+
+  return {
+    trials,
+    meanWinRate,
+    meanExpectancyR,
+    meanNetR,
+    alphaVsRandomR,
+    percentileRank,
+  };
 }
 
 function getHtfTimeframe(tf: Timeframe): '1h' | '4h' | '1d' {
@@ -415,6 +701,9 @@ export function runStudioBacktest(
     unfilled: 0,
   };
 
+  const costProfile: BrokerCostProfileId = config.costProfile ?? 'RAW_ECN';
+  const strategyEngine: StrategyEngineMode = config.strategyEngine ?? 'SMC_REVERSAL';
+
   if (candles.length <= startIdx + 2) {
     return {
       config,
@@ -434,9 +723,23 @@ export function runStudioBacktest(
       totalTrades: 0,
       wins: 0,
       losses: 0,
+      tp2Wins: 0,
+      tp1BePartials: 0,
+      slLosses: 0,
+      timeoutExits: 0,
       winRate: 0,
+      winRateCi95: { lowerPct: 0, upperPct: 0 },
       netR: 0,
       expectancyR: 0,
+      tStat: 0,
+      pValue: 1,
+      impliedAnnualSharpe: 0,
+      sharpeWarningAr: null,
+      sharpeWarningEn: null,
+      avgCostPctOf1R: 0,
+      totalCostR: 0,
+      costProfileUsed: costProfile,
+      strategyEngineUsed: strategyEngine,
       profitFactor: 0,
       avgWinR: 0,
       avgLossR: 0,
@@ -448,6 +751,23 @@ export function runStudioBacktest(
       drawdownCurveR: [0],
       sessionBreakdown: [],
       filteredOutCounts,
+      benchmarks: {
+        randomPlacebo: {
+          trials: 0,
+          meanWinRate: 0,
+          meanExpectancyR: 0,
+          meanNetR: 0,
+          alphaVsRandomR: 0,
+          percentileRank: 50,
+        },
+        buyAndHold: { returnPct: 0, maxDrawdownPct: 0 },
+      },
+      holdoutAudit: {
+        splitRatio: 0.7,
+        inSample: { bars: 0, trades: 0, winRate: 0, expectancyR: 0, netR: 0, profitFactor: 0 },
+        holdout: { bars: 0, trades: 0, winRate: 0, expectancyR: 0, netR: 0, profitFactor: 0 },
+        degraded: false,
+      },
       verdict: 'INSUFFICIENT_SAMPLE',
       verdictAr: 'بيانات تاريخية غير كافية لإجراء الاختبار.',
       verdictEn: 'Insufficient historical bars for simulation.',
@@ -460,9 +780,13 @@ export function runStudioBacktest(
   const validHtf = htfCandles && htfCandles.length >= 10 ? htfCandles : null;
   const htfEma20 = validHtf ? computeEmaSeries(validHtf, 20) : [];
   const htfEma50 = validHtf ? computeEmaSeries(validHtf, 50) : [];
+  const mainEma20 = strategyEngine === 'TSMOM_TREND' ? computeEmaSeries(candles, 20) : [];
+  const mainEma50 = strategyEngine === 'TSMOM_TREND' ? computeEmaSeries(candles, 50) : [];
   let htfPtr = -1;
 
   const tradesChrono: StudioBacktestTrade[] = [];
+  const tradeCostsR: number[] = [];
+  const tradeStopPcts: number[] = [];
   const maxHoldBars = Math.max(4, Math.min(config.maxHoldBars || 36, 200));
   const execMode: ExecutionMode = config.executionMode ?? 'REALISTIC_LIMIT';
   const maxFillWaitBars = Math.max(1, Math.min(config.maxFillWaitBars ?? 6, 24));
@@ -508,33 +832,130 @@ export function runStudioBacktest(
       symbol: config.symbol,
       htfBias: causalHtfBias,
       excludeFormingBar: false,
-      ...(normalizedStrat ? { customStrategies: [normalizedStrat] } : {}),
+      ...(strategyEngine === 'SMC_REVERSAL' && normalizedStrat
+        ? { customStrategies: [normalizedStrat] }
+        : {}),
     });
 
-    const compiledMatch = normalizedStrat ? analysis.activeCustomStrategy : null;
-    if (normalizedStrat && !compiledMatch?.triggered) {
-      i++;
-      continue;
+    let s: NonNullable<typeof analysis.setup> | null = null;
+    let forceMarketEntry = false;
+    let skipSmcPoiFilters = false;
+
+    if (strategyEngine === 'TSMOM_TREND') {
+      // Hurst/Ooi/Pedersen volatility-scaled time-series momentum (no OB/FVG/CHoCH)
+      skipSmcPoiFilters = true;
+      forceMarketEntry = true;
+      const lookback = 48;
+      if (i >= lookback) {
+        const curClose = candles[i].close;
+        const pastClose = candles[i - lookback].close;
+        const mom = curClose - pastClose;
+        const atr = computeAtrAt(candles, i, 14);
+        const e20 = mainEma20[i]?.value ?? curClose;
+        const e50 = mainEma50[i]?.value ?? curClose;
+        if (atr > curClose * 0.0004) {
+          const longMom = mom > 0.75 * atr && curClose > e20 && e20 > e50;
+          const shortMom = mom < -0.75 * atr && curClose < e20 && e20 < e50;
+          if (longMom || shortMom) {
+            const side: 'BUY' | 'SELL' = longMom ? 'BUY' : 'SELL';
+            const risk = atr * 2.0;
+            const targetMult = Math.max(config.minRiskReward, config.maxRiskRewardCap);
+            s = {
+              side,
+              entry: round2(curClose),
+              stopLoss: round2(side === 'BUY' ? curClose - risk : curClose + risk),
+              tp1: round2(side === 'BUY' ? curClose + risk * 1.2 : curClose - risk * 1.2),
+              tp2: round2(
+                side === 'BUY'
+                  ? curClose + risk * targetMult
+                  : curClose - risk * targetMult,
+              ),
+              riskReward: round2(targetMult),
+              entryRationaleAr: 'زخم زمني TSMOM',
+              entryRationaleEn: 'TSMOM momentum',
+              stopRationaleAr: '2×ATR',
+              stopRationaleEn: '2x ATR',
+              tp1RationaleAr: 'TP1 1:1.2',
+              tp1RationaleEn: 'TP1 1:1.2',
+              tp2RationaleAr: `TP2 1:${round2(targetMult)}`,
+              tp2RationaleEn: `TP2 1:${round2(targetMult)}`,
+              anchorSource: 'STRUCTURE_CLOSE',
+            };
+          }
+        }
+      }
+      if (!s) {
+        i++;
+        continue;
+      }
+    } else if (strategyEngine === 'SWEEP_CONTINUATION') {
+      // Mahadzva (2026) sweep continuation hypothesis: trade WITH the swept level break
+      skipSmcPoiFilters = true;
+      forceMarketEntry = true;
+      const sslBreak =
+        analysis.structure.liquiditySweep?.type === 'BULLISH_SSL_SWEEP' ||
+        analysis.session.asianSweep === 'SWEPT_LOW_BULLISH';
+      const bslBreak =
+        analysis.structure.liquiditySweep?.type === 'BEARISH_BSL_SWEEP' ||
+        analysis.session.asianSweep === 'SWEPT_HIGH_BEARISH';
+      if (sslBreak || bslBreak) {
+        const curClose = candles[i].close;
+        const atr = Math.max(computeAtrAt(candles, i, 14), curClose * 0.0005);
+        // Flip SMC reversal: low sweep -> SELL continuation, high sweep -> BUY continuation
+        const side: 'BUY' | 'SELL' = sslBreak ? 'SELL' : 'BUY';
+        const risk = atr * 1.5;
+        const targetMult = Math.min(Math.max(config.minRiskReward, 2.0), config.maxRiskRewardCap);
+        s = {
+          side,
+          entry: round2(curClose),
+          stopLoss: round2(side === 'BUY' ? curClose - risk : curClose + risk),
+          tp1: round2(side === 'BUY' ? curClose + risk * 1.2 : curClose - risk * 1.2),
+          tp2: round2(
+            side === 'BUY'
+              ? curClose + risk * targetMult
+              : curClose - risk * targetMult,
+          ),
+          riskReward: round2(targetMult),
+          entryRationaleAr: 'استمرار كسر السيولة',
+          entryRationaleEn: 'Sweep continuation',
+          stopRationaleAr: '1.5×ATR',
+          stopRationaleEn: '1.5x ATR',
+          tp1RationaleAr: 'TP1 1:1.2',
+          tp1RationaleEn: 'TP1 1:1.2',
+          tp2RationaleAr: `TP2 1:${round2(targetMult)}`,
+          tp2RationaleEn: `TP2 1:${round2(targetMult)}`,
+          anchorSource: 'STRUCTURE_CLOSE',
+        };
+      } else {
+        i++;
+        continue;
+      }
+    } else {
+      const compiledMatch = normalizedStrat ? analysis.activeCustomStrategy : null;
+      if (normalizedStrat && !compiledMatch?.triggered) {
+        i++;
+        continue;
+      }
+      const rawSetup = compiledMatch?.customSetup ?? analysis.setup;
+
+      const isCandidate =
+        rawSetup !== null &&
+        analysis.regime.volatilityState !== 'CRITICAL_SHOCK' &&
+        (analysis.confidence >= 45 ||
+          analysis.structure.activeFvg !== null ||
+          analysis.structure.orderBlock !== null ||
+          analysis.structure.doublePattern !== null ||
+          Boolean(compiledMatch?.triggered));
+
+      if (!isCandidate || !rawSetup) {
+        i++;
+        continue;
+      }
+      s = rawSetup;
     }
-    const rawSetup = compiledMatch?.customSetup ?? analysis.setup;
 
-    const isCandidate =
-      rawSetup !== null &&
-      analysis.regime.volatilityState !== 'CRITICAL_SHOCK' &&
-      (analysis.confidence >= 45 ||
-        analysis.structure.activeFvg !== null ||
-        analysis.structure.orderBlock !== null ||
-        analysis.structure.doublePattern !== null ||
-        Boolean(compiledMatch?.triggered));
-
-    if (!isCandidate || !rawSetup) {
-      i++;
-      continue;
-    }
-
-    const s = rawSetup;
-    if (s.status === 'INVALIDATED' || s.status === 'MISSED_RAN_AWAY') {
-      filteredOutCounts.missedOrInvalid++;
+    if (!s || s.status === 'INVALIDATED' || s.status === 'MISSED_RAN_AWAY') {
+      if (s) filteredOutCounts.missedOrInvalid++;
       i++;
       continue;
     }
@@ -601,65 +1022,67 @@ export function runStudioBacktest(
       filteredOutCounts.htf++;
       blocked = true;
     }
-    if (
-      config.requireActionableVerdict &&
-      analysis.verdict !== 'ENTER_BUY' &&
-      analysis.verdict !== 'ENTER_SELL'
-    ) {
-      filteredOutCounts.verdict++;
-      blocked = true;
-    }
-    if (
-      config.requireDisciplineGate &&
-      (!analysis.disciplineGate.approved ||
-        analysis.disciplineGate.score < config.minGateScore)
-    ) {
-      filteredOutCounts.gate++;
-      blocked = true;
-    }
-    if (config.requireLiquiditySweep && !sweepAligned) {
-      filteredOutCounts.liquiditySweep++;
-      blocked = true;
-    }
-    if (config.requireRejectionConfirm && !rejectionOrMsOk) {
-      filteredOutCounts.rejection++;
-      blocked = true;
-    }
+    if (!skipSmcPoiFilters) {
+      if (
+        config.requireActionableVerdict &&
+        analysis.verdict !== 'ENTER_BUY' &&
+        analysis.verdict !== 'ENTER_SELL'
+      ) {
+        filteredOutCounts.verdict++;
+        blocked = true;
+      }
+      if (
+        config.requireDisciplineGate &&
+        (!analysis.disciplineGate.approved ||
+          analysis.disciplineGate.score < config.minGateScore)
+      ) {
+        filteredOutCounts.gate++;
+        blocked = true;
+      }
+      if (config.requireLiquiditySweep && !sweepAligned) {
+        filteredOutCounts.liquiditySweep++;
+        blocked = true;
+      }
+      if (config.requireRejectionConfirm && !rejectionOrMsOk) {
+        filteredOutCounts.rejection++;
+        blocked = true;
+      }
 
-    const poiMode: PoiMatchMode = config.poiMatchMode ?? 'AND';
-    if (poiMode === 'OR' && config.requireOrderBlock && config.requireFvg) {
-      if (!hadOrderBlock && !hadFvg) {
-        filteredOutCounts.orderBlock++;
-        filteredOutCounts.fvg++;
-        blocked = true;
+      const poiMode: PoiMatchMode = config.poiMatchMode ?? 'AND';
+      if (poiMode === 'OR' && config.requireOrderBlock && config.requireFvg) {
+        if (!hadOrderBlock && !hadFvg) {
+          filteredOutCounts.orderBlock++;
+          filteredOutCounts.fvg++;
+          blocked = true;
+        }
+      } else {
+        if (config.requireOrderBlock && !hadOrderBlock) {
+          filteredOutCounts.orderBlock++;
+          blocked = true;
+        }
+        if (config.requireFvg && !hadFvg) {
+          filteredOutCounts.fvg++;
+          blocked = true;
+        }
       }
-    } else {
-      if (config.requireOrderBlock && !hadOrderBlock) {
-        filteredOutCounts.orderBlock++;
-        blocked = true;
-      }
-      if (config.requireFvg && !hadFvg) {
-        filteredOutCounts.fvg++;
-        blocked = true;
-      }
-    }
 
-    if (config.requirePremiumDiscount) {
-      const strongAlignedTrend =
-        analysis.regime.adx >= 25 &&
-        (isBuy
-          ? analysis.regime.regime === 'TRENDING_BULL'
-          : analysis.regime.regime === 'TRENDING_BEAR');
-      const okPd = strongAlignedTrend
-        ? isBuy
-          ? pdPct <= 75
-          : pdPct >= 25
-        : isBuy
-          ? pdPct <= 55
-          : pdPct >= 45;
-      if (!okPd) {
-        filteredOutCounts.premiumDiscount++;
-        blocked = true;
+      if (config.requirePremiumDiscount) {
+        const strongAlignedTrend =
+          analysis.regime.adx >= 25 &&
+          (isBuy
+            ? analysis.regime.regime === 'TRENDING_BULL'
+            : analysis.regime.regime === 'TRENDING_BEAR');
+        const okPd = strongAlignedTrend
+          ? isBuy
+            ? pdPct <= 75
+            : pdPct >= 25
+          : isBuy
+            ? pdPct <= 55
+            : pdPct >= 45;
+        if (!okPd) {
+          filteredOutCounts.premiumDiscount++;
+          blocked = true;
+        }
       }
     }
 
@@ -681,7 +1104,9 @@ export function runStudioBacktest(
 
     // Real-fill execution engine (ZERO phantom fills)
     const isMarketEntry =
-      execMode === 'NEXT_BAR_OPEN' || s.anchorSource === 'STRUCTURE_CLOSE';
+      forceMarketEntry ||
+      execMode === 'NEXT_BAR_OPEN' ||
+      s.anchorSource === 'STRUCTURE_CLOSE';
     let fillIdx = -1;
     let fillPrice = 0;
     let fillType: 'LIMIT' | 'MARKET' = isMarketEntry ? 'MARKET' : 'LIMIT';
@@ -832,11 +1257,24 @@ export function runStudioBacktest(
       rawR = hitTp1 && config.breakevenAtTp1 ? 0.5 * tp1R + 0.5 * markR : markR;
     }
 
+    const holdHours = Math.max(
+      0,
+      (candles[exitIdx].time - candles[fillIdx].time) / 3600,
+    );
+    const costBreakdown = estimateRoundTripCostPerUnit({
+      symbol: config.symbol,
+      entryPrice: fillPrice,
+      stopDistance: realRisk,
+      costProfile,
+      slippageBps: config.slippageBps,
+      holdHours,
+    });
     const roundTripFrictionR =
-      config.slippageBps > 0
-        ? ((config.slippageBps / 10_000) * fillPrice * 2) / realRisk
-        : 0;
+      realRisk > 0 ? costBreakdown.totalCostPerUnit / realRisk : 0;
     const netTradeR = round2(rawR - roundTripFrictionR);
+
+    tradeCostsR.push(roundTripFrictionR);
+    tradeStopPcts.push(fillPrice > 0 ? realRisk / fillPrice : 0.003);
 
     tradesChrono.push({
       signalIndex: i,
@@ -861,7 +1299,7 @@ export function runStudioBacktest(
       barsHeld: Math.max(1, exitIdx - fillIdx),
     });
 
-    i = exitIdx + 1;
+    i = strategyEngine === 'TSMOM_TREND' ? exitIdx + 6 : exitIdx + 1;
   }
 
   const totalTrades = tradesChrono.length;
@@ -871,13 +1309,21 @@ export function runStudioBacktest(
 
   const winTrades = tradesChrono.filter((t) => t.rMultiple > 0);
   const lossTrades = tradesChrono.filter((t) => t.rMultiple < 0);
+  const tp2Wins = tradesChrono.filter((t) => t.outcome === 'TP2').length;
+  const tp1BePartials = tradesChrono.filter((t) => t.outcome === 'TP1_BE').length;
+  const slLosses = tradesChrono.filter((t) => t.outcome === 'SL').length;
+  const timeoutExits = tradesChrono.filter(
+    (t) => t.outcome === 'TIMEOUT' || t.outcome === 'EOD',
+  ).length;
   const wins = winTrades.length;
   const losses = lossTrades.length;
   const grossWin = winTrades.reduce((a, t) => a + t.rMultiple, 0);
   const grossLoss = Math.abs(lossTrades.reduce((a, t) => a + t.rMultiple, 0));
   const netR = round2(tradesChrono.reduce((a, t) => a + t.rMultiple, 0));
   const winRate = totalTrades > 0 ? Number(((wins / totalTrades) * 100).toFixed(1)) : 0;
-  const expectancyR = totalTrades > 0 ? round2(netR / totalTrades) : 0;
+  const winRateCi95 = wilsonConfidenceInterval(wins, totalTrades);
+  const expStats = computeExpectancyStats(tradesChrono.map((t) => t.rMultiple));
+  const expectancyR = expStats.meanR;
   const profitFactor =
     grossLoss > 0
       ? round2(grossWin / grossLoss)
@@ -886,6 +1332,22 @@ export function runStudioBacktest(
         : 0;
   const avgWinR = wins > 0 ? round2(grossWin / wins) : 0;
   const avgLossR = losses > 0 ? round2(-grossLoss / losses) : 0;
+  const totalCostR = round2(tradeCostsR.reduce((a, v) => a + v, 0));
+  const avgCostPctOf1R =
+    tradeCostsR.length > 0
+      ? Number(
+          ((tradeCostsR.reduce((a, v) => a + v, 0) / tradeCostsR.length) * 100).toFixed(1),
+        )
+      : 0;
+
+  const sharpeWarningAr =
+    totalTrades >= 5 && expStats.impliedAnnualSharpe > 3.5
+      ? `تنبيه إحصائي: نسبة Sharpe الضمنية (${expStats.impliedAnnualSharpe}) غير واقعية للأسواق السائلة (> 3.5) — تعكس غالباً صغر العيّنة أو تفاؤل افتراضات التنفيذ وليست ميزة مثبتة.`
+      : null;
+  const sharpeWarningEn =
+    totalTrades >= 5 && expStats.impliedAnnualSharpe > 3.5
+      ? `Sanity warning: implied annual Sharpe (${expStats.impliedAnnualSharpe}) exceeds 3.5 — likely small-sample variance or idealized execution, not durable market alpha.`
+      : null;
 
   const equityCurveR: number[] = [0];
   const drawdownCurveR: number[] = [0];
@@ -940,30 +1402,91 @@ export function runStudioBacktest(
     }))
     .sort((a, b) => b.netR - a.netR);
 
+  // Dumb Baselines: Seeded 200-trial Random Entry Placebo + Buy & Hold
+  const medianStopPct = (() => {
+    if (tradeStopPcts.length === 0) return 0.003;
+    const sorted = [...tradeStopPcts].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  })();
+  const buyRatio =
+    totalTrades > 0
+      ? tradesChrono.filter((t) => t.side === 'BUY').length / totalTrades
+      : 0.5;
+  const randomPlacebo = runRandomEntryPlacebo({
+    candles,
+    startIdx,
+    tradesCount: totalTrades,
+    buyRatio,
+    stopPct: medianStopPct,
+    targetRr: Math.min(config.maxRiskRewardCap, 2.5),
+    breakevenAtTp1: config.breakevenAtTp1,
+    maxHoldBars,
+    symbol: config.symbol,
+    costProfile,
+    slippageBps: config.slippageBps,
+    strategyExpectancyR: expectancyR,
+    strategyNetR: netR,
+    hasStrategyTrades: totalTrades > 0,
+  });
+  const buyAndHold = computeBuyAndHold(candles, startIdx);
+
+  // 70/30 In-Sample vs Locked Holdout Audit
+  const splitIdx = startIdx + Math.floor((candles.length - startIdx) * 0.7);
+  const inSampleTrades = tradesChrono.filter((t) => t.entryIndex < splitIdx);
+  const holdoutTrades = tradesChrono.filter((t) => t.entryIndex >= splitIdx);
+  const inSample = computeSplitMetrics(inSampleTrades, Math.max(0, splitIdx - startIdx));
+  const holdout = computeSplitMetrics(holdoutTrades, Math.max(0, candles.length - splitIdx));
+  const holdoutAudit: HoldoutAudit = {
+    splitRatio: 0.7,
+    inSample,
+    holdout,
+    degraded:
+      inSample.trades >= 3 &&
+      holdout.trades >= 3 &&
+      inSample.expectancyR > 0 &&
+      holdout.expectancyR <= 0,
+  };
+
   let verdict: BacktestVerdict;
   let verdictAr: string;
   let verdictEn: string;
-  if (totalTrades < 5) {
+  if (totalTrades < 30) {
     verdict = 'INSUFFICIENT_SAMPLE';
-    verdictAr = 'عيّنة صغيرة (< 5 صفقات) — زِد عدد الشموع أو خفّف أحد الفلاتر.';
-    verdictEn = 'Small sample (< 5 trades) — increase bars or relax one filter.';
+    verdictAr = `عيّنة صغيرة (${totalTrades} < 30 صفقة) — لا يمكن إثبات أي ميزة إحصائية. زِد الشموع أو اجمع سجل إشارات حي (200 صفقة).`;
+    verdictEn = `Insufficient sample (${totalTrades} < 30 trades) — cannot distinguish skill from chance.`;
   } else if (
-    profitFactor >= 1.4 &&
+    totalTrades >= 100 &&
     expectancyR > 0.1 &&
-    winRate >= 45 &&
-    maxDrawdownR <= 6
+    expStats.pValue < 0.05 &&
+    profitFactor >= 1.25 &&
+    randomPlacebo.alphaVsRandomR > 0 &&
+    !holdoutAudit.degraded
   ) {
     verdict = 'READY';
-    verdictAr = 'الاستراتيجية متوازنة وجاهزة للتداول التجريبي/الفعلي بإدارة مخاطر 1%.';
-    verdictEn = 'Edge looks robust and ready for forward testing at 1% risk.';
+    verdictAr =
+      'اجتازت الفحص الأولي (≥100 صفقة، p < 0.05، تفوّق على العشوائي وخارج العينة) — مؤهّلة للاختبار الأمامي المجمّد بمخاطرة ≤1%.';
+    verdictEn =
+      'Passes initial screening (n≥100, p<0.05, beats random & holdout) — eligible for frozen forward test at ≤1% risk.';
+  } else if (
+    totalTrades >= 30 &&
+    expectancyR > 0 &&
+    randomPlacebo.alphaVsRandomR > 0
+  ) {
+    verdict = 'PRELIMINARY';
+    verdictAr =
+      'مؤشر أولي فقط (< 100 صفقة أو غير دال إحصائياً بعد أو تراجع خارج العينة) — لا تعتمدها قبل اختبار أمامي مجمّد.';
+    verdictEn =
+      'Preliminary only (<100 trades, p≥0.05, or holdout degraded) — freeze config and log 200 live signals before trusting.';
   } else if (netR > 0) {
     verdict = 'NEEDS_TUNING';
-    verdictAr = 'مربحة مبدئياً لكنها تحتاج ضبط الفلاتر لتحسين معامل الربح أو تقليل التراجع.';
-    verdictEn = 'Modestly profitable — tune filters to lift PF or trim drawdown.';
+    verdictAr =
+      'مربحة مبدئياً لكنها لم تتفوّق على خط الأساس العشوائي أو تحتاج تحسين معامل الربح بعد التكاليف.';
+    verdictEn =
+      'Marginally positive net of costs, but does not beat random-entry placebo.';
   } else {
     verdict = 'UNPROFITABLE';
-    verdictAr = 'غير مربحة في هذه الفترة — لا يُنصح بتداولها قبل تعديل الشروط.';
-    verdictEn = 'Unprofitable in this window — do not trade live without revision.';
+    verdictAr = 'غير مربحة بعد التكاليف الواقعية في هذه الفترة — لا يُنصح بتداولها.';
+    verdictEn = 'Unprofitable net of broker costs in this window — do not trade live.';
   }
 
   return {
@@ -984,9 +1507,23 @@ export function runStudioBacktest(
     totalTrades,
     wins,
     losses,
+    tp2Wins,
+    tp1BePartials,
+    slLosses,
+    timeoutExits,
     winRate,
+    winRateCi95,
     netR,
     expectancyR,
+    tStat: expStats.tStat,
+    pValue: expStats.pValue,
+    impliedAnnualSharpe: expStats.impliedAnnualSharpe,
+    sharpeWarningAr,
+    sharpeWarningEn,
+    avgCostPctOf1R,
+    totalCostR,
+    costProfileUsed: costProfile,
+    strategyEngineUsed: strategyEngine,
     profitFactor,
     avgWinR,
     avgLossR,
@@ -998,6 +1535,11 @@ export function runStudioBacktest(
     drawdownCurveR,
     sessionBreakdown,
     filteredOutCounts,
+    benchmarks: {
+      randomPlacebo,
+      buyAndHold,
+    },
+    holdoutAudit,
     verdict,
     verdictAr,
     verdictEn,

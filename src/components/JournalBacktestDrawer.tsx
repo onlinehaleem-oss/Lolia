@@ -177,7 +177,7 @@ export function JournalBacktestDrawer({
     if (!open) return;
     const controller = new AbortController();
     setSignalsLoading(true);
-    void fetch('/api/signals?limit=30&grade=1', { signal: controller.signal })
+    void fetch('/api/signals?limit=200&grade=1', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then(
         (
@@ -800,59 +800,112 @@ export function JournalBacktestDrawer({
         {tab === 'signals' && (
           <div className="mt-4 space-y-3">
             {scoreboard && (
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {[
-                  {
-                    label: isAr ? 'نسبة النجاح الحية' : 'Win Rate',
-                    val: `${scoreboard.winRate}%`,
-                    sub: `${scoreboard.wins}W / ${scoreboard.losses}L`,
-                    cls:
-                      scoreboard.winRate >= 50
-                        ? 'text-emerald-300'
-                        : scoreboard.gradedCount === 0
-                          ? 'text-[#a1a1aa]'
-                          : 'text-amber-300',
-                  },
-                  {
-                    label: isAr ? 'تحقيق TP1' : 'TP1 Hit %',
-                    val: `${scoreboard.tp1HitRate}%`,
-                    sub: `${scoreboard.openCount} ${isAr ? 'مفتوحة' : 'open'}`,
-                    cls: 'text-[#F5B82E]',
-                  },
-                  {
-                    label: isAr ? 'صافي R المحقق' : 'Net R',
-                    val: `${scoreboard.netR >= 0 ? '+' : ''}${scoreboard.netR}R`,
-                    sub: `Avg ${scoreboard.avgR >= 0 ? '+' : ''}${scoreboard.avgR}R`,
-                    cls:
-                      scoreboard.netR > 0
-                        ? 'text-emerald-300'
-                        : scoreboard.netR < 0
-                          ? 'text-red-300'
-                          : 'text-white',
-                  },
-                  {
-                    label: isAr ? 'الإشارات المقيّمة' : 'Graded',
-                    val: `${scoreboard.gradedCount}`,
-                    sub: `${scoreboard.totalActionable} ${isAr ? 'قابلة للقياس' : 'actionable'}`,
-                    cls: 'text-white',
-                  },
-                ].map((k) => (
-                  <div
-                    key={k.label}
-                    className="rounded-xl border border-[#1e1e22] bg-[#101013] p-2.5"
-                  >
-                    <div className="text-[10px] text-[#a1a1aa]">{k.label}</div>
-                    <div
-                      className={`mt-1 font-mono text-base font-extrabold tabular-nums ${k.cls}`}
-                      dir="ltr"
-                    >
-                      {k.val}
-                    </div>
-                    <div className="font-mono text-[10px] text-[#71717a]" dir="ltr">
-                      {k.sub}
-                    </div>
+              <div className="space-y-2.5">
+                {/* Forward Test Sample Progress (N / 200) */}
+                <div className="rounded-xl border border-[#24242d] bg-[#0b0b10] p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-[#F5B82E]">
+                      {isAr
+                        ? 'تقدّم عيّنة الاختبار الأمامي (بعد التكاليف)'
+                        : 'Forward-Test Sample Progress (Net of Costs)'}
+                    </span>
+                    <span className="font-mono text-[11px] font-bold text-white" dir="ltr">
+                      {scoreboard.gradedCount} / {scoreboard.forwardSampleTarget}
+                    </span>
                   </div>
-                ))}
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#1a1a22]">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        scoreboard.gradedCount >= scoreboard.forwardSampleTarget
+                          ? 'bg-emerald-400'
+                          : scoreboard.gradedCount >= 30
+                            ? 'bg-[#F5B82E]'
+                            : 'bg-sky-400'
+                      }`}
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (scoreboard.gradedCount /
+                              Math.max(1, scoreboard.forwardSampleTarget)) *
+                              100,
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  {scoreboard.gradedCount < 30 && (
+                    <p className="mt-1.5 text-[11px] text-amber-200/90">
+                      {isAr
+                        ? `عيّنة غير كافية للاستنتاج الإحصائي (${scoreboard.gradedCount} صفقة منتهية فقط) — اترك السجل يجمع 200 صفقة قبل الحكم على الدقة.`
+                        : `Insufficient sample (${scoreboard.gradedCount} resolved) — collect 200 forward-logged trades before judging accuracy.`}
+                    </p>
+                  )}
+                </div>
+
+                {/* Expectancy-First Scoreboard */}
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {[
+                    {
+                      label: isAr ? 'التوقع / صفقة (صافي)' : 'Expectancy (Net)',
+                      val: `${scoreboard.avgR >= 0 ? '+' : ''}${scoreboard.avgR}R`,
+                      sub: `t=${scoreboard.tStat} · p=${scoreboard.pValue}`,
+                      cls:
+                        scoreboard.avgR > 0
+                          ? 'text-emerald-300'
+                          : scoreboard.avgR < 0
+                            ? 'text-red-300'
+                            : 'text-white',
+                    },
+                    {
+                      label: isAr ? 'نسبة النجاح + CI 95%' : 'Win Rate [95% CI]',
+                      val: `${scoreboard.winRate}%`,
+                      sub:
+                        scoreboard.gradedCount > 0
+                          ? `[${scoreboard.winRateCi95.lowerPct}%–${scoreboard.winRateCi95.upperPct}%] n=${scoreboard.gradedCount}`
+                          : 'n=0',
+                      cls:
+                        scoreboard.gradedCount < 30
+                          ? 'text-[#a1a1aa]'
+                          : scoreboard.winRate >= 50
+                            ? 'text-emerald-300'
+                            : 'text-amber-300',
+                    },
+                    {
+                      label: isAr ? 'TP2 مقابل TP1→BE' : 'TP2 vs TP1→BE',
+                      val: `${scoreboard.tp2Count} / ${scoreboard.tp1BeCount}`,
+                      sub: `SL ${scoreboard.losses} · Open ${scoreboard.openCount}`,
+                      cls: 'text-[#F5B82E]',
+                    },
+                    {
+                      label: isAr ? 'صافي R (Raw ECN)' : 'Net R (Net)',
+                      val: `${scoreboard.netR >= 0 ? '+' : ''}${scoreboard.netR}R`,
+                      sub: `${scoreboard.totalActionable} ${isAr ? 'مُسجّلة' : 'logged'}`,
+                      cls:
+                        scoreboard.netR > 0
+                          ? 'text-emerald-300'
+                          : scoreboard.netR < 0
+                            ? 'text-red-300'
+                            : 'text-white',
+                    },
+                  ].map((k) => (
+                    <div
+                      key={k.label}
+                      className="rounded-xl border border-[#1e1e22] bg-[#101013] p-2.5"
+                    >
+                      <div className="text-[10px] text-[#a1a1aa]">{k.label}</div>
+                      <div
+                        className={`mt-1 font-mono text-base font-extrabold tabular-nums ${k.cls}`}
+                        dir="ltr"
+                      >
+                        {k.val}
+                      </div>
+                      <div className="font-mono text-[10px] text-[#71717a]" dir="ltr">
+                        {k.sub}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               </div>
             )}
 

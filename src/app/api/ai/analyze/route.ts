@@ -3,13 +3,13 @@ import { z } from 'zod';
 import { runGeminiAnalyst } from '@/lib/ai/geminiAnalyst';
 import { findModelOption } from '@/lib/ai/providers';
 import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
+import { logVerifiedSignalSnapshot } from '@/lib/journal/signalLogger';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import { fetchDailyCandles, getMarketCandles } from '@/lib/market/providers';
 import type { Candle } from '@/lib/market/types';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import { computeHtfBias } from '@/lib/strategy/goldPlaybook';
-import { createAdminSupabaseClient } from '@/lib/supabase/server';
 
 const candleSchema = z
   .object({
@@ -109,15 +109,14 @@ const bodySchema = z.object({
   dailyLossLocked: z.boolean().optional(),
   customStrategies: z.array(customStrategySchema).max(40).optional(),
   disabledBuiltinIds: z.array(z.string().max(120)).max(30).optional(),
+  frozenConfigId: z.string().max(64).optional(),
+  configHash: z.string().max(32).optional(),
   forceRefresh: z.boolean().optional(),
   provider: z
     .enum(['groq', 'nvidia', 'opencode', 'gemini', 'custom', 'deterministic'])
     .optional(),
   model: z.string().max(120).optional(),
 });
-
-// Track last persisted snapshot per symbol:timeframe:candleTime to stop duplicate DB writes
-const recentSnapshotKeys = new Map<string, number>();
 
 export async function POST(request: Request) {
   const auth = await requireAuthorizedUser();
@@ -211,52 +210,49 @@ export async function POST(request: Request) {
       signal: request.signal,
     });
 
-    // Persist deduped server-verified signal snapshots (never cache hits or synthetic client candles)
-    const isFreshSnapshot = !response.cached && !usedClientCandles;
-    if (isFreshSnapshot && response.analysis.lastCandleTime > 0) {
-      const dedupeKey = `${parsed.data.symbol}:${parsed.data.timeframe}:${response.analysis.lastCandleTime}:${response.analysis.verdict}`;
-      const now = Date.now();
-      if (recentSnapshotKeys.size > 300) recentSnapshotKeys.clear();
-      if (!recentSnapshotKeys.has(dedupeKey)) {
-        recentSnapshotKeys.set(dedupeKey, now);
+    // Persist deduped before-the-fact signal snapshots.
+    // When client candles are supplied, cross-verify lastPrice against server feed (0 Twelve Data credits).
+    if (!response.cached && response.analysis.lastCandleTime > 0) {
+      let verifiedForLog = !usedClientCandles;
+      let sourceFeed = usedClientCandles ? 'client-verified' : 'server-live';
+      if (usedClientCandles) {
         try {
-          const admin = createAdminSupabaseClient();
-          if (admin) {
-            const { error: insertErr } = await admin.from('signal_snapshots').insert({
-              symbol: parsed.data.symbol,
-              timeframe: parsed.data.timeframe,
-              verdict: response.analysis.verdict,
-              confidence: Math.round(response.analysis.confidence),
-              entry_price: response.analysis.setup?.entry ?? null,
-              stop_loss: response.analysis.setup?.stopLoss ?? null,
-              tp1: response.analysis.setup?.tp1 ?? null,
-              tp2: response.analysis.setup?.tp2 ?? null,
-              risk_reward: response.analysis.setup?.riskReward ?? null,
-              headline_ar: response.analysis.headlineAr,
-              headline_en: response.analysis.headlineEn,
-              payload: {
-                source: response.source,
-                provider: response.provider,
-                model: response.model,
-                latencyMs: response.latencyMs,
-                lastPrice: response.analysis.lastPrice,
-                regime: response.analysis.regime.regime,
-                adx: response.analysis.regime.adx,
-                session: response.analysis.session.activeSession,
-                gateScore: response.analysis.disciplineGate.score,
-                citedStrategies: response.analysis.citedStrategies,
-                grade: response.analysis.signalQuality?.grade ?? null,
-                qualityScore: response.analysis.signalQuality?.score ?? null,
-                playbookMode: response.analysis.playbookMode ?? null,
-              },
-            });
-            if (insertErr) {
-              console.error('signal_snapshots insert failed:', insertErr.message);
-            }
+          const checkFeed = await getMarketCandles(
+            parsed.data.symbol,
+            parsed.data.timeframe,
+            5,
+            { preferSpot: false },
+          );
+          const serverPrice = checkFeed.lastPrice;
+          const clientPrice = response.analysis.lastPrice;
+          if (
+            Number.isFinite(serverPrice) &&
+            serverPrice > 0 &&
+            Number.isFinite(clientPrice) &&
+            clientPrice > 0 &&
+            Math.abs(clientPrice - serverPrice) / serverPrice <= 0.025
+          ) {
+            verifiedForLog = true;
+            sourceFeed = `client-verified:${checkFeed.provider}`;
           }
-        } catch (err) {
-          console.error('signal_snapshots insert error:', err instanceof Error ? err.message : err);
+        } catch {
+          verifiedForLog = false;
         }
+      }
+
+      if (verifiedForLog) {
+        await logVerifiedSignalSnapshot({
+          symbol: parsed.data.symbol,
+          timeframe: parsed.data.timeframe,
+          analysis: response.analysis,
+          source: response.source,
+          provider: response.provider,
+          model: response.model,
+          latencyMs: response.latencyMs,
+          sourceFeed,
+          frozenConfigId: parsed.data.frozenConfigId ?? null,
+          configHash: parsed.data.configHash ?? null,
+        });
       }
     }
 

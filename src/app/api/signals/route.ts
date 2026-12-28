@@ -21,7 +21,7 @@ export async function GET(request: Request) {
       : 30;
   const shouldGrade = searchParams.get('grade') === '1';
   const limit = Number.isFinite(limitParsed)
-    ? Math.min(Math.max(Math.round(limitParsed), 1), 60)
+    ? Math.min(Math.max(Math.round(limitParsed), 1), 250)
     : 30;
 
   const { data, error } = await auth.supabase
@@ -82,6 +82,7 @@ export async function GET(request: Request) {
   const { signals: gradedSignals, scoreboard } = gradeSignalsAgainstCandles(
     rows,
     candlesBySymbolTf,
+    { costProfile: 'RAW_ECN' },
   );
 
   return NextResponse.json(

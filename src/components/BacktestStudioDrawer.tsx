@@ -6,9 +6,11 @@ import {
   CheckCircle2,
   FlaskConical,
   Loader2,
+  Lock,
   Play,
   ShieldAlert,
   TrendingUp,
+  Unlock,
   X,
 } from 'lucide-react';
 import type { Lang } from '@/config/brand';
@@ -18,15 +20,25 @@ import {
   type BacktestFilterConfig,
   type BacktestStudioResult,
   type BacktestVerdict,
+  type StrategyEngineMode,
 } from '@/lib/backtest/smcBacktester';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { SymbolId, Timeframe } from '@/lib/market/types';
 import {
+  BROKER_COST_PROFILES,
+  hashFrozenConfig,
+  type BrokerCostProfileId,
+} from '@/lib/quant/statsAndCosts';
+import {
+  clearFrozenForwardProfile,
   loadBacktestStudioPrefs,
+  loadFrozenForwardProfile,
   saveBacktestStudioPrefs,
+  saveFrozenForwardProfile,
+  type FrozenForwardProfile,
 } from '@/lib/prefs/viewPrefs';
 
-type CompareMode = 'none' | 'baseline' | 'assets' | 'timeframes';
+type CompareMode = 'none' | 'baseline' | 'assets' | 'timeframes' | 'strategies';
 
 interface ComparisonItem {
   id: string;
@@ -79,8 +91,14 @@ function verdictStyle(v: BacktestVerdict): {
     case 'READY':
       return {
         cls: 'border-emerald-500/50 bg-emerald-500/10 text-emerald-200',
-        labelAr: 'جاهزة للتطبيق التجريبي',
-        labelEn: 'READY',
+        labelAr: 'مؤهّلة للاختبار الأمامي',
+        labelEn: 'PASSES SCREENING',
+      };
+    case 'PRELIMINARY':
+      return {
+        cls: 'border-sky-400/50 bg-sky-500/10 text-sky-200',
+        labelAr: 'مؤشر أولي فقط',
+        labelEn: 'PRELIMINARY',
       };
     case 'NEEDS_TUNING':
       return {
@@ -251,6 +269,29 @@ export function BacktestStudioDrawer({
   const [result, setResult] = useState<BacktestStudioResult | null>(null);
   const [comparisons, setComparisons] = useState<ComparisonItem[]>([]);
   const [latencyMs, setLatencyMs] = useState<number>(0);
+  const [frozenProfile, setFrozenProfile] = useState<FrozenForwardProfile | null>(null);
+
+  useEffect(() => {
+    setFrozenProfile(loadFrozenForwardProfile());
+  }, []);
+
+  const handleToggleFreeze = () => {
+    if (frozenProfile) {
+      clearFrozenForwardProfile();
+      setFrozenProfile(null);
+      return;
+    }
+    const configHash = hashFrozenConfig(config);
+    const next: FrozenForwardProfile = {
+      id: `freeze-${Date.now()}`,
+      configHash,
+      frozenAt: new Date().toISOString(),
+      targetTrades: 200,
+      config,
+    };
+    saveFrozenForwardProfile(next);
+    setFrozenProfile(next);
+  };
 
   const currentSig = useMemo(
     () => JSON.stringify({ config, compareMode, selectedStrategyId }),
@@ -622,8 +663,96 @@ export function BacktestStudioDrawer({
                 </option>
                 <option value="assets">GOLD vs BTC</option>
                 <option value="timeframes">M5 vs M15 vs H1</option>
+                <option value="strategies">
+                  {isAr ? 'SMC vs استمرار vs TSMOM' : 'SMC vs Sweep vs TSMOM'}
+                </option>
               </select>
             </label>
+          </div>
+
+          {/* Research Engine, Broker Cost Profile & Freeze Forward Config Bar */}
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <label className="space-y-1">
+              <span className="text-[10px] font-semibold text-[#a1a1aa]">
+                {isAr ? 'محرك الاستراتيجية' : 'Strategy Engine'}
+              </span>
+              <select
+                value={config.strategyEngine ?? 'SMC_REVERSAL'}
+                onChange={(e) =>
+                  updateConfig((p) => ({
+                    ...p,
+                    strategyEngine: e.target.value as StrategyEngineMode,
+                  }))
+                }
+                className="min-h-[40px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 text-xs font-bold text-white focus:border-[#F5B82E] focus:outline-none"
+              >
+                <option value="SMC_REVERSAL">
+                  {isAr ? 'انعكاس SMC (الافتراضي)' : 'SMC Reversal (Default)'}
+                </option>
+                <option value="SWEEP_CONTINUATION">
+                  {isAr ? 'استمرار السيولة (Mahadzva)' : 'Sweep Continuation (Mahadzva)'}
+                </option>
+                <option value="TSMOM_TREND">
+                  {isAr ? 'زخم زمني TSMOM (Trend)' : 'TSMOM Trend Following'}
+                </option>
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] font-semibold text-[#a1a1aa]">
+                {isAr ? 'تكاليف الوسيط الحقيقية' : 'Broker Cost Model'}
+              </span>
+              <select
+                value={config.costProfile ?? 'RAW_ECN'}
+                onChange={(e) =>
+                  updateConfig((p) => ({
+                    ...p,
+                    costProfile: e.target.value as BrokerCostProfileId,
+                  }))
+                }
+                className="min-h-[40px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 text-xs font-bold text-white focus:border-[#F5B82E] focus:outline-none"
+              >
+                {(Object.keys(BROKER_COST_PROFILES) as BrokerCostProfileId[]).map((id) => (
+                  <option key={id} value={id}>
+                    {isAr
+                      ? BROKER_COST_PROFILES[id].labelAr
+                      : BROKER_COST_PROFILES[id].labelEn}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <div className="flex flex-col justify-end space-y-1">
+              <span className="text-[10px] font-semibold text-[#a1a1aa]">
+                {isAr ? 'تجميد للاختبار الأمامي (200)' : 'Forward-Test Lock (200)'}
+              </span>
+              <button
+                type="button"
+                onClick={handleToggleFreeze}
+                className={`flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-extrabold transition cursor-pointer ${
+                  frozenProfile
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/20'
+                    : 'border-[#F5B82E]/50 bg-[#F5B82E]/10 text-[#F5B82E] hover:bg-[#F5B82E]/20'
+                }`}
+              >
+                {frozenProfile ? (
+                  <>
+                    <Lock className="h-3.5 w-3.5 shrink-0" />
+                    <span className="font-mono" dir="ltr">
+                      #{frozenProfile.configHash}
+                    </span>
+                    <Unlock className="ms-1 h-3 w-3 opacity-70" />
+                  </>
+                ) : (
+                  <>
+                    <Lock className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      {isAr ? 'تجميد الإعداد (200 صفقة)' : 'Freeze Config (200)'}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {/* Institutional Filter Toggles */}
@@ -908,47 +1037,69 @@ export function BacktestStudioDrawer({
                 </div>
               )}
 
-              {/* 6 Symmetrical KPI Cards */}
+              {result.sharpeWarningAr && (
+                <div className="flex items-start gap-2 rounded-xl border border-red-500/50 bg-red-500/15 px-3 py-2 text-[11px] font-bold text-red-100">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />
+                  <span>{isAr ? result.sharpeWarningAr : result.sharpeWarningEn}</span>
+                </div>
+              )}
+
+              {/* 6 Expectancy-First Statistically Honest KPI Cards */}
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
                 {[
                   {
-                    label: isAr ? 'نسبة النجاح' : 'Win Rate',
-                    val: `${result.winRate}%`,
-                    sub: `${result.wins}W / ${result.losses}L`,
-                    cls: result.winRate >= 50 ? 'text-emerald-300' : 'text-amber-200',
-                  },
-                  {
-                    label: isAr ? 'معامل الربح' : 'Profit Factor',
-                    val: result.profitFactor.toFixed(2),
-                    sub:
-                      result.profitFactor >= 1.4
-                        ? isAr ? 'قوي' : 'Strong'
-                        : isAr ? 'يحتاج مراجعة' : 'Check',
-                    cls: result.profitFactor >= 1.4 ? 'text-[#F5B82E]' : 'text-white',
-                  },
-                  {
-                    label: isAr ? 'صافي العائد' : 'Net R',
-                    val: `${result.netR >= 0 ? '+' : ''}${result.netR}R`,
-                    sub: `AvgW ${result.avgWinR}R`,
-                    cls: result.netR >= 0 ? 'text-emerald-300' : 'text-red-300',
-                  },
-                  {
-                    label: isAr ? 'التوقع / صفقة' : 'Expectancy',
+                    label: isAr ? 'التوقع / صفقة (صافي)' : 'Expectancy (Net)',
                     val: `${result.expectancyR >= 0 ? '+' : ''}${result.expectancyR}R`,
-                    sub: `AvgL ${result.avgLossR}R`,
-                    cls: result.expectancyR >= 0 ? 'text-emerald-300' : 'text-red-300',
+                    sub: `t=${result.tStat} · p=${result.pValue}`,
+                    cls:
+                      result.expectancyR > 0
+                        ? 'text-emerald-300'
+                        : result.expectancyR < 0
+                          ? 'text-red-300'
+                          : 'text-white',
                   },
                   {
-                    label: isAr ? 'أقصى تراجع' : 'Max DD',
+                    label: isAr ? 'نسبة النجاح [CI 95%]' : 'Win Rate [95% CI]',
+                    val: `${result.winRate}%`,
+                    sub: `[${result.winRateCi95.lowerPct}%–${result.winRateCi95.upperPct}%] n=${result.totalTrades}`,
+                    cls:
+                      result.totalTrades < 30
+                        ? 'text-[#a1a1aa]'
+                        : result.winRate >= 50
+                          ? 'text-emerald-300'
+                          : 'text-amber-200',
+                  },
+                  {
+                    label: isAr ? 'TP2 مقابل TP1→BE' : 'TP2 vs TP1→BE',
+                    val: `${result.tp2Wins} / ${result.tp1BePartials}`,
+                    sub: `SL ${result.slLosses} · TO ${result.timeoutExits}`,
+                    cls: 'text-[#F5B82E]',
+                  },
+                  {
+                    label: isAr ? 'تفوّق على العشوائي' : 'Alpha vs Random',
+                    val: `${result.benchmarks.randomPlacebo.alphaVsRandomR >= 0 ? '+' : ''}${result.benchmarks.randomPlacebo.alphaVsRandomR}R`,
+                    sub: `P${result.benchmarks.randomPlacebo.percentileRank} (${result.benchmarks.randomPlacebo.trials} trials)`,
+                    cls:
+                      result.benchmarks.randomPlacebo.alphaVsRandomR > 0
+                        ? 'text-emerald-300'
+                        : 'text-red-300',
+                  },
+                  {
+                    label: isAr ? 'تكلفة الوسيط / 1R' : 'Cost % of 1R',
+                    val: `${result.avgCostPctOf1R}%`,
+                    sub: `Total -${result.totalCostR}R`,
+                    cls:
+                      result.avgCostPctOf1R >= 10
+                        ? 'text-red-300'
+                        : result.avgCostPctOf1R >= 6
+                          ? 'text-amber-200'
+                          : 'text-emerald-300',
+                  },
+                  {
+                    label: isAr ? 'أقصى تراجع / صافي' : 'Max DD / Net R',
                     val: `-${result.maxDrawdownR}R`,
-                    sub: `≈ -${result.maxDrawdownPct}%`,
+                    sub: `Net ${result.netR >= 0 ? '+' : ''}${result.netR}R · PF ${result.profitFactor.toFixed(2)}`,
                     cls: result.maxDrawdownR <= 5 ? 'text-amber-200' : 'text-red-300',
-                  },
-                  {
-                    label: isAr ? 'الصفقات والتفعيل' : 'Trades / Fill %',
-                    val: String(result.totalTrades),
-                    sub: `${result.fillRatePct}% fill · ${result.unfilledOrders} exp`,
-                    cls: 'text-white',
                   },
                 ].map((k) => (
                   <div
@@ -967,6 +1118,109 @@ export function BacktestStudioDrawer({
                     </div>
                   </div>
                 ))}
+              </div>
+
+              {/* Dumb Baselines & 70/30 Holdout Audit */}
+              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                <div className="rounded-xl border border-[#1e1e22] bg-[#0c0c10] p-3 text-[11px]">
+                  <div className="mb-2 flex items-center justify-between font-bold text-[#d4d4d8]">
+                    <span>
+                      {isAr
+                        ? 'خطوط الأساس (عشوائي vs Buy & Hold)'
+                        : 'Dumb Baselines (Random vs Buy & Hold)'}
+                    </span>
+                    <span className="font-mono text-[9px] text-[#71717a]" dir="ltr">
+                      Sharpe≈{result.impliedAnnualSharpe}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 font-mono text-[10px]" dir="ltr">
+                    <div className="rounded-lg border border-[#1f1f27] bg-[#101016] p-2">
+                      <div className="text-[#a1a1aa]">RANDOM ENTRY (200)</div>
+                      <div className="mt-0.5 text-xs font-bold text-white">
+                        {result.benchmarks.randomPlacebo.meanExpectancyR >= 0 ? '+' : ''}
+                        {result.benchmarks.randomPlacebo.meanExpectancyR}R / trade
+                      </div>
+                      <div className="text-[#71717a]">
+                        WR {result.benchmarks.randomPlacebo.meanWinRate}% · α{' '}
+                        {result.benchmarks.randomPlacebo.alphaVsRandomR >= 0 ? '+' : ''}
+                        {result.benchmarks.randomPlacebo.alphaVsRandomR}R
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[#1f1f27] bg-[#101016] p-2">
+                      <div className="text-[#a1a1aa]">BUY & HOLD</div>
+                      <div
+                        className={`mt-0.5 text-xs font-bold ${
+                          result.benchmarks.buyAndHold.returnPct >= 0
+                            ? 'text-emerald-300'
+                            : 'text-red-300'
+                        }`}
+                      >
+                        {result.benchmarks.buyAndHold.returnPct >= 0 ? '+' : ''}
+                        {result.benchmarks.buyAndHold.returnPct}%
+                      </div>
+                      <div className="text-[#71717a]">
+                        Max DD -{result.benchmarks.buyAndHold.maxDrawdownPct}%
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  className={`rounded-xl border p-3 text-[11px] ${
+                    result.holdoutAudit.degraded
+                      ? 'border-red-500/45 bg-red-500/10'
+                      : 'border-[#1e1e22] bg-[#0c0c10]'
+                  }`}
+                >
+                  <div className="mb-2 flex items-center justify-between font-bold text-[#d4d4d8]">
+                    <span>
+                      {isAr
+                        ? 'فحص خارج العينة (70% تدريب / 30% محجوز)'
+                        : 'Out-of-Sample Split (70% IS / 30% Holdout)'}
+                    </span>
+                    {result.holdoutAudit.degraded && (
+                      <span className="rounded bg-red-500/25 px-1.5 py-0.5 font-mono text-[9px] font-bold text-red-200">
+                        {isAr ? 'مؤشر Curve-Fit!' : 'DEGRADED'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 font-mono text-[10px]" dir="ltr">
+                    <div className="rounded-lg border border-[#1f1f27] bg-[#101016] p-2">
+                      <div className="text-[#a1a1aa]">
+                        IN-SAMPLE ({result.holdoutAudit.inSample.bars}b)
+                      </div>
+                      <div className="mt-0.5 text-xs font-bold text-white">
+                        {result.holdoutAudit.inSample.expectancyR >= 0 ? '+' : ''}
+                        {result.holdoutAudit.inSample.expectancyR}R (n={result.holdoutAudit.inSample.trades})
+                      </div>
+                      <div className="text-[#71717a]">
+                        WR {result.holdoutAudit.inSample.winRate}% · PF{' '}
+                        {result.holdoutAudit.inSample.profitFactor}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-[#1f1f27] bg-[#101016] p-2">
+                      <div className="text-[#a1a1aa]">
+                        HOLDOUT ({result.holdoutAudit.holdout.bars}b)
+                      </div>
+                      <div
+                        className={`mt-0.5 text-xs font-bold ${
+                          result.holdoutAudit.holdout.expectancyR > 0
+                            ? 'text-emerald-300'
+                            : result.holdoutAudit.holdout.trades === 0
+                              ? 'text-[#a1a1aa]'
+                              : 'text-red-300'
+                        }`}
+                      >
+                        {result.holdoutAudit.holdout.expectancyR >= 0 ? '+' : ''}
+                        {result.holdoutAudit.holdout.expectancyR}R (n={result.holdoutAudit.holdout.trades})
+                      </div>
+                      <div className="text-[#71717a]">
+                        WR {result.holdoutAudit.holdout.winRate}% · PF{' '}
+                        {result.holdoutAudit.holdout.profitFactor}
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {/* Dual Equity & Underwater Drawdown Chart */}

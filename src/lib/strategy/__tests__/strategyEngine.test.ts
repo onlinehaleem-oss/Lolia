@@ -185,6 +185,26 @@ describe('Institutional Strategy Engine', () => {
     expect(highVol.volatilityMultiplier).toBe(0.5);
     expect(highVol.dollarRisk).toBe(50);
     expect(highVol.goldLots).toBe(0.05);
+    expect(highVol.actualRiskPercent).toBe(0.5);
+    expect(highVol.minLotTooWide).toBe(false);
+    expect(highVol.costPctOf1R).toBeGreaterThan(0);
+
+    // Small account with wide stop -> floors to 0 lot and flags minLotTooWide
+    const tinyAcct = calculatePositionSize({
+      symbol: 'XAUUSD',
+      accountEquity: 1000,
+      riskPercent: 0.5, // $5 budget
+      entry: 3600,
+      stopLoss: 3591, // $9 stop (0.01 lot would risk $9 > $5!)
+      tp1: 3611,
+      tp2: 3618,
+      volatilityState: 'NORMAL',
+    });
+    expect(tinyAcct.goldLots).toBe(0);
+    expect(tinyAcct.dollarRisk).toBe(0);
+    expect(tinyAcct.budgetRiskUsd).toBe(5);
+    expect(tinyAcct.minLotTooWide).toBe(true);
+    expect(tinyAcct.costPctOf1R).toBeCloseTo(1.78, 1);
   });
 
   it('filters active strategy modules by asset, regime, and enabled flag', () => {

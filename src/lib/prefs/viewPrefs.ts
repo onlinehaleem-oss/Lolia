@@ -4,9 +4,11 @@ import type {
   BacktestFilterConfig,
   ExecutionMode,
   PoiMatchMode,
+  StrategyEngineMode,
 } from '@/lib/backtest/smcBacktester';
 import type { ChartThemeId } from '@/lib/chart/chartThemes';
 import type { GoldFeedSource, SymbolId, Timeframe } from '@/lib/market/types';
+import type { BrokerCostProfileId } from '@/lib/quant/statsAndCosts';
 
 export const VIEW_PREFS_STORAGE_KEY = 'lolia:view-prefs:v1';
 export const VIEW_PREFS_COOKIE_NAME = 'lolia_view_prefs';
@@ -14,10 +16,19 @@ export const CHART_LAYERS_STORAGE_KEY = 'lolia:chart-layers:v1';
 export const CHART_HLINES_STORAGE_KEY = 'lolia:chart-hlines:v1';
 export const BACKTEST_PREFS_STORAGE_KEY = 'lolia:backtest-studio-prefs:v1';
 export const UI_TABS_STORAGE_KEY = 'lolia:ui-tabs:v1';
+export const FROZEN_PROFILE_STORAGE_KEY = 'lolia:frozen-forward-profile:v1';
 
 export type PersistedChartMode = 'lolia' | 'tv';
 export type PersistedChartStyle = 'candles' | 'ha' | 'area';
-export type BacktestCompareMode = 'none' | 'baseline' | 'assets' | 'timeframes';
+export type BacktestCompareMode = 'none' | 'baseline' | 'assets' | 'timeframes' | 'strategies';
+
+export interface FrozenForwardProfile {
+  id: string;
+  configHash: string;
+  frozenAt: string;
+  targetTrades: number;
+  config: BacktestFilterConfig;
+}
 
 export interface PersistedViewPrefs {
   symbol: SymbolId;
@@ -124,6 +135,18 @@ const VALID_COMPARE_MODES = new Set<BacktestCompareMode>([
   'baseline',
   'assets',
   'timeframes',
+  'strategies',
+]);
+const VALID_COST_PROFILES = new Set<BrokerCostProfileId>([
+  'RAW_ECN',
+  'FIXED_SPREAD',
+  'CFD_SWAP',
+  'ZERO',
+]);
+const VALID_STRATEGY_ENGINES = new Set<StrategyEngineMode>([
+  'SMC_REVERSAL',
+  'SWEEP_CONTINUATION',
+  'TSMOM_TREND',
 ]);
 const VALID_BARS = new Set<number>([300, 500, 750, 1000]);
 const VALID_EXEC_MODES = new Set<ExecutionMode>(['REALISTIC_LIMIT', 'NEXT_BAR_OPEN']);
@@ -480,6 +503,16 @@ export function parseBacktestStudioPrefs(
     slippageBps: asNumInRange(cfgRaw.slippageBps, 0, 25, 2),
     maxHoldBars: Math.round(asNumInRange(cfgRaw.maxHoldBars, 4, 200, 36)),
     directionFilter,
+    costProfile:
+      typeof cfgRaw.costProfile === 'string' &&
+      VALID_COST_PROFILES.has(cfgRaw.costProfile as BrokerCostProfileId)
+        ? (cfgRaw.costProfile as BrokerCostProfileId)
+        : 'RAW_ECN',
+    strategyEngine:
+      typeof cfgRaw.strategyEngine === 'string' &&
+      VALID_STRATEGY_ENGINES.has(cfgRaw.strategyEngine as StrategyEngineMode)
+        ? (cfgRaw.strategyEngine as StrategyEngineMode)
+        : 'SMC_REVERSAL',
     ...(typeof cfgRaw.strategyId === 'string' && cfgRaw.strategyId.length <= 120
       ? { strategyId: cfgRaw.strategyId }
       : {}),
@@ -579,4 +612,51 @@ export function updateUiTabsClient(patch: Partial<PersistedUiTabs>): PersistedUi
   };
   saveUiTabs(merged);
   return merged;
+}
+
+export function loadFrozenForwardProfile(): FrozenForwardProfile | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(FROZEN_PROFILE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<FrozenForwardProfile>;
+    if (
+      typeof parsed?.id === 'string' &&
+      typeof parsed?.configHash === 'string' &&
+      typeof parsed?.frozenAt === 'string' &&
+      parsed?.config
+    ) {
+      return {
+        id: parsed.id,
+        configHash: parsed.configHash,
+        frozenAt: parsed.frozenAt,
+        targetTrades:
+          typeof parsed.targetTrades === 'number' && parsed.targetTrades > 0
+            ? parsed.targetTrades
+            : 200,
+        config: parsed.config,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveFrozenForwardProfile(profile: FrozenForwardProfile): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(FROZEN_PROFILE_STORAGE_KEY, JSON.stringify(profile));
+  } catch {
+    // Ignore quota/privacy mode errors
+  }
+}
+
+export function clearFrozenForwardProfile(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(FROZEN_PROFILE_STORAGE_KEY);
+  } catch {
+    // Ignore quota/privacy mode errors
+  }
 }

@@ -1,4 +1,8 @@
 import type { SymbolId } from '@/lib/market/types';
+import {
+  estimateRoundTripCostPerUnit,
+  type BrokerCostProfileId,
+} from '@/lib/quant/statsAndCosts';
 import type { PositionSizePlan, VolatilityState } from './types';
 
 /**
@@ -15,6 +19,7 @@ export function calculatePositionSize(params: {
   tp1: number;
   tp2: number;
   volatilityState?: VolatilityState;
+  costProfile?: BrokerCostProfileId;
 }): PositionSizePlan {
   const safeEquity =
     Number.isFinite(params.accountEquity) && params.accountEquity > 0
@@ -36,7 +41,7 @@ export function calculatePositionSize(params: {
   const effectiveRiskPercent = Number(
     (Math.floor(safeRiskPct * volatilityMultiplier * 100) / 100).toFixed(2),
   );
-  const budgetRiskUsd = (safeEquity * effectiveRiskPercent) / 100;
+  const budgetRiskUsd = Number(((safeEquity * effectiveRiskPercent) / 100).toFixed(2));
 
   const validLevels =
     Number.isFinite(params.entry) &&
@@ -51,7 +56,12 @@ export function calculatePositionSize(params: {
       riskPercent: safeRiskPct,
       volatilityMultiplier,
       effectiveRiskPercent,
+      budgetRiskUsd,
       dollarRisk: 0,
+      actualRiskPercent: 0,
+      minLotTooWide: false,
+      estimatedCostPerUnit: 0,
+      costPctOf1R: 0,
       stopDistance: Number(stopDistance.toFixed(2)),
       units: 0,
       unitLabel: params.symbol === 'XAUUSD' ? 'oz' : 'BTC',
@@ -86,13 +96,34 @@ export function calculatePositionSize(params: {
       : Math.floor(rawUnits * 10_000) / 10_000;
 
   const actualDollarRisk = Number((quantizedUnits * stopDistance).toFixed(2));
+  const actualRiskPercent =
+    safeEquity > 0 ? Number(((actualDollarRisk / safeEquity) * 100).toFixed(2)) : 0;
+  const minLotTooWide =
+    params.symbol === 'XAUUSD' &&
+    (goldLots ?? 0) === 0 &&
+    budgetRiskUsd > 0 &&
+    stopDistance > 0;
+
+  const cost = estimateRoundTripCostPerUnit({
+    symbol: params.symbol,
+    entryPrice: params.entry,
+    stopDistance,
+    costProfile: params.costProfile ?? 'RAW_ECN',
+    slippageBps: 0,
+    holdHours: 0,
+  });
 
   return {
     accountEquity: safeEquity,
     riskPercent: safeRiskPct,
     volatilityMultiplier,
     effectiveRiskPercent,
+    budgetRiskUsd,
     dollarRisk: actualDollarRisk,
+    actualRiskPercent,
+    minLotTooWide,
+    estimatedCostPerUnit: cost.totalCostPerUnit,
+    costPctOf1R: cost.costPctOf1R,
     stopDistance: Number(stopDistance.toFixed(2)),
     units:
       params.symbol === 'XAUUSD'

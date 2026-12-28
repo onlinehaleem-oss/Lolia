@@ -320,18 +320,27 @@ export function DecisionRail({
   };
 
   const sizePlan = useMemo(() => {
-    if (!analysis.setup) return null;
+    const target = activePosition
+      ? {
+          entry: activePosition.entryPrice,
+          stopLoss: activePosition.stopLoss,
+          tp1: activePosition.tp1,
+          tp2: activePosition.tp2,
+        }
+      : analysis.setup;
+    if (!target) return null;
     return calculatePositionSize({
       symbol,
       accountEquity,
       riskPercent,
-      entry: analysis.setup.entry,
-      stopLoss: analysis.setup.stopLoss,
-      tp1: analysis.setup.tp1,
-      tp2: analysis.setup.tp2,
+      entry: target.entry,
+      stopLoss: target.stopLoss,
+      tp1: target.tp1,
+      tp2: target.tp2,
       volatilityState: analysis.regime.volatilityState,
+      costProfile: 'RAW_ECN',
     });
-  }, [symbol, accountEquity, riskPercent, analysis.setup, analysis.regime.volatilityState]);
+  }, [symbol, accountEquity, riskPercent, activePosition, analysis.setup, analysis.regime.volatilityState]);
 
   const citedModules = useMemo(() => {
     const ids = new Set(analysis.citedStrategies);
@@ -1085,6 +1094,52 @@ export function DecisionRail({
                     <div className="text-xs font-bold text-emerald-300">+${sizePlan.tp2ProfitUsd}</div>
                   </div>
                 </div>
+
+                {/* Transparent formula & broker cost verification */}
+                <div className="mt-2 space-y-1 rounded-lg border border-[#1e1e26] bg-[#0d0d11] px-2.5 py-1.5 font-mono text-[10px] tabular-nums" dir="ltr">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[#d4d4d8]">
+                    <span>
+                      {symbol === 'XAUUSD'
+                        ? `${sizePlan.goldLots} lot × 100oz × $${sizePlan.stopDistance}`
+                        : `${sizePlan.units} BTC × $${sizePlan.stopDistance}`}
+                    </span>
+                    <span className="font-bold text-[#F5B82E]">
+                      = -${sizePlan.dollarRisk} ({sizePlan.actualRiskPercent}% / {sizePlan.effectiveRiskPercent}%)
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span className="text-[#a1a1aa]">
+                      {isAr ? 'تكلفة الوسيط المقدّرة (Raw ECN):' : 'Est. Broker Cost (Raw ECN):'}
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        sizePlan.costPctOf1R >= 10
+                          ? 'text-red-300'
+                          : sizePlan.costPctOf1R >= 6
+                            ? 'text-amber-300'
+                            : 'text-emerald-300'
+                      }`}
+                    >
+                      ≈ {sizePlan.costPctOf1R}% of 1R (${sizePlan.estimatedCostPerUnit}/u)
+                    </span>
+                  </div>
+                </div>
+
+                {sizePlan.minLotTooWide && (
+                  <div className="mt-2 rounded-lg border border-red-500/45 bg-red-500/10 px-2.5 py-1.5 text-[10px] font-bold text-red-200">
+                    {isAr
+                      ? `تحذير: أقل لوت ذهب (0.01 = 1oz) يخاطر بـ $${sizePlan.stopDistance}، وهو أعلى من ميزانيتك ($${sizePlan.budgetRiskUsd}). لا تفتح الصفقة بهذا الرصيد أو انتظر ستوب أقرب.`
+                      : `Warning: min Gold lot (0.01 = 1oz) risks $${sizePlan.stopDistance}, exceeding your $${sizePlan.budgetRiskUsd} budget.`}
+                  </div>
+                )}
+
+                {!sizePlan.minLotTooWide && sizePlan.costPctOf1R >= 10 && (
+                  <div className="mt-2 rounded-lg border border-amber-500/45 bg-amber-500/10 px-2.5 py-1.5 text-[10px] font-semibold text-amber-200">
+                    {isAr
+                      ? `الستوب ضيق جداً: تكلفة الوسيط تلتهم ${sizePlan.costPctOf1R}% من وحدة المخاطرة (1R).`
+                      : `Tight stop: broker fees consume ${sizePlan.costPctOf1R}% of 1R before price moves.`}
+                  </div>
+                )}
               </div>
             )}
 

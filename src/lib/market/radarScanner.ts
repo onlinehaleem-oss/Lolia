@@ -1,6 +1,7 @@
 import { getMacroIntel, type MacroIntelResponse } from './macroIntel';
 import { getMarketCandles } from './providers';
 import type { SymbolId } from './types';
+import { logVerifiedSignalSnapshot } from '@/lib/journal/signalLogger';
 import { analyzeMarketSmc } from '@/lib/smc/signalEngine';
 import type { SignalGrade, SignalVerdict } from '@/lib/smc/types';
 import { computeHtfBias } from '@/lib/strategy/goldPlaybook';
@@ -81,6 +82,21 @@ export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
         macroIntel: macroBySymbol[symbol],
       });
       const marketClosed = Boolean(feed.marketClosed);
+      if (
+        !marketClosed &&
+        (smc.verdict === 'ENTER_BUY' || smc.verdict === 'ENTER_SELL') &&
+        smc.setup
+      ) {
+        void logVerifiedSignalSnapshot({
+          symbol,
+          timeframe,
+          analysis: smc,
+          source: 'radar-live-smc',
+          provider: 'deterministic',
+          model: 'smc-v2',
+          sourceFeed: feed.provider,
+        });
+      }
       return {
         symbol,
         timeframe,

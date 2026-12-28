@@ -33,6 +33,10 @@ const configSchema = z
     maxRiskRewardCap: z.number().min(1.5).max(6),
     breakevenAtTp1: z.boolean(),
     slippageBps: z.number().min(0).max(25),
+    costProfile: z.enum(['RAW_ECN', 'FIXED_SPREAD', 'CFD_SWAP', 'ZERO']).optional(),
+    strategyEngine: z
+      .enum(['SMC_REVERSAL', 'SWEEP_CONTINUATION', 'TSMOM_TREND'])
+      .optional(),
     maxHoldBars: z.number().int().min(4).max(200),
     directionFilter: z.enum(['BOTH', 'BUY_ONLY', 'SELL_ONLY']),
     strategyId: z.string().max(120).optional(),
@@ -58,7 +62,9 @@ const strategySchema = z.object({
 
 const requestSchema = z.object({
   config: configSchema,
-  compareMode: z.enum(['none', 'baseline', 'assets', 'timeframes']).default('none'),
+  compareMode: z
+    .enum(['none', 'baseline', 'assets', 'timeframes', 'strategies'])
+    .default('none'),
   strategy: strategySchema.optional(),
 });
 
@@ -245,6 +251,41 @@ export async function POST(request: Request) {
           labelAr: `فريم ${item.tf.toUpperCase()}`,
           labelEn: `TF ${item.tf.toUpperCase()}`,
           result: item.result,
+        });
+      }
+    } else if (compareMode === 'strategies') {
+      const engines: Array<{
+        id: 'SMC_REVERSAL' | 'SWEEP_CONTINUATION' | 'TSMOM_TREND';
+        ar: string;
+        en: string;
+      }> = [
+        { id: 'SMC_REVERSAL', ar: 'انعكاس SMC (الحالي)', en: 'SMC Reversal' },
+        {
+          id: 'SWEEP_CONTINUATION',
+          ar: 'استمرار السيولة (Mahadzva)',
+          en: 'Sweep Continuation',
+        },
+        {
+          id: 'TSMOM_TREND',
+          ar: 'زخم زمني TSMOM (Trend)',
+          en: 'TSMOM Trend Following',
+        },
+      ];
+      for (const eng of engines) {
+        const engCfg: BacktestFilterConfig = { ...config, strategyEngine: eng.id };
+        const res =
+          eng.id === (config.strategyEngine ?? 'SMC_REVERSAL')
+            ? primary
+            : runStudioBacktest(primaryData.candles, engCfg, primaryData.htfCandles, {
+                strategy: eng.id === 'SMC_REVERSAL' ? strategy : null,
+                feedProvider: primaryData.feedProvider,
+                feedLabel: primaryData.feedLabel,
+              });
+        comparisons.push({
+          id: eng.id,
+          labelAr: eng.ar,
+          labelEn: eng.en,
+          result: res,
         });
       }
     }
