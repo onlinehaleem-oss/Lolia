@@ -1,11 +1,15 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
 
 const bodySchema = z.object({
   text: z.string().min(1).max(2000),
 });
 
 export async function GET() {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   return NextResponse.json({
     configured: Boolean(
       process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID,
@@ -14,6 +18,9 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const raw = await request.json().catch(() => null);
   const parsed = bodySchema.safeParse(raw);
   if (!parsed.success) {
@@ -23,7 +30,10 @@ export async function POST(request: Request) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const chatId = process.env.TELEGRAM_CHAT_ID;
   if (!token || !chatId) {
-    return NextResponse.json({ ok: false, configured: false });
+    return NextResponse.json(
+      { ok: false, configured: false, error: 'Telegram alerts are not configured' },
+      { status: 503 },
+    );
   }
 
   try {
@@ -40,12 +50,17 @@ export async function POST(request: Request) {
         signal: AbortSignal.timeout(8_000),
       },
     );
-    return NextResponse.json({ ok: res.ok, configured: true, status: res.status });
-  } catch (err) {
-    return NextResponse.json({
-      ok: false,
-      configured: true,
-      error: err instanceof Error ? err.message : 'Telegram send failed',
-    });
+    if (!res.ok) {
+      return NextResponse.json(
+        { ok: false, configured: true, status: res.status, error: 'Telegram delivery failed' },
+        { status: 502 },
+      );
+    }
+    return NextResponse.json({ ok: true, configured: true, status: res.status });
+  } catch {
+    return NextResponse.json(
+      { ok: false, configured: true, error: 'Telegram delivery failed' },
+      { status: 502 },
+    );
   }
 }

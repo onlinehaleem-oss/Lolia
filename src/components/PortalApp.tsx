@@ -17,6 +17,7 @@ import {
   sanitizeCandles,
 } from '@/lib/chart/chartState';
 import {
+  installAudioUnlockListener,
   playAlertTone,
   requestNotificationPermission,
   sendBrowserNotification,
@@ -33,10 +34,18 @@ import type { RadarScanResponse } from '@/lib/market/radarScanner';
 import { REPLAY_PRESET_CANDLES, REPLAY_STEP_REVEAL } from '@/lib/market/replayPreset';
 import {
   DEFAULT_VIEW_PREFS,
+  loadChartCustomLines,
+  loadUiTabs,
   loadViewPrefsClient,
+  readRawViewPrefsClient,
   saveViewPrefsClient,
+  updateUiTabsClient,
   type PersistedViewPrefs,
 } from '@/lib/prefs/viewPrefs';
+import {
+  CHART_THEME_STORAGE_KEY,
+  type ChartThemeId,
+} from '@/lib/chart/chartThemes';
 import type {
   Candle,
   GoldFeedSource,
@@ -77,6 +86,7 @@ const STORAGE_DISABLED_BUILTIN_KEY = 'lolia:disabled-builtins:v1';
 const STORAGE_AI_SELECTION_KEY = 'lolia:ai-selection:v1';
 const STORAGE_GOLD_SOURCE_KEY = 'lolia:gold-source:v1';
 const STORAGE_ZEN_MODE_KEY = 'lolia:zen-mode:v1';
+const STORAGE_FIRED_ALERTS_KEY = 'lolia:fired-alerts:v1';
 
 function loadSavedPositions(): Partial<Record<SymbolId, ActivePosition>> {
   if (typeof window === 'undefined') return {};
@@ -117,12 +127,13 @@ export function PortalApp({
   const [timeframe, setTimeframe] = useState<Timeframe>(initialPrefs.timeframe);
   const [chartMode, setChartMode] = useState<ChartMode>(initialPrefs.chartMode);
   const [chartStyle, setChartStyle] = useState<ChartStyle>(initialPrefs.chartStyle);
-  const [goldSource, setGoldSource] = useState<GoldFeedSource>('comex');
-  const [zenMode, setZenMode] = useState<boolean>(false);
-  const [prefsReady, setPrefsReady] = useState<boolean>(hasInitialCookie);
+  const [goldSource, setGoldSource] = useState<GoldFeedSource>(initialPrefs.goldSource);
+  const [zenMode, setZenMode] = useState<boolean>(initialPrefs.zenMode);
+  const [chartTheme, setChartTheme] = useState<ChartThemeId>(initialPrefs.chartTheme);
+  const [prefsReady, setPrefsReady] = useState<boolean>(false);
   const [activeStep, setActiveStep] = useState<number>(6);
   const [planResetTick, setPlanResetTick] = useState(0);
-  const lockedPlanRef = useRef<LockedPlanState | null>(null);
+  const [lockedPlan, setLockedPlan] = useState<LockedPlanState | null>(null);
   const [statusOpen, setStatusOpen] = useState(false);
   const [brainOpen, setBrainOpen] = useState(false);
   const [journalOpen, setJournalOpen] = useState(false);
@@ -135,11 +146,18 @@ export function PortalApp({
   const [levelToast, setLevelToast] = useState<string | null>(null);
   const [closedTrades, setClosedTrades] = useState<ClosedTradeRecord[]>([]);
   const [killSwitchBypassed, setKillSwitchBypassed] = useState(false);
-  const [alertsEnabled, setAlertsEnabled] = useState(false);
-  const [sniperAlertsOnly, setSniperAlertsOnly] = useState(true);
+  const [alertsEnabled, setAlertsEnabled] = useState<boolean>(initialPrefs.alertsEnabled);
+  const [sniperAlertsOnly, setSniperAlertsOnly] = useState<boolean>(
+    initialPrefs.sniperAlertsOnly,
+  );
   const lastAlertKeyRef = useRef<string>('');
+  const firedAlertKeysRef = useRef<Set<string>>(new Set());
   const alertsEnabledRef = useRef(false);
   alertsEnabledRef.current = alertsEnabled;
+  const langRef = useRef<Lang>(lang);
+  langRef.current = lang;
+  const levelToastTimerRef = useRef<number | null>(null);
+  const goldMarketClosedRef = useRef<boolean>(false);
   const customLinesBySymbolRef = useRef<Record<SymbolId, number[]>>({
     XAUUSD: [],
     BTCUSDT: [],
@@ -167,10 +185,13 @@ export function PortalApp({
     XAUUSD: null,
     BTCUSDT: null,
   });
+  const tickersRef = useRef(tickers);
+  tickersRef.current = tickers;
 
   // High-frequency 60 FPS live chart pipeline & warm cache refs
   const chartHandleRef = useRef<InteractiveChartHandle>(null);
   const liveCandleRef = useRef<Candle | null>(null);
+  const candlesRef = useRef<Candle[]>([]);
   const lastReactSyncRef = useRef<number>(0);
   const lastTickerSyncRef = useRef<number>(0);
   const datasetSeqRef = useRef<number>(0);
@@ -196,7 +217,7 @@ export function PortalApp({
   const [aiSelection, setAiSelection] = useState<{
     provider: AiProviderId;
     model: string;
-  }>({ provider: 'groq', model: 'openai/gpt-oss-120b' });
+  }>({ provider: initialPrefs.aiProvider, model: initialPrefs.aiModel });
   const [aiOverride, setAiOverride] = useState<SmcAnalysisResult | null>(null);
   const [aiSource, setAiSource] = useState<string>('deterministic-smc');
   const [aiProvider, setAiProvider] = useState<AiProviderId>('deterministic');
@@ -204,32 +225,180 @@ export function PortalApp({
   const [aiModelNote, setAiModelNote] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const lastAnalyzedKeyRef = useRef<string>('');
+  const inFlightKeyRef = useRef<string>('');
   const aiAbortRef = useRef<AbortController | null>(null);
   const aiReqSeqRef = useRef<number>(0);
 
-  useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(STORAGE_AI_SELECTION_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as {
-          provider?: AiProviderId;
-          model?: string;
-        };
-        if (parsed.provider && parsed.model) {
-          setAiSelection({ provider: parsed.provider, model: parsed.model });
+  const showLevelToast = useCallback((message: string) => {
+    if (levelToastTimerRef.current !== null) {
+      window.clearTimeout(levelToastTimerRef.current);
+    }
+    setLevelToast(message);
+    levelToastTimerRef.current = window.setTimeout(() => {
+      setLevelToast(null);
+      levelToastTimerRef.current = null;
+    }, 6000);
+  }, []);
+
+  const checkHLineCrosses = useCallback(
+    (sym: SymbolId, price: number) => {
+      if (!Number.isFinite(price) || price <= 0) return;
+      const prevP = prevTickPriceRef.current[sym];
+      prevTickPriceRef.current[sym] = price;
+      const lines = customLinesBySymbolRef.current[sym] ?? [];
+      if (lines.length === 0 || prevP === null) return;
+      const crossed = detectCrossedLevels({
+        prevPrice: prevP,
+        nextPrice: price,
+        levels: lines,
+      });
+      const isArNow = langRef.current === 'ar';
+      for (const hit of crossed) {
+        const key = `${sym}:${hit.price.toFixed(2)}`;
+        const lastAt = lastLevelAlertAtRef.current.get(key) ?? 0;
+        if (Date.now() - lastAt < 60_000) continue;
+        lastLevelAlertAtRef.current.set(key, Date.now());
+        const msg = isArNow
+          ? `${sym === 'XAUUSD' ? 'الذهب' : 'بيتكوين'} اخترق خط ${hit.price.toFixed(2)} ${hit.direction === 'ABOVE' ? 'للأعلى' : 'للأسفل'}`
+          : `${sym === 'XAUUSD' ? 'GOLD' : 'BTC'} crossed ${hit.price.toFixed(2)} ${hit.direction === 'ABOVE' ? 'upward' : 'downward'}`;
+        showLevelToast(msg);
+        if (alertsEnabledRef.current) {
+          playAlertTone('level');
+          sendBrowserNotification(
+            isArNow ? 'LOLIA · تنبيه خط السعر' : 'LOLIA · H-Line Alert',
+            msg,
+            `hline:${key}`,
+          );
         }
       }
-      const savedGold = window.localStorage.getItem(STORAGE_GOLD_SOURCE_KEY);
-      if (savedGold === 'paxg' || savedGold === 'comex') {
-        setGoldSource(savedGold);
+    },
+    [showLevelToast],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (levelToastTimerRef.current !== null) {
+        window.clearTimeout(levelToastTimerRef.current);
       }
-      if (window.localStorage.getItem(STORAGE_ZEN_MODE_KEY) === '1') {
-        setZenMode(true);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!alertsEnabled) return;
+    installAudioUnlockListener();
+  }, [alertsEnabled]);
+
+  // Reset tick cross anchor whenever user switches symbol or gold source
+  useEffect(() => {
+    prevTickPriceRef.current[symbol] = null;
+  }, [symbol, goldSource]);
+
+  // Load bounded fired signal alert keys from sessionStorage (avoids duplicate alerts on reload)
+  useEffect(() => {
+    try {
+      const raw = window.sessionStorage.getItem(STORAGE_FIRED_ALERTS_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw) as unknown;
+        if (Array.isArray(arr)) {
+          firedAlertKeysRef.current = new Set(
+            arr.filter((x): x is string => typeof x === 'string').slice(-50),
+          );
+        }
       }
     } catch {
       // Ignore storage errors
     }
   }, []);
+
+  // One-time client hydration + legacy key migration + uiTabs / custom H-lines restore
+  useEffect(() => {
+    try {
+      customLinesBySymbolRef.current = loadChartCustomLines();
+      const uiTabs = loadUiTabs();
+      setReplaySource(uiTabs.replaySource);
+      setSpeed(uiTabs.replaySpeed);
+      setKillSwitchBypassed(uiTabs.killSwitchBypassed);
+
+      const rawViewPrefs = readRawViewPrefsClient();
+      let rawObj: Record<string, unknown> = {};
+      if (rawViewPrefs) {
+        try {
+          rawObj = JSON.parse(rawViewPrefs) as Record<string, unknown>;
+        } catch {
+          try {
+            rawObj = JSON.parse(decodeURIComponent(rawViewPrefs)) as Record<string, unknown>;
+          } catch {
+            rawObj = {};
+          }
+        }
+      }
+
+      if (!hasInitialCookie) {
+        const saved = loadViewPrefsClient();
+        if (saved) {
+          setSymbol(saved.symbol);
+          setTimeframe(saved.timeframe);
+          setLang(saved.lang);
+          setChartMode(saved.chartMode);
+          setChartStyle(saved.chartStyle);
+          setGoldSource(saved.goldSource);
+          setZenMode(saved.zenMode);
+          setChartTheme(saved.chartTheme);
+          setAiSelection({ provider: saved.aiProvider, model: saved.aiModel });
+          setAlertsEnabled(saved.alertsEnabled);
+          setSniperAlertsOnly(saved.sniperAlertsOnly);
+        }
+      }
+
+      // Migrate legacy standalone localStorage keys once when upgrading an old 5-field cookie
+      if (typeof rawObj.aiProvider !== 'string') {
+        const savedAi = window.localStorage.getItem(STORAGE_AI_SELECTION_KEY);
+        if (savedAi) {
+          const parsed = JSON.parse(savedAi) as {
+            provider?: AiProviderId;
+            model?: string;
+          };
+          if (parsed.provider && parsed.model) {
+            setAiSelection({ provider: parsed.provider, model: parsed.model });
+          }
+        }
+      }
+      if (typeof rawObj.goldSource !== 'string') {
+        const savedGold = window.localStorage.getItem(STORAGE_GOLD_SOURCE_KEY);
+        if (savedGold === 'paxg' || savedGold === 'comex') {
+          setGoldSource(savedGold);
+        }
+      }
+      if (typeof rawObj.zenMode !== 'boolean') {
+        const savedZen = window.localStorage.getItem(STORAGE_ZEN_MODE_KEY);
+        if (savedZen === '1' || savedZen === '0') {
+          setZenMode(savedZen === '1');
+        }
+      }
+      if (typeof rawObj.chartTheme !== 'string') {
+        const savedTheme = window.localStorage.getItem(CHART_THEME_STORAGE_KEY);
+        if (savedTheme === 'gold' || savedTheme === 'pro' || savedTheme === 'ice') {
+          setChartTheme(savedTheme);
+        }
+      }
+      if (typeof rawObj.alertsEnabled !== 'boolean') {
+        const savedAlerts = window.localStorage.getItem(STORAGE_ALERTS_KEY);
+        if (savedAlerts === '1' || savedAlerts === '0') {
+          setAlertsEnabled(savedAlerts === '1');
+        }
+      }
+      if (typeof rawObj.sniperAlertsOnly !== 'boolean') {
+        const savedSniper = window.localStorage.getItem(STORAGE_SNIPER_ALERTS_KEY);
+        if (savedSniper === '1' || savedSniper === '0') {
+          setSniperAlertsOnly(savedSniper === '1');
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    } finally {
+      setPrefsReady(true);
+    }
+  }, [hasInitialCookie]);
 
   const handleToggleZenMode = () => {
     setZenMode((prev) => {
@@ -243,9 +412,19 @@ export function PortalApp({
     });
   };
 
+  const handleChangeChartTheme = (next: ChartThemeId) => {
+    setChartTheme(next);
+    try {
+      window.localStorage.setItem(CHART_THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
   const handleChangeGoldSource = (next: GoldFeedSource) => {
     setGoldSource(next);
-    lockedPlanRef.current = null;
+    setLockedPlan(null);
+    prevTickPriceRef.current.XAUUSD = null;
     try {
       window.localStorage.setItem(STORAGE_GOLD_SOURCE_KEY, next);
     } catch {
@@ -261,6 +440,7 @@ export function PortalApp({
     setAiOverride(null);
     setAiModelNote(null);
     lastAnalyzedKeyRef.current = '';
+    inFlightKeyRef.current = '';
     try {
       window.localStorage.setItem(STORAGE_AI_SELECTION_KEY, JSON.stringify(next));
     } catch {
@@ -268,22 +448,7 @@ export function PortalApp({
     }
   };
 
-  // Fallback hydrate view prefs from localStorage when SSR cookie was absent
-  useEffect(() => {
-    if (!hasInitialCookie) {
-      const saved = loadViewPrefsClient();
-      if (saved) {
-        setSymbol(saved.symbol);
-        setTimeframe(saved.timeframe);
-        setLang(saved.lang);
-        setChartMode(saved.chartMode);
-        setChartStyle(saved.chartStyle);
-      }
-      setPrefsReady(true);
-    }
-  }, [hasInitialCookie]);
-
-  // Persist view preferences across refresh, tab close, and browser restart
+  // Persist all view preferences across refresh, tab close, and browser restart
   useEffect(() => {
     if (!prefsReady) return;
     saveViewPrefsClient({
@@ -292,8 +457,28 @@ export function PortalApp({
       lang,
       chartMode: chartMode === 'replay' ? 'lolia' : chartMode,
       chartStyle,
+      goldSource,
+      zenMode,
+      chartTheme,
+      aiProvider: aiSelection.provider,
+      aiModel: aiSelection.model,
+      alertsEnabled,
+      sniperAlertsOnly,
     });
-  }, [prefsReady, symbol, timeframe, lang, chartMode, chartStyle]);
+  }, [
+    prefsReady,
+    symbol,
+    timeframe,
+    lang,
+    chartMode,
+    chartStyle,
+    goldSource,
+    zenMode,
+    chartTheme,
+    aiSelection,
+    alertsEnabled,
+    sniperAlertsOnly,
+  ]);
 
   // Sync <html lang dir> and document title
   useEffect(() => {
@@ -320,21 +505,17 @@ export function PortalApp({
 
   // Load saved positions + closed trade journal + alert pref
   useEffect(() => {
+    const controller = new AbortController();
     const local = loadSavedPositions();
     setPositions(local);
     try {
       const rawClosed = window.localStorage.getItem(STORAGE_CLOSED_KEY);
       if (rawClosed) setClosedTrades(JSON.parse(rawClosed) as ClosedTradeRecord[]);
-      if (window.localStorage.getItem(STORAGE_ALERTS_KEY) === '1') {
-        setAlertsEnabled(true);
-      }
-      const savedSniper = window.localStorage.getItem(STORAGE_SNIPER_ALERTS_KEY);
-      if (savedSniper === '0') setSniperAlertsOnly(false);
     } catch {
       // Ignore storage errors
     }
 
-    void fetch('/api/positions?includeClosed=1')
+    void fetch('/api/positions?includeClosed=1', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then(
         (
@@ -347,6 +528,7 @@ export function PortalApp({
               side: 'BUY' | 'SELL';
               entry_price: number | string;
               stop_loss: number | string;
+              initial_stop_loss?: number | string | null;
               tp1: number | string;
               tp2: number | string;
               opened_at: string;
@@ -358,6 +540,7 @@ export function PortalApp({
               side: 'BUY' | 'SELL';
               entry_price: number | string;
               stop_loss: number | string;
+              initial_stop_loss?: number | string | null;
               tp1: number | string;
               tp2: number | string;
               exit_price: number | string | null;
@@ -367,35 +550,52 @@ export function PortalApp({
             }>;
           } | null,
         ) => {
-          if (!body?.persisted) return;
+          if (!body?.persisted || controller.signal.aborted) return;
           if (body.positions?.length) {
-            const merged: Partial<Record<SymbolId, ActivePosition>> = { ...local };
-            for (const row of body.positions) {
-              if (!merged[row.symbol]) {
-                merged[row.symbol] = {
-                  id: String(row.id),
-                  symbol: row.symbol,
-                  timeframe: row.timeframe,
-                  side: row.side,
-                  entryPrice: Number(row.entry_price),
-                  stopLoss: Number(row.stop_loss),
-                  tp1: Number(row.tp1),
-                  tp2: Number(row.tp2),
-                  openedAt: new Date(row.opened_at).getTime(),
-                };
+            setPositions((prev) => {
+              const merged: Partial<Record<SymbolId, ActivePosition>> = { ...prev };
+              for (const row of body.positions!) {
+                if (!merged[row.symbol]) {
+                  const sl = Number(row.stop_loss);
+                  const initSl =
+                    row.initial_stop_loss !== null && row.initial_stop_loss !== undefined
+                      ? Number(row.initial_stop_loss)
+                      : sl;
+                  merged[row.symbol] = {
+                    id: String(row.id),
+                    symbol: row.symbol,
+                    timeframe: row.timeframe,
+                    side: row.side,
+                    entryPrice: Number(row.entry_price),
+                    stopLoss: sl,
+                    initialStopLoss: initSl,
+                    tp1: Number(row.tp1),
+                    tp2: Number(row.tp2),
+                    openedAt: new Date(row.opened_at).getTime(),
+                  };
+                }
               }
-            }
-            persistPositions(merged);
+              try {
+                window.localStorage.setItem(STORAGE_POS_KEY, JSON.stringify(merged));
+              } catch {
+                // Ignore quota errors
+              }
+              return merged;
+            });
           }
           if (body.closedPositions?.length) {
             const mapped: ClosedTradeRecord[] = body.closedPositions.map((row) => {
               const entryPrice = Number(row.entry_price);
               const stopLoss = Number(row.stop_loss);
+              const initialStopLoss =
+                row.initial_stop_loss !== null && row.initial_stop_loss !== undefined
+                  ? Number(row.initial_stop_loss)
+                  : stopLoss;
               const exitPrice = Number(row.exit_price ?? entryPrice);
               const calc = computeTradeRMultiple({
                 side: row.side,
                 entryPrice,
-                stopLoss,
+                stopLoss: initialStopLoss,
                 exitPrice,
               });
               return {
@@ -424,14 +624,20 @@ export function PortalApp({
         },
       )
       .catch(() => {});
-  }, [persistPositions]);
+    return () => {
+      controller.abort();
+    };
+  }, []);
 
   // Fetch institutional macro intel (USD News Shield, DXY/COMEX, BTC Funding/OI/Flow, MTF Matrix)
   useEffect(() => {
     if (!prefsReady) return;
     const controller = new AbortController();
     const loadIntel = () => {
-      const paxg = symbol === 'XAUUSD' ? tickers.XAUUSD?.price : undefined;
+      const paxg =
+        symbol === 'XAUUSD' && goldSource === 'paxg'
+          ? tickersRef.current.XAUUSD?.price
+          : undefined;
       const qs = paxg
         ? `/api/market/intel?symbol=${symbol}&paxgPrice=${encodeURIComponent(String(paxg))}`
         : `/api/market/intel?symbol=${symbol}`;
@@ -451,8 +657,7 @@ export function PortalApp({
       controller.abort();
       window.clearInterval(id);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [prefsReady, symbol]);
+  }, [prefsReady, symbol, goldSource]);
 
   const loadRadar = useCallback(async () => {
     setRadarLoading(true);
@@ -569,11 +774,14 @@ export function PortalApp({
     persistCustomStrategies(next);
     setAiOverride(null);
     lastAnalyzedKeyRef.current = '';
-    void fetch('/api/knowledge', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, enabled }),
-    }).catch(() => {});
+    inFlightKeyRef.current = '';
+    if (/^\d+$/.test(id)) {
+      void fetch('/api/knowledge', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, enabled }),
+      }).catch(() => {});
+    }
   };
 
   const handleAddStrategy = (
@@ -597,14 +805,25 @@ export function PortalApp({
     });
     setAiOverride(null);
     lastAnalyzedKeyRef.current = '';
+    inFlightKeyRef.current = '';
 
     void fetch('/api/knowledge', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(item),
     })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((body: { dbReady?: boolean; item?: StrategyModule } | null) => {
+      .then(async (r) => {
+        if (!r.ok) {
+          showLevelToast(
+            langRef.current === 'ar'
+              ? 'تم حفظ الاستراتيجية محلياً فقط — تعذرت المزامنة السحابية'
+              : 'Strategy saved locally only — cloud sync failed',
+          );
+          return null;
+        }
+        return (await r.json()) as { dbReady?: boolean; item?: StrategyModule };
+      })
+      .then((body) => {
         if (body?.dbReady && body.item) {
           setDbKnowledgeReady(true);
           setCustomStrategies((prev) => {
@@ -624,16 +843,25 @@ export function PortalApp({
           });
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        showLevelToast(
+          langRef.current === 'ar'
+            ? 'تم حفظ الاستراتيجية محلياً فقط — خطأ اتصال بالخادم'
+            : 'Strategy saved locally only — network error',
+        );
+      });
   };
 
   const handleDeleteStrategy = (id: string) => {
     persistCustomStrategies(customStrategies.filter((c) => c.id !== id));
     setAiOverride(null);
     lastAnalyzedKeyRef.current = '';
-    void fetch(`/api/knowledge?id=${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }).catch(() => {});
+    inFlightKeyRef.current = '';
+    if (/^\d+$/.test(id)) {
+      void fetch(`/api/knowledge?id=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+    }
   };
 
   // Atomic fetch with AbortController, warm cache hydration & secondary pre-fetch
@@ -653,6 +881,7 @@ export function PortalApp({
 
     setAiOverride(null);
     lastAnalyzedKeyRef.current = '';
+    inFlightKeyRef.current = '';
     if (aiAbortRef.current) {
       aiAbortRef.current.abort();
       aiAbortRef.current = null;
@@ -742,6 +971,8 @@ export function PortalApp({
             liveCandleRef.current = clean[clean.length - 1] ?? null;
             // Preserve datasetId when refreshing warm cache for same (symbol, timeframe)
             // so WebSocket stays connected and user zoom/pan never snaps back!
+            const marketClosed = Boolean(data.marketClosed);
+            if (symbol === 'XAUUSD') goldMarketClosedRef.current = marketClosed;
             setMarketData((prev) => {
               const sameActive =
                 prev.symbol === symbol &&
@@ -756,7 +987,7 @@ export function PortalApp({
                 feedLabel: data.feedLabel,
                 wsUrl: data.wsUrl,
                 loading: false,
-                marketClosed: Boolean(data.marketClosed),
+                marketClosed,
                 provider: data.provider,
               };
             });
@@ -788,6 +1019,9 @@ export function PortalApp({
           const other = (await otherRes.json()) as MarketFeedResponse;
           const cleanOther = sanitizeCandles(other.candles);
           if (cleanOther.length > 0) {
+            if (other.symbol === 'XAUUSD') {
+              goldMarketClosedRef.current = Boolean(other.marketClosed);
+            }
             marketCacheRef.current.set(otherCacheKey, {
               data: { ...other, candles: cleanOther },
               cachedAt: Date.now(),
@@ -861,6 +1095,15 @@ export function PortalApp({
         const latest = clean[clean.length - 1];
         liveCandleRef.current = latest;
         chartHandleRef.current?.pushLiveTick(symbol, latest);
+        checkHLineCrosses(symbol, data.lastPrice);
+        const pollGoldKey = symbol === 'XAUUSD' ? goldSource : 'bin';
+        marketCacheRef.current.set(`${symbol}:${timeframe}:${pollGoldKey}`, {
+          data: { ...data, candles: clean },
+          cachedAt: Date.now(),
+        });
+        if (symbol === 'XAUUSD') {
+          goldMarketClosedRef.current = Boolean(data.marketClosed);
+        }
         setMarketData((prev) => {
           if (prev.symbol !== symbol || prev.timeframe !== timeframe) return prev;
           return {
@@ -897,6 +1140,7 @@ export function PortalApp({
     symbol,
     timeframe,
     goldSource,
+    checkHLineCrosses,
     marketData.wsUrl,
     marketData.provider,
     marketData.loading,
@@ -912,6 +1156,7 @@ export function PortalApp({
     const boundTimeframe = marketData.timeframe;
     const boundDatasetId = marketData.datasetId;
     const boundWsUrl = marketData.wsUrl;
+    const boundGoldKey = boundSymbol === 'XAUUSD' ? goldSource : 'bin';
 
     if (
       !boundWsUrl ||
@@ -954,7 +1199,7 @@ export function PortalApp({
           }
         }
         nextChangePct = computeCandleChangePercent(nextCandles, incoming.close);
-        const cacheKey = `${boundSymbol}:${boundTimeframe}`;
+        const cacheKey = `${boundSymbol}:${boundTimeframe}:${boundGoldKey}`;
         const existingCache = marketCacheRef.current.get(cacheKey);
         if (existingCache) {
           marketCacheRef.current.set(cacheKey, {
@@ -989,7 +1234,10 @@ export function PortalApp({
       try {
         ws = new WebSocket(boundWsUrl);
         ws.onopen = () => {
-          if (!closedByEffect) setWsConnected(true);
+          if (!closedByEffect) {
+            prevTickPriceRef.current[boundSymbol] = null;
+            setWsConnected(true);
+          }
         };
         ws.onerror = () => {
           if (!closedByEffect) setWsConnected(false);
@@ -1046,31 +1294,7 @@ export function PortalApp({
                 };
                 liveCandleRef.current = updated;
                 chartHandleRef.current?.pushLiveTick(boundSymbol, updated);
-
-                // H-Line real-time price cross alerts (60s cooldown per level)
-                const prevP = prevTickPriceRef.current[boundSymbol];
-                prevTickPriceRef.current[boundSymbol] = price;
-                const lines = customLinesBySymbolRef.current[boundSymbol] ?? [];
-                if (lines.length > 0 && prevP !== null) {
-                  const crossed = detectCrossedLevels({
-                    prevPrice: prevP,
-                    nextPrice: price,
-                    levels: lines,
-                  });
-                  for (const hit of crossed) {
-                    const key = `${boundSymbol}:${hit.price.toFixed(2)}`;
-                    const lastAt = lastLevelAlertAtRef.current.get(key) ?? 0;
-                    if (Date.now() - lastAt < 60_000) continue;
-                    lastLevelAlertAtRef.current.set(key, Date.now());
-                    const msgAr = `${boundSymbol === 'XAUUSD' ? 'الذهب' : 'بيتكوين'} اخترق خط ${hit.price.toFixed(2)} ${hit.direction === 'ABOVE' ? 'للأعلى' : 'للأسفل'}`;
-                    setLevelToast(msgAr);
-                    window.setTimeout(() => setLevelToast(null), 6000);
-                    if (alertsEnabledRef.current) {
-                      playAlertTone('level');
-                      sendBrowserNotification('LOLIA · H-Line Alert', msgAr);
-                    }
-                  }
-                }
+                checkHLineCrosses(boundSymbol, price);
 
                 // Fast lightweight header ticker update (400ms) without cloning candles
                 if (now - lastTickerSyncRef.current >= 400) {
@@ -1120,6 +1344,7 @@ export function PortalApp({
               const prevTime = cur?.time ?? 0;
               liveCandleRef.current = incoming;
               chartHandleRef.current?.pushLiveTick(boundSymbol, incoming);
+              checkHLineCrosses(boundSymbol, incoming.close);
 
               const isNewBar = incoming.time > prevTime;
               if (k.x || isNewBar || now - lastReactSyncRef.current >= 2500) {
@@ -1235,16 +1460,20 @@ export function PortalApp({
     ],
   );
 
-  // Clear locked trade plan whenever user switches symbol or timeframe
+  // Keep candlesRef in sync for decoupled AI refresh calls
+  candlesRef.current = marketData.candles;
+
+  // Clear locked trade plan whenever user switches symbol, timeframe, or gold source
   useEffect(() => {
-    lockedPlanRef.current = null;
-  }, [symbol, timeframe]);
+    setLockedPlan(null);
+  }, [symbol, timeframe, goldSource]);
 
   const stabilizedState = useMemo(() => {
     if (isReplay || !isMarketSynced || activePosition) {
       return {
         analysis: deterministicAnalysis,
         isLocked: false,
+        nextLock: null as LockedPlanState | null,
       };
     }
     const latestClosedBarTime =
@@ -1252,19 +1481,18 @@ export function PortalApp({
         ? displayCandles[displayCandles.length - 2].time
         : displayCandles[displayCandles.length - 1]?.time ?? 0;
     const out = stabilizeTradePlan({
-      prev: lockedPlanRef.current,
+      prev: lockedPlan,
       symbol: displaySymbol,
       timeframe,
       analysis: deterministicAnalysis,
       latestClosedBarTime,
-      forceReset: planResetTick > 0 && lockedPlanRef.current === null,
+      forceReset: planResetTick > 0 && lockedPlan === null,
     });
-    lockedPlanRef.current = out.nextLock;
     return {
       analysis: out.stabilizedAnalysis,
       isLocked: out.isLocked,
+      nextLock: out.nextLock,
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isReplay,
     isMarketSynced,
@@ -1273,8 +1501,34 @@ export function PortalApp({
     displaySymbol,
     timeframe,
     deterministicAnalysis,
+    lockedPlan,
     planResetTick,
   ]);
+
+  useEffect(() => {
+    if (isReplay || !isMarketSynced || activePosition) return;
+    const next = stabilizedState.nextLock;
+    if (next === lockedPlan) return;
+    if (
+      next &&
+      lockedPlan &&
+      next.symbol === lockedPlan.symbol &&
+      next.timeframe === lockedPlan.timeframe &&
+      next.lockedAtBarTime === lockedPlan.lockedAtBarTime &&
+      next.setup.side === lockedPlan.setup.side &&
+      next.setup.entry === lockedPlan.setup.entry &&
+      next.setup.stopLoss === lockedPlan.setup.stopLoss &&
+      next.setup.tp1 === lockedPlan.setup.tp1 &&
+      next.setup.tp2 === lockedPlan.setup.tp2 &&
+      next.setup.status === lockedPlan.setup.status &&
+      next.latestBreakKey === lockedPlan.latestBreakKey &&
+      next.lastSeenClosedBarTime === lockedPlan.lastSeenClosedBarTime &&
+      next.barsElapsed === lockedPlan.barsElapsed
+    ) {
+      return;
+    }
+    setLockedPlan(next);
+  }, [isReplay, isMarketSynced, activePosition, stabilizedState.nextLock, lockedPlan]);
 
   const stableAnalysis = stabilizedState.analysis;
   const isPlanLocked = stabilizedState.isLocked;
@@ -1307,23 +1561,53 @@ export function PortalApp({
           steps: aiOverride.steps,
           recap: aiOverride.recap,
           aiThesis: aiOverride.aiThesis ?? null,
+          signalQuality:
+            stableAnalysis.signalQuality &&
+            aiOverride.verdict === 'WAIT' &&
+            (stableAnalysis.verdict === 'ENTER_BUY' ||
+              stableAnalysis.verdict === 'ENTER_SELL')
+              ? { ...stableAnalysis.signalQuality, grade: 'WAIT' as const }
+              : stableAnalysis.signalQuality,
         }
       : stableAnalysis;
 
   const runAiRefresh = useCallback(
     async (forceRefresh = false) => {
-      if (!isMarketSynced || marketData.candles.length < 10) return;
+      const candlesNow = candlesRef.current;
+      if (!isMarketSynced || candlesNow.length < 10) return;
+
+      // Short-circuit deterministic engine locally — zero API call
+      if (aiSelection.provider === 'deterministic') {
+        if (aiAbortRef.current) {
+          aiAbortRef.current.abort();
+          aiAbortRef.current = null;
+        }
+        inFlightKeyRef.current = '';
+        setAiOverride(null);
+        setAiSource('deterministic-smc');
+        setAiProvider('deterministic');
+        setAiLatencyMs(0);
+        setAiModelNote(null);
+        setAiLoading(false);
+        return;
+      }
+
+      const reqSymbol = marketData.symbol;
+      const reqTf = marketData.timeframe;
+      const latestCandleTime = candlesNow[candlesNow.length - 1]?.time ?? 0;
+      const reqKey = `${reqSymbol}:${reqTf}:${latestCandleTime}:${aiSelection.provider}:${aiSelection.model}`;
+
+      if (!forceRefresh && (reqKey === inFlightKeyRef.current || reqKey === lastAnalyzedKeyRef.current)) {
+        return;
+      }
 
       if (aiAbortRef.current) {
         aiAbortRef.current.abort();
       }
       const controller = new AbortController();
       aiAbortRef.current = controller;
+      inFlightKeyRef.current = reqKey;
       const reqSeq = ++aiReqSeqRef.current;
-      const reqSymbol = marketData.symbol;
-      const reqTf = marketData.timeframe;
-      const latestCandleTime =
-        marketData.candles[marketData.candles.length - 1]?.time ?? 0;
 
       setAiLoading(true);
       try {
@@ -1334,12 +1618,13 @@ export function PortalApp({
           body: JSON.stringify({
             symbol: reqSymbol,
             timeframe: reqTf,
-            candles: marketData.candles.slice(-120),
+            candles: candlesNow.slice(-120),
             activePosition,
             htfBias: marketData.htfBias,
             macroIntel:
               macroIntel && macroIntel.symbol === reqSymbol ? macroIntel : null,
-            customStrategies: customStrategies.filter((s) => s.enabled),
+            customStrategies: customStrategies.filter((s) => s.enabled).slice(0, 40),
+            disabledBuiltinIds: disabledBuiltins,
             provider: aiSelection.provider,
             model: aiSelection.model,
             forceRefresh,
@@ -1366,11 +1651,19 @@ export function PortalApp({
         setAiLatencyMs(data.latencyMs ?? 0);
         setAiModelNote(data.modelNote ?? null);
         setAiOverride(data.analysis);
-        lastAnalyzedKeyRef.current = `${reqSymbol}:${reqTf}:${latestCandleTime}`;
+        lastAnalyzedKeyRef.current = reqKey;
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') return;
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          return;
+        }
         // Stay gracefully on deterministic analysis
       } finally {
+        if (inFlightKeyRef.current === reqKey) {
+          inFlightKeyRef.current = '';
+        }
         if (reqSeq === aiReqSeqRef.current) {
           setAiLoading(false);
         }
@@ -1378,7 +1671,6 @@ export function PortalApp({
     },
     [
       isMarketSynced,
-      marketData.candles,
       marketData.symbol,
       marketData.timeframe,
       marketData.htfBias,
@@ -1386,20 +1678,33 @@ export function PortalApp({
       timeframe,
       activePosition,
       customStrategies,
+      disabledBuiltins,
       aiSelection,
       macroIntel,
     ],
   );
 
+  const latestBarTime =
+    marketData.candles.length > 0
+      ? marketData.candles[marketData.candles.length - 1].time
+      : 0;
+
   useEffect(() => {
-    if (isReplay || !isMarketSynced || marketData.candles.length < 10) return;
-    const latestTime =
-      marketData.candles[marketData.candles.length - 1]?.time ?? 0;
-    const key = `${symbol}:${timeframe}:${latestTime}`;
-    if (latestTime && key !== lastAnalyzedKeyRef.current) {
+    if (isReplay || !isMarketSynced || !latestBarTime) return;
+    const key = `${symbol}:${timeframe}:${latestBarTime}:${aiSelection.provider}:${aiSelection.model}`;
+    if (key !== lastAnalyzedKeyRef.current && key !== inFlightKeyRef.current) {
       void runAiRefresh(false);
     }
-  }, [isReplay, isMarketSynced, marketData.candles, symbol, timeframe, runAiRefresh]);
+  }, [
+    isReplay,
+    isMarketSynced,
+    latestBarTime,
+    symbol,
+    timeframe,
+    aiSelection.provider,
+    aiSelection.model,
+    runAiRefresh,
+  ]);
 
   // Signal Transition Alerts (Web Audio + Browser Notification + Optional Telegram)
   useEffect(() => {
@@ -1414,19 +1719,36 @@ export function PortalApp({
       return;
     }
     const isExit = v === 'EXIT_PROFIT' || v === 'EXIT_INVALIDATED';
+    // Gate entry alerts while AI is still evaluating so we don't fire stale flips
+    if (!isExit && aiLoading) return;
     const grade = effectiveAnalysis.signalQuality?.grade ?? 'WAIT';
     if (!isExit && sniperAlertsOnly && grade !== 'A+' && grade !== 'A') {
       return;
     }
     const alertKey = `${symbol}:${timeframe}:${effectiveAnalysis.lastCandleTime}:${v}`;
-    if (alertKey === lastAlertKeyRef.current) return;
+    if (alertKey === lastAlertKeyRef.current || firedAlertKeysRef.current.has(alertKey)) {
+      return;
+    }
     lastAlertKeyRef.current = alertKey;
+    firedAlertKeysRef.current.add(alertKey);
+    if (firedAlertKeysRef.current.size > 50) {
+      const trimmed = Array.from(firedAlertKeysRef.current).slice(-50);
+      firedAlertKeysRef.current = new Set(trimmed);
+    }
+    try {
+      window.sessionStorage.setItem(
+        STORAGE_FIRED_ALERTS_KEY,
+        JSON.stringify(Array.from(firedAlertKeysRef.current)),
+      );
+    } catch {
+      // Ignore storage errors
+    }
 
     playAlertTone(isExit ? 'exit' : 'entry');
     const gradeTag = !isExit ? ` [${grade}]` : '';
     const title = `LOLIA${gradeTag} · ${symbol === 'XAUUSD' ? 'GOLD' : 'BTC'} · ${v}`;
     const body = lang === 'ar' ? effectiveAnalysis.instructionAr : effectiveAnalysis.instructionEn;
-    sendBrowserNotification(title, body);
+    sendBrowserNotification(title, body, alertKey);
 
     void fetch('/api/alerts/telegram', {
       method: 'POST',
@@ -1436,6 +1758,7 @@ export function PortalApp({
   }, [
     alertsEnabled,
     sniperAlertsOnly,
+    aiLoading,
     isReplay,
     isMarketSynced,
     symbol,
@@ -1448,7 +1771,7 @@ export function PortalApp({
     lang,
   ]);
 
-  // Global Keyboard Shortcuts (guarded against inputs/dialogs)
+  // Global Keyboard Shortcuts (e.code so shortcuts work on Arabic keyboard layout too)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -1456,27 +1779,27 @@ export function PortalApp({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (statusOpen || brainOpen || journalOpen || backtestOpen || copilotOpen) return;
 
-      const k = e.key.toLowerCase();
-      if (k === 'g') {
+      const code = e.code;
+      if (code === 'KeyG') {
         setSymbol('XAUUSD');
         if (chartMode === 'replay') setChartMode('lolia');
-      } else if (k === 'b') {
+      } else if (code === 'KeyB') {
         setSymbol('BTCUSDT');
         if (chartMode === 'replay') setChartMode('lolia');
-      } else if (k === '1') setTimeframe('1m');
-      else if (k === '2') setTimeframe('5m');
-      else if (k === '3') setTimeframe('15m');
-      else if (k === '4') setTimeframe('1h');
-      else if (k === '5') setTimeframe('4h');
-      else if (k === 'r') void runAiRefresh(true);
-      else if (k === 'j') setJournalOpen(true);
-      else if (k === 't') {
+      } else if (code === 'Digit1') setTimeframe('1m');
+      else if (code === 'Digit2') setTimeframe('5m');
+      else if (code === 'Digit3') setTimeframe('15m');
+      else if (code === 'Digit4') setTimeframe('1h');
+      else if (code === 'Digit5') setTimeframe('4h');
+      else if (code === 'KeyR') void runAiRefresh(true);
+      else if (code === 'KeyJ') setJournalOpen(true);
+      else if (code === 'KeyT') {
         setBacktestStrategyId(null);
         setBacktestOpen(true);
-      } else if (k === 'k') setBrainOpen(true);
-      else if (k === 'c') setCopilotOpen(true);
-      else if (k === 'z') handleToggleZenMode();
-      else if (k === 'm') handleToggleAlerts();
+      } else if (code === 'KeyK') setBrainOpen(true);
+      else if (code === 'KeyC') setCopilotOpen(true);
+      else if (code === 'KeyZ') handleToggleZenMode();
+      else if (code === 'KeyM') handleToggleAlerts();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -1490,6 +1813,8 @@ export function PortalApp({
     tp1: number;
     tp2: number;
   }) => {
+    if (isReplay) return;
+    const reqSymbol = symbol;
     const src = custom
       ? custom
       : effectiveAnalysis.setup
@@ -1504,30 +1829,41 @@ export function PortalApp({
     if (!src) return;
 
     const pos: ActivePosition = {
-      id: `${symbol}-${Date.now()}`,
-      symbol,
+      id: `${reqSymbol}-${Date.now()}`,
+      symbol: reqSymbol,
       timeframe,
       side: src.side,
       entryPrice: src.entryPrice,
       stopLoss: src.stopLoss,
+      initialStopLoss: src.stopLoss,
       tp1: src.tp1,
       tp2: src.tp2,
       openedAt: Date.now(),
     };
 
-    const next = { ...positions, [symbol]: pos };
-    persistPositions(next);
+    setPositions((prev) => {
+      const next = { ...prev, [reqSymbol]: pos };
+      try {
+        window.localStorage.setItem(STORAGE_POS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore quota errors
+      }
+      return next;
+    });
     setAiOverride(null);
+    lastAnalyzedKeyRef.current = '';
+    inFlightKeyRef.current = '';
 
     void fetch('/api/positions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        symbol,
+        symbol: reqSymbol,
         timeframe,
         side: src.side,
         entryPrice: src.entryPrice,
         stopLoss: src.stopLoss,
+        initialStopLoss: src.stopLoss,
         tp1: src.tp1,
         tp2: src.tp2,
       }),
@@ -1535,9 +1871,18 @@ export function PortalApp({
       .then((r) => (r.ok ? r.json() : null))
       .then((body: { persisted?: boolean; position?: { id: number | string } } | null) => {
         if (body?.persisted && body.position?.id !== undefined) {
-          persistPositions({
-            ...next,
-            [symbol]: { ...pos, id: String(body.position.id) },
+          setPositions((prev) => {
+            if (prev[reqSymbol]?.id !== pos.id) return prev;
+            const updated = {
+              ...prev,
+              [reqSymbol]: { ...prev[reqSymbol]!, id: String(body.position!.id) },
+            };
+            try {
+              window.localStorage.setItem(STORAGE_POS_KEY, JSON.stringify(updated));
+            } catch {
+              // Ignore quota errors
+            }
+            return updated;
           });
         }
       })
@@ -1545,19 +1890,41 @@ export function PortalApp({
   };
 
   const handleMoveSlToBreakeven = () => {
+    if (isReplay) return;
     const existing = positions[symbol];
     if (!existing || existing.stopLoss === existing.entryPrice) return;
-    const updated: ActivePosition = { ...existing, stopLoss: existing.entryPrice };
+    const updated: ActivePosition = {
+      ...existing,
+      initialStopLoss: existing.initialStopLoss ?? existing.stopLoss,
+      stopLoss: existing.entryPrice,
+    };
     persistPositions({ ...positions, [symbol]: updated });
     setAiOverride(null);
+    lastAnalyzedKeyRef.current = '';
+    inFlightKeyRef.current = '';
+
+    if (/^\d+$/.test(existing.id)) {
+      void fetch('/api/positions', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: Number(existing.id),
+          status: 'OPEN',
+          stopLoss: existing.entryPrice,
+        }),
+      }).catch(() => {});
+    }
   };
 
   const handleCloseTrade = () => {
+    if (isReplay) return;
     const existing = positions[symbol];
     const next = { ...positions };
     delete next[symbol];
     persistPositions(next);
     setAiOverride(null);
+    lastAnalyzedKeyRef.current = '';
+    inFlightKeyRef.current = '';
 
     if (existing) {
       const currentPrice = tickers[symbol]?.price ?? existing.entryPrice;
@@ -1572,7 +1939,7 @@ export function PortalApp({
       const calc = computeTradeRMultiple({
         side: existing.side,
         entryPrice: existing.entryPrice,
-        stopLoss: existing.stopLoss,
+        stopLoss: existing.initialStopLoss ?? existing.stopLoss,
         exitPrice: currentPrice,
       });
 
@@ -1651,7 +2018,9 @@ export function PortalApp({
         goldSource={goldSource}
         goldMarketClosed={
           goldSource === 'comex' &&
-          (marketData.symbol === 'XAUUSD' ? Boolean(marketData.marketClosed) : false)
+          (marketData.symbol === 'XAUUSD'
+            ? Boolean(marketData.marketClosed)
+            : goldMarketClosedRef.current)
         }
         session={effectiveAnalysis.session}
         wsConnected={wsConnected}
@@ -1717,6 +2086,7 @@ export function PortalApp({
         )}
         {isReplay ? (
           <div className="mx-auto max-w-[580px] space-y-3.5">
+            <div id="section-chart">
             <InteractiveChart
               key={`replay:${replaySource}:${displaySymbol}`}
               ref={chartHandleRef}
@@ -1738,6 +2108,8 @@ export function PortalApp({
               chartMode="replay"
               chartStyle={chartStyle}
               onSelectChartStyle={setChartStyle}
+              chartTheme={chartTheme}
+              onChangeChartTheme={handleChangeChartTheme}
               wsConnected={false}
               onSelectTimeframe={setTimeframe}
               onSelectChartMode={handleSelectChartMode}
@@ -1752,12 +2124,21 @@ export function PortalApp({
               replaySource={replaySource}
               onSwitchReplaySource={(src) => {
                 setReplaySource(src);
+                updateUiTabsClient({ replaySource: src });
                 setActiveStep(0);
                 setIsPlaying(true);
               }}
               speed={speed}
-              onToggleSpeed={() => setSpeed((s) => (s === 1 ? 2 : 1))}
+              onToggleSpeed={() =>
+                setSpeed((s) => {
+                  const next = s === 1 ? 2 : 1;
+                  updateUiTabsClient({ replaySpeed: next });
+                  return next;
+                })
+              }
             />
+            </div>
+            <div id="section-decision">
             <DecisionRail
               lang={lang}
               symbol={displaySymbol}
@@ -1781,13 +2162,14 @@ export function PortalApp({
               strategies={allStrategies}
               onOpenBrain={() => setBrainOpen(true)}
             />
+            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
             <div id="section-chart" className="min-w-0 space-y-3 lg:col-span-8">
               {chartMode === 'tv' ? (
                 <TradingViewEmbed
-                  key={`${displaySymbol}:${timeframe}:${lang}`}
+                  key={displaySymbol}
                   lang={lang}
                   symbol={displaySymbol}
                   timeframe={timeframe}
@@ -1810,6 +2192,8 @@ export function PortalApp({
                   chartMode="lolia"
                   chartStyle={chartStyle}
                   onSelectChartStyle={setChartStyle}
+                  chartTheme={chartTheme}
+                  onChangeChartTheme={handleChangeChartTheme}
                   wsConnected={wsConnected}
                   marketClosed={displaySymbol === 'XAUUSD' ? Boolean(marketData.marketClosed) : false}
                   goldSource={goldSource}
@@ -1862,7 +2246,7 @@ export function PortalApp({
                 onOpenCopilot={() => setCopilotOpen(true)}
                 isPlanLocked={isPlanLocked}
                 onResetPlan={() => {
-                  lockedPlanRef.current = null;
+                  setLockedPlan(null);
                   setPlanResetTick((n) => n + 1);
                 }}
               />
@@ -1965,6 +2349,7 @@ export function PortalApp({
         }
         activePosition={activePosition}
         strategies={allStrategies}
+        disabledBuiltinIds={disabledBuiltins}
         aiSelection={aiSelection}
       />
       <JournalBacktestDrawer
@@ -1977,7 +2362,13 @@ export function PortalApp({
         closedTrades={closedTrades}
         stats={journalStats}
         killSwitchBypassed={killSwitchBypassed}
-        onToggleBypassKillSwitch={() => setKillSwitchBypassed((v) => !v)}
+        onToggleBypassKillSwitch={() =>
+          setKillSwitchBypassed((v) => {
+            const next = !v;
+            updateUiTabsClient({ killSwitchBypassed: next });
+            return next;
+          })
+        }
         onOpenStudio={() => {
           setBacktestStrategyId(null);
           setBacktestOpen(true);

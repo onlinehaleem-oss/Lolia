@@ -9,7 +9,11 @@ import {
   type BacktestFilterConfig,
 } from '../smcBacktester';
 
-function buildSyntheticCandles(count: number, startSec = 1_760_000_000, stepSec = 900): Candle[] {
+function buildSyntheticCandles(
+  count: number,
+  startSec = 1_760_000_000,
+  stepSec = 900,
+): Candle[] {
   const out: Candle[] = [];
   let price = 3600;
   for (let i = 0; i < count; i++) {
@@ -19,7 +23,7 @@ function buildSyntheticCandles(count: number, startSec = 1_760_000_000, stepSec 
     const close = Number((open + trend + wave * 0.25).toFixed(2));
     const impulse = i % 19 === 0 ? 10 : 2.2;
     const high = Number((Math.max(open, close) + impulse).toFixed(2));
-    const low = Number((Math.min(open, close) - (impulse * 0.6)).toFixed(2));
+    const low = Number((Math.min(open, close) - impulse * 0.6).toFixed(2));
     out.push({
       time: startSec + i * stepSec,
       open,
@@ -37,38 +41,160 @@ describe('Backtest Studio', () => {
   const candles = buildSyntheticCandles(400);
   const htfCandles = buildSyntheticCandles(160, 1_760_000_000 - 3600 * 60, 3600);
 
-  it('keeps legacy runInstantSmcBacktest backward compatible', () => {
-    const res = runInstantSmcBacktest(candles.slice(0, 120), 'XAUUSD');
-    expect(res.barsScanned).toBe(120);
+  it('keeps legacy runInstantSmcBacktest backward compatible and phantom-free', () => {
+    const slice = candles.slice(0, 180);
+    const res = runInstantSmcBacktest(slice, 'XAUUSD');
+    expect(res.barsScanned).toBe(180);
     expect(res).toHaveProperty('totalTrades');
     expect(res).toHaveProperty('profitFactor');
     expect(res).toHaveProperty('maxDrawdownR');
+
+    for (const t of res.trades) {
+      const bar = slice[t.entryIndex];
+      expect(bar).toBeDefined();
+      expect(t.entryPrice).toBeGreaterThanOrEqual(bar.low - 0.01);
+      expect(t.entryPrice).toBeLessThanOrEqual(bar.high + 0.01);
+    }
   });
 
-  it('infers filter switches from Arabic and English strategy rules', () => {
+  it('infers compiled strategy filters including sweep, confirmation, and POI OR mode', () => {
     const strat: StrategyModule = {
-      id: 'yt-1',
-      title: 'Gold London Killzone Order Block + FVG',
-      titleAr: 'سحب سيولة لندن مع أوردر بلوك وفجوة',
+      id: 'yt-gold-sweep',
+      title: 'Gold Scalping 1H/15m Liquidity Sweep & POI',
+      titleAr: 'استراتيجية سكالبينج الذهب بسحب السيولة ومناطق الاهتمام (1H/15m)',
       sourceType: 'video',
-      sourceRef: 'https://youtube.com/watch?v=abc',
+      sourceRef: 'https://youtube.com/watch?v=en8RMFRqSME',
       assetScope: 'XAUUSD',
       regimeScope: 'ALL',
-      rules: '1. Only trade London/NY killzone with HTF 1h alignment.\n2. Require Order Block and FVG inside Discount zone.\n3. Take TP1 breakeven and buy only.',
+      rules:
+        '1. Align 1H and 15m market structure during London Killzone.\n2. Mark POIs (Order Block or FVG) and require liquidity sweep ($$) below swing low or above swing high.\n3. Wait for a confirmation candle or internal MS.\n4. Place SL beyond the candlestick that swept liquidity. Target 1:2.5.',
       enabled: true,
-      priority: 90,
+      priority: 88,
     };
 
     const inferred = inferPresetFromStrategy(strat);
     expect(inferred.config.symbol).toBe('XAUUSD');
     expect(inferred.config.requireKillzone).toBe(true);
+    expect(inferred.config.requireHtfAlignment).toBe(true);
+    expect(inferred.config.requireLiquiditySweep).toBe(true);
+    expect(inferred.config.requireRejectionConfirm).toBe(true);
     expect(inferred.config.requireOrderBlock).toBe(true);
     expect(inferred.config.requireFvg).toBe(true);
-    expect(inferred.config.requireHtfAlignment).toBe(true);
-    expect(inferred.config.requirePremiumDiscount).toBe(true);
-    expect(inferred.config.breakevenAtTp1).toBe(true);
-    expect(inferred.config.directionFilter).toBe('BUY_ONLY');
-    expect(inferred.matchedHintsAr.length).toBeGreaterThanOrEqual(4);
+    expect(inferred.config.poiMatchMode).toBe('OR');
+    expect(inferred.config.maxRiskRewardCap).toBe(2.5);
+    expect(inferred.matchedHintsEn.some((h) => h.includes('Sweep-Wick SL'))).toBe(true);
+  });
+
+  it('guarantees zero phantom fills on every executed trade', () => {
+    const cfg: BacktestFilterConfig = {
+      ...DEFAULT_BACKTEST_CONFIG,
+      bars: 500,
+      requireKillzone: false,
+      excludeDeadZone: false,
+      requireHtfAlignment: false,
+      requireDisciplineGate: false,
+      requireOrderBlock: false,
+      requireFvg: false,
+      requirePremiumDiscount: false,
+      executionMode: 'REALISTIC_LIMIT',
+      maxFillWaitBars: 6,
+      minRiskReward: 1.0,
+      slippageBps: 0,
+    };
+    const res = runStudioBacktest(candles, cfg, htfCandles);
+
+    for (const t of res.trades) {
+      const fillBar = candles[t.entryIndex];
+      expect(fillBar).toBeDefined();
+      expect(t.entryIndex).toBeGreaterThan(t.signalIndex);
+      expect(t.entryPrice).toBeGreaterThanOrEqual(fillBar.low - 0.01);
+      expect(t.entryPrice).toBeLessThanOrEqual(fillBar.high + 0.01);
+      if (t.fillType === 'LIMIT' && t.outcome === 'TP2') {
+        expect(t.exitIndex).toBeGreaterThan(t.entryIndex);
+      }
+    }
+    expect(res.fillRatePct).toBeGreaterThanOrEqual(0);
+    expect(res.fillRatePct).toBeLessThanOrEqual(100);
+  });
+
+  it('tracks unfilled limit orders when price never retraces to entry', () => {
+    // Build a gentle base followed by a monotonic upward rocket with bullish FVGs that never pull back
+    const base = buildSyntheticCandles(90, 1_760_000_000, 900);
+    const runaway: Candle[] = [...base];
+    let p = runaway[runaway.length - 1].close;
+    let t = runaway[runaway.length - 1].time;
+    for (let i = 0; i < 60; i++) {
+      t += 900;
+      const open = Number((p + 2.5).toFixed(2));
+      const close = Number((open + 14.0).toFixed(2));
+      const high = Number((close + 1.5).toFixed(2));
+      const low = Number((open - 0.2).toFixed(2));
+      runaway.push({ time: t, open, high, low, close, volume: 300 });
+      p = close;
+    }
+
+    const res = runStudioBacktest(runaway, {
+      ...DEFAULT_BACKTEST_CONFIG,
+      bars: 300,
+      requireKillzone: false,
+      excludeDeadZone: false,
+      requireHtfAlignment: false,
+      requireDisciplineGate: false,
+      requireOrderBlock: false,
+      requireFvg: true,
+      requirePremiumDiscount: false,
+      executionMode: 'REALISTIC_LIMIT',
+      maxFillWaitBars: 6,
+      minRiskReward: 1.0,
+      slippageBps: 0,
+    });
+
+    // Any executed trade must still strictly touch its fill candle
+    for (const tr of res.trades) {
+      const fb = runaway[tr.entryIndex];
+      expect(tr.entryPrice).toBeGreaterThanOrEqual(fb.low - 0.01);
+      expect(tr.entryPrice).toBeLessThanOrEqual(fb.high + 0.01);
+    }
+    expect(res.filteredOutCounts.unfilled).toBe(res.unfilledOrders);
+  });
+
+  it('wires compiled user strategy and uses 1d HTF on 4h timeframe', () => {
+    const strat: StrategyModule = {
+      id: 'custom-1',
+      title: 'Test Sweep Strategy',
+      titleAr: 'استراتيجية اختبار',
+      sourceType: 'video',
+      sourceRef: '',
+      assetScope: 'XAUUSD',
+      regimeScope: 'ALL',
+      rules: 'Use OB or FVG with liquidity sweep and SL beyond swept wick. Target 1:2.5.',
+      enabled: false, // Even disabled or scoped differently, Studio should compile a normalized clone
+      priority: 90,
+    };
+
+    const dailyCandles = buildSyntheticCandles(120, 1_750_000_000, 86400);
+    const h4Candles = buildSyntheticCandles(180, 1_760_000_000, 14400);
+    const res = runStudioBacktest(
+      h4Candles,
+      {
+        ...DEFAULT_BACKTEST_CONFIG,
+        symbol: 'XAUUSD',
+        timeframe: '4h',
+        bars: 300,
+        requireKillzone: false,
+        excludeDeadZone: false,
+        requireHtfAlignment: true,
+        requireDisciplineGate: false,
+        requireFvg: false,
+      },
+      dailyCandles,
+      { strategy: strat, feedProvider: 'yahoo-comex', feedLabel: 'GOLD · COMEX GC=F LIVE' },
+    );
+
+    expect(res.htfTimeframeUsed).toBe('1d');
+    expect(res.usedCompiledStrategy).toBe(true);
+    expect(res.compiledStrategyTitle).toBe('استراتيجية اختبار');
+    expect(res.feedLabel).toBe('GOLD · COMEX GC=F LIVE');
   });
 
   it('runs causal 400-bar simulation and computes curves & filter diagnostics', () => {
@@ -100,19 +226,12 @@ describe('Backtest Studio', () => {
     const strict = runStudioBacktest(candles, strictCfg, htfCandles);
 
     expect(loose.barsScanned).toBe(400);
+    expect(loose.requestedBars).toBe(500);
     expect(loose.equityCurveR[0]).toBe(0);
     expect(loose.drawdownCurveR[0]).toBe(0);
     expect(loose.equityCurveR.length).toBe(loose.totalTrades + 1);
     expect(loose.drawdownCurveR.length).toBe(loose.totalTrades + 1);
     expect(strict.totalTrades).toBeLessThanOrEqual(loose.totalTrades);
-
-    const totalBlocked =
-      strict.filteredOutCounts.killzone +
-      strict.filteredOutCounts.htf +
-      strict.filteredOutCounts.gate +
-      strict.filteredOutCounts.orderBlock +
-      strict.filteredOutCounts.fvg;
-    expect(totalBlocked).toBeGreaterThanOrEqual(0);
   });
 
   it('returns INSUFFICIENT_SAMPLE on tiny bar arrays', () => {

@@ -64,6 +64,12 @@ import {
   CHART_THEMES,
   type ChartThemeId,
 } from '@/lib/chart/chartThemes';
+import {
+  loadChartCustomLines,
+  loadChartLayerPrefs,
+  saveChartCustomLines,
+  saveChartLayerPrefs,
+} from '@/lib/prefs/viewPrefs';
 import { SmcOverlayPrimitive } from '@/lib/chart/smcPrimitives';
 import type {
   Candle,
@@ -77,6 +83,7 @@ export type ChartMode = 'lolia' | 'tv' | 'replay';
 export type ChartStyle = 'candles' | 'ha' | 'area';
 
 // Module-level stores survive per-symbol remounts cleanly without sharing chart instances
+let clientChartPrefsHydrated = false;
 const persistedCustomLinePrices: Record<SymbolId, number[]> = {
   XAUUSD: [],
   BTCUSDT: [],
@@ -111,6 +118,8 @@ interface InteractiveChartProps {
   chartMode: ChartMode;
   chartStyle?: ChartStyle;
   onSelectChartStyle?: (style: ChartStyle) => void;
+  chartTheme?: ChartThemeId;
+  onChangeChartTheme?: (theme: ChartThemeId) => void;
   wsConnected: boolean;
   marketClosed?: boolean;
   goldSource?: GoldFeedSource;
@@ -203,6 +212,8 @@ export const InteractiveChart = forwardRef<
     chartMode,
     chartStyle: controlledChartStyle,
     onSelectChartStyle,
+    chartTheme: controlledChartTheme,
+    onChangeChartTheme,
     wsConnected,
     onSelectTimeframe,
     onSelectChartMode,
@@ -287,24 +298,27 @@ export const InteractiveChart = forwardRef<
   const [showVol, setShowVol] = useState(() => persistedLayerPrefs.showVol);
   const [showKeyLevels, setShowKeyLevels] = useState(() => persistedLayerPrefs.showKeyLevels);
   const [showVwap, setShowVwap] = useState(() => persistedLayerPrefs.showVwap);
-  const [chartTheme, setChartTheme] = useState<ChartThemeId>('gold');
-  const chartThemeRef = useRef<ChartThemeId>('gold');
+  const [internalChartTheme, setInternalChartTheme] = useState<ChartThemeId>('gold');
+  const chartTheme: ChartThemeId = controlledChartTheme ?? internalChartTheme;
+  const chartThemeRef = useRef<ChartThemeId>(chartTheme);
   chartThemeRef.current = chartTheme;
   const [drawMode, setDrawMode] = useState(false);
 
   useEffect(() => {
+    if (controlledChartTheme !== undefined) return;
     try {
       const saved = window.localStorage.getItem(CHART_THEME_STORAGE_KEY);
       if (saved === 'gold' || saved === 'pro' || saved === 'ice') {
-        setChartTheme(saved);
+        setInternalChartTheme(saved);
       }
     } catch {
       // Ignore storage errors
     }
-  }, []);
+  }, [controlledChartTheme]);
 
   const handleChangeTheme = (next: ChartThemeId) => {
-    setChartTheme(next);
+    setInternalChartTheme(next);
+    onChangeChartTheme?.(next);
     try {
       window.localStorage.setItem(CHART_THEME_STORAGE_KEY, next);
     } catch {
@@ -316,7 +330,50 @@ export const InteractiveChart = forwardRef<
   );
   const [fullscreen, setFullscreen] = useState(false);
 
+  const [hydratedSymbol, setHydratedSymbol] = useState<SymbolId | null>(null);
+
+  // Hydrate chart overlay layers + saved H-lines from localStorage once on client mount
   useEffect(() => {
+    if (!clientChartPrefsHydrated) {
+      const savedLayers = loadChartLayerPrefs();
+      persistedLayerPrefs.showTrend = savedLayers.showTrend;
+      persistedLayerPrefs.showMarkers = savedLayers.showMarkers;
+      persistedLayerPrefs.showFvg = savedLayers.showFvg;
+      persistedLayerPrefs.showLevels = savedLayers.showLevels;
+      persistedLayerPrefs.showEma = savedLayers.showEma;
+      persistedLayerPrefs.showVwap = savedLayers.showVwap;
+      persistedLayerPrefs.showVol = savedLayers.showVol;
+      persistedLayerPrefs.showKeyLevels = savedLayers.showKeyLevels;
+      persistedLayerPrefs.showAsianBySymbol = { ...savedLayers.showAsianBySymbol };
+
+      const savedLines = loadChartCustomLines();
+      persistedCustomLinePrices.XAUUSD = [...savedLines.XAUUSD];
+      persistedCustomLinePrices.BTCUSDT = [...savedLines.BTCUSDT];
+      clientChartPrefsHydrated = true;
+    }
+
+    setShowTrend(persistedLayerPrefs.showTrend);
+    setShowMarkers(persistedLayerPrefs.showMarkers);
+    setShowFvg(persistedLayerPrefs.showFvg);
+    setShowLevels(persistedLayerPrefs.showLevels);
+    setShowEma(persistedLayerPrefs.showEma);
+    setShowVwap(persistedLayerPrefs.showVwap);
+    setShowVol(persistedLayerPrefs.showVol);
+    setShowKeyLevels(persistedLayerPrefs.showKeyLevels);
+    setShowAsian(
+      persistedLayerPrefs.showAsianBySymbol[symbol] ?? symbol === 'XAUUSD',
+    );
+    setCustomLineCount((persistedCustomLinePrices[symbol] ?? []).length);
+    syncCustomLinesForSymbol(symbol);
+    onCustomLinesChangeRef.current?.(symbol, [
+      ...(persistedCustomLinePrices[symbol] ?? []),
+    ]);
+    // Gate persistence on committed React state so StrictMode mount never overwrites localStorage with defaults!
+    setHydratedSymbol(symbol);
+  }, [symbol]);
+
+  useEffect(() => {
+    if (hydratedSymbol !== symbol) return;
     persistedLayerPrefs.showTrend = showTrend;
     persistedLayerPrefs.showMarkers = showMarkers;
     persistedLayerPrefs.showFvg = showFvg;
@@ -326,7 +383,20 @@ export const InteractiveChart = forwardRef<
     persistedLayerPrefs.showVol = showVol;
     persistedLayerPrefs.showKeyLevels = showKeyLevels;
     persistedLayerPrefs.showVwap = showVwap;
-  }, [showTrend, showMarkers, showFvg, showLevels, showEma, showAsian, showVol, showKeyLevels, showVwap, symbol]);
+    saveChartLayerPrefs(persistedLayerPrefs);
+  }, [
+    hydratedSymbol,
+    showTrend,
+    showMarkers,
+    showFvg,
+    showLevels,
+    showEma,
+    showAsian,
+    showVol,
+    showKeyLevels,
+    showVwap,
+    symbol,
+  ]);
 
   useEffect(() => {
     chartStyleRef.current = chartStyle;
@@ -425,11 +495,13 @@ export const InteractiveChart = forwardRef<
         return;
       }
 
+      const pal = CHART_THEMES[chartThemeRef.current];
       let cur = displayBarRef.current;
       if (!cur || cur.time !== target.time) {
-        // New candle opened — promote previous displayed bar cleanly for HA
+        // Promote the exact closed OHLC from candlesByTimeRef (never unfinished mid-lerp display bar)
         if (cur && chartStyleRef.current === 'ha') {
-          prevHaBarRef.current = toNextHeikinAshi(prevHaBarRef.current, cur);
+          const closedPrev = candlesByTimeRef.current.get(cur.time) ?? cur;
+          prevHaBarRef.current = toNextHeikinAshi(prevHaBarRef.current, closedPrev);
         }
         cur = { ...target };
       } else {
@@ -470,10 +542,7 @@ export const InteractiveChart = forwardRef<
         volumeSeries.update({
           time: cur.time as UTCTimestamp,
           value: cur.volume,
-          color:
-            cur.close >= cur.open
-              ? 'rgba(245, 184, 46, 0.28)'
-              : 'rgba(161, 161, 170, 0.20)',
+          color: cur.close >= cur.open ? pal.volUp : pal.volDown,
         });
       } catch {
         lerpRafRef.current = null;
@@ -682,27 +751,27 @@ export const InteractiveChart = forwardRef<
       }
     });
 
-    // Click-to-place horizontal support/resistance line (scoped per symbol)
+    // Click-to-place horizontal support/resistance line (scoped per symbol, disabled in Replay)
     chart.subscribeClick((param) => {
       if (!drawModeRef.current || !param.point) return;
+      if (isReplay) {
+        setDrawMode(false);
+        return;
+      }
       const price = candleSeries.coordinateToPrice(param.point.y);
-      if (price === null || !Number.isFinite(price)) return;
+      if (price === null || !Number.isFinite(price) || price <= 0) return;
+      const cleanPrice = Number(price.toFixed(4));
       const sym = activeSymbolRef.current;
-      persistedCustomLinePrices[sym] = [
-        ...(persistedCustomLinePrices[sym] ?? []),
-        price,
-      ];
-      const line = candleSeries.createPriceLine({
-        price,
-        color: '#ffd059',
-        lineWidth: 1,
-        lineStyle: LineStyle.LargeDashed,
-        axisLabelVisible: true,
-        title: 'S/R',
-      });
-      customLinesRef.current.push(line);
-      setCustomLineCount(persistedCustomLinePrices[sym].length);
-      onCustomLinesChangeRef.current?.(sym, [...persistedCustomLinePrices[sym]]);
+      const existing = persistedCustomLinePrices[sym] ?? [];
+      if (existing.some((p) => Math.abs(p - cleanPrice) < 0.0001)) {
+        setDrawMode(false);
+        return;
+      }
+      const nextPrices = [...existing, cleanPrice].slice(-50);
+      persistedCustomLinePrices[sym] = nextPrices;
+      saveChartCustomLines(persistedCustomLinePrices);
+      syncCustomLinesForSymbol(sym);
+      onCustomLinesChangeRef.current?.(sym, [...nextPrices]);
       setDrawMode(false);
     });
 
@@ -715,6 +784,7 @@ export const InteractiveChart = forwardRef<
     vwapRef.current = vwapSeries;
     markersRef.current = markersPlugin;
     primitiveRef.current = overlayPrimitive;
+    syncCustomLinesForSymbol(activeSymbolRef.current);
 
     return () => {
       if (lerpRafRef.current !== null) cancelAnimationFrame(lerpRafRef.current);
@@ -784,6 +854,15 @@ export const InteractiveChart = forwardRef<
     volumeSeriesRef.current?.applyOptions({
       visible: showVol,
     });
+    if (cleanCandles.length > 0 && volumeSeriesRef.current) {
+      volumeSeriesRef.current.setData(
+        cleanCandles.map((c) => ({
+          time: c.time as UTCTimestamp,
+          value: c.volume,
+          color: c.close >= c.open ? pal.volUp : pal.volDown,
+        })),
+      );
+    }
   }, [chartStyle, showVol, symbol, chartTheme]);
 
   // Populate initial/switched dataset cleanly keyed by explicit datasetId
@@ -917,10 +996,48 @@ export const InteractiveChart = forwardRef<
 
       lastDatasetKeyRef.current = datasetKey;
     } else {
-      // Incremental sync from React state without resetting zoom
+      // Replay ALL bars at/after lastRenderedTimeRef so REST polls / tab wakeups never leave gaps!
+      const minTime = lastRenderedTimeRef.current ?? -Infinity;
+      const missingOrUpdated = cleanCandles.filter((c) => c.time >= minTime);
+      const pal = CHART_THEMES[chartThemeRef.current];
+      for (const bar of missingOrUpdated) {
+        candlesByTimeRef.current.set(bar.time, bar);
+        if (bar !== missingOrUpdated[missingOrUpdated.length - 1]) {
+          // Commit intermediate closed bar synchronously
+          const renderBar =
+            chartStyleRef.current === 'ha'
+              ? toNextHeikinAshi(prevHaBarRef.current, bar)
+              : bar;
+          if (chartStyleRef.current === 'ha') {
+            prevHaBarRef.current = renderBar;
+          }
+          try {
+            candleSeries.update({
+              time: renderBar.time as UTCTimestamp,
+              open: renderBar.open,
+              high: renderBar.high,
+              low: renderBar.low,
+              close: renderBar.close,
+            });
+            areaSeries.update({
+              time: bar.time as UTCTimestamp,
+              value: bar.close,
+            });
+            volumeSeries.update({
+              time: bar.time as UTCTimestamp,
+              value: bar.volume,
+              color: bar.close >= bar.open ? pal.volUp : pal.volDown,
+            });
+            lastRenderedTimeRef.current = bar.time;
+            displayBarRef.current = bar;
+          } catch {
+            // Ignore out-of-order update errors
+          }
+        }
+      }
       const last = cleanCandles[cleanCandles.length - 1];
-      candlesByTimeRef.current.set(last.time, last);
       if (
+        last &&
         isValidLiveTick({
           tickSymbol: symbol,
           activeSymbol: activeSymbolRef.current,
@@ -993,7 +1110,7 @@ export const InteractiveChart = forwardRef<
     const plugin = markersRef.current;
     if (!plugin) return;
 
-    if (!showMarkers || candles.length === 0) {
+    if (!showMarkers || cleanCandles.length === 0) {
       const emptySig = `${datasetId}:${symbol}:empty`;
       if (lastMarkersSigRef.current !== emptySig) {
         plugin.setMarkers([]);
@@ -1009,10 +1126,13 @@ export const InteractiveChart = forwardRef<
     const sig = JSON.stringify({
       id: datasetId,
       sym: symbol,
-      b: breaks.map((x) => `${x.type}:${x.breakIndex}`),
-      d: dp ? `${dp.type}:${dp.firstIndex}:${dp.secondIndex}` : null,
-      sw: sweep ? `${sweep.type}:${sweep.index}` : null,
-      t: brkIdx,
+      tf: timeframe,
+      b: breaks.map((x) => `${x.type}:${x.direction}:${cleanCandles[x.breakIndex]?.time ?? x.breakIndex}`),
+      d: dp
+        ? `${dp.type}:${cleanCandles[dp.firstIndex]?.time ?? dp.firstIndex}:${cleanCandles[dp.secondIndex]?.time ?? dp.secondIndex}`
+        : null,
+      sw: sweep ? `${sweep.type}:${cleanCandles[sweep.index]?.time ?? sweep.index}` : null,
+      t: brkIdx !== null ? (cleanCandles[brkIdx]?.time ?? brkIdx) : null,
     });
 
     if (sig === lastMarkersSigRef.current) return;
@@ -1020,7 +1140,7 @@ export const InteractiveChart = forwardRef<
 
     const markers: SeriesMarker<Time>[] = [];
     for (const brk of breaks) {
-      const c = candles[brk.breakIndex];
+      const c = cleanCandles[brk.breakIndex];
       if (!c) continue;
       const isBull = brk.direction === 'BULLISH';
       markers.push({
@@ -1033,8 +1153,8 @@ export const InteractiveChart = forwardRef<
     }
     if (dp) {
       const isBottom = dp.type === 'DOUBLE_BOTTOM';
-      const c1 = candles[dp.firstIndex];
-      const c2 = candles[dp.secondIndex];
+      const c1 = cleanCandles[dp.firstIndex];
+      const c2 = cleanCandles[dp.secondIndex];
       if (c1) {
         markers.push({
           time: c1.time as UTCTimestamp,
@@ -1054,19 +1174,19 @@ export const InteractiveChart = forwardRef<
         });
       }
     }
-    if (brkIdx !== null && candles[brkIdx]) {
+    if (brkIdx !== null && cleanCandles[brkIdx]) {
       markers.push({
-        time: candles[brkIdx].time as UTCTimestamp,
+        time: cleanCandles[brkIdx].time as UTCTimestamp,
         position: 'aboveBar',
         color: '#60a5fa',
         shape: 'arrowUp',
         text: 'BREAK',
       });
     }
-    if (sweep && candles[sweep.index]) {
+    if (sweep && cleanCandles[sweep.index]) {
       const isBullSweep = sweep.type === 'BULLISH_SSL_SWEEP';
       markers.push({
-        time: candles[sweep.index].time as UTCTimestamp,
+        time: cleanCandles[sweep.index].time as UTCTimestamp,
         position: isBullSweep ? 'belowBar' : 'aboveBar',
         color: '#a855f7',
         shape: isBullSweep ? 'arrowUp' : 'arrowDown',
@@ -1075,7 +1195,7 @@ export const InteractiveChart = forwardRef<
     }
     markers.sort((a, b) => Number(a.time) - Number(b.time));
     plugin.setMarkers(markers);
-  }, [analysis.structure, candles, datasetId, symbol, showMarkers, showTrend]);
+  }, [analysis.structure, cleanCandles, datasetId, symbol, timeframe, showMarkers, showTrend]);
 
   // Update Price Lines ONLY when values change (zero flicker on ticks)
   useEffect(() => {
@@ -1257,36 +1377,8 @@ export const InteractiveChart = forwardRef<
     showKeyLevels,
   ]);
 
-  // Live candle palette switching (Gold | Pro Classic | Ice) without remounting chart
-  useEffect(() => {
-    const candleSeries = candleSeriesRef.current;
-    const areaSeries = areaSeriesRef.current;
-    const volumeSeries = volumeSeriesRef.current;
-    if (!candleSeries || !areaSeries || !volumeSeries) return;
-    const pal = CHART_THEMES[chartTheme];
-    candleSeries.applyOptions({
-      upColor: pal.upColor,
-      downColor: pal.downColor,
-      wickUpColor: pal.upColor,
-      wickDownColor: pal.downColor,
-      priceLineColor: pal.upColor,
-    });
-    areaSeries.applyOptions({
-      lineColor: pal.areaLine,
-      topColor: pal.areaTop,
-      bottomColor: pal.areaBottom,
-      priceLineColor: pal.areaLine,
-    });
-    if (cleanCandles.length > 0) {
-      volumeSeries.setData(
-        cleanCandles.map((c) => ({
-          time: c.time as UTCTimestamp,
-          value: c.volume,
-          color: c.close >= c.open ? pal.volUp : pal.volDown,
-        })),
-      );
-    }
-  }, [chartTheme, cleanCandles]);
+  // Note: Candle/Area/Volume theme colors are applied cleanly in the main chartStyle/chartTheme effect above
+  // (removed duplicate effect that drew opaque candlesticks on top of Area mode & reset volume every 2.5s tick).
 
   // Update gradient Canvas Primitive (FVG / Trendline / RR zones)
   useEffect(() => {
@@ -1371,23 +1463,22 @@ export const InteractiveChart = forwardRef<
   };
 
   const smoothFitAll = () => {
-    if (candles.length === 0) return;
+    if (cleanCandles.length === 0) return;
     chartRef.current?.priceScale('right').applyOptions({ autoScale: true });
-    animateLogicalRange(-2, candles.length + 10);
+    chartRef.current?.timeScale().fitContent();
   };
 
   const smoothFollowLive = () => {
-    if (candles.length === 0) return;
+    if (cleanCandles.length === 0) return;
     chartRef.current?.priceScale('right').applyOptions({ autoScale: true });
-    const ts = chartRef.current?.timeScale();
-    const r = ts?.getVisibleLogicalRange();
-    const span = r ? Math.max(30, r.to - r.from) : 85;
-    animateLogicalRange(Math.max(0, candles.length - span + 12), candles.length + 12);
+    chartRef.current?.timeScale().scrollToRealTime();
   };
 
   const clearCustomLines = () => {
+    if (isReplay) return;
     const series = candleSeriesRef.current;
     persistedCustomLinePrices[activeSymbolRef.current] = [];
+    saveChartCustomLines(persistedCustomLinePrices);
     if (series) {
       for (const line of customLinesRef.current) {
         try {
@@ -1526,20 +1617,22 @@ export const InteractiveChart = forwardRef<
           </div>
 
           <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setDrawMode((v) => !v)}
-              className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2 py-1.5 font-mono text-[10px] font-bold transition cursor-pointer ${
-                drawMode
-                  ? 'border-[#F5B82E] bg-[#F5B82E] text-[#060606]'
-                  : 'border-[#242429] bg-[#111114] text-[#d4d4d8] hover:border-[#F5B82E]/50'
-              }`}
-              title={isAr ? 'رسم خط دعم/مقاومة أفقي' : 'Click chart to draw H-Line'}
-            >
-              <Minus className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">H-Line</span>
-            </button>
-            {customLineCount > 0 && (
+            {!isReplay && (
+              <button
+                type="button"
+                onClick={() => setDrawMode((v) => !v)}
+                className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2 py-1.5 font-mono text-[10px] font-bold transition cursor-pointer ${
+                  drawMode
+                    ? 'border-[#F5B82E] bg-[#F5B82E] text-[#060606]'
+                    : 'border-[#242429] bg-[#111114] text-[#d4d4d8] hover:border-[#F5B82E]/50'
+                }`}
+                title={isAr ? 'رسم خط دعم/مقاومة أفقي' : 'Click chart to draw H-Line'}
+              >
+                <Minus className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">H-Line</span>
+              </button>
+            )}
+            {!isReplay && customLineCount > 0 && (
               <button
                 type="button"
                 onClick={clearCustomLines}

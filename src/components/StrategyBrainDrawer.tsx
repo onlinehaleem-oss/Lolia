@@ -32,6 +32,7 @@ import {
   detectVideoPlatform,
   type ExtractedVideoInfo,
 } from '@/lib/knowledge/videoExtractor';
+import { loadUiTabs, updateUiTabsClient } from '@/lib/prefs/viewPrefs';
 
 interface StrategyBrainDrawerProps {
   open: boolean;
@@ -128,8 +129,11 @@ export function StrategyBrainDrawer({
 }: StrategyBrainDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdropRef = useRef(false);
+  const analyzeAbortRef = useRef<AbortController | null>(null);
 
   const [showAdd, setShowAdd] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [title, setTitle] = useState('');
   const [titleAr, setTitleAr] = useState('');
   const [sourceType, setSourceType] = useState<SourceType>('video');
@@ -141,6 +145,17 @@ export function StrategyBrainDrawer({
 
   // YouTube / TikTok URL Analyzer & Book/PDF Upload state
   const [ingestMode, setIngestMode] = useState<'url' | 'file'>('url');
+  const handleSelectIngestMode = (next: 'url' | 'file') => {
+    analyzeAbortRef.current?.abort();
+    analyzeAbortRef.current = null;
+    setAnalyzing(false);
+    setIngestMode(next);
+    setAnalysisResult(null);
+    updateUiTabsClient({ ingestMode: next });
+  };
+  useEffect(() => {
+    setIngestMode(loadUiTabs().ingestMode);
+  }, []);
   const [videoUrl, setVideoUrl] = useState('');
   const [extraNotes, setExtraNotes] = useState('');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -159,10 +174,25 @@ export function StrategyBrainDrawer({
     const d = dialogRef.current;
     if (!d) return;
     if (open && !d.open) d.showModal();
-    else if (!open && d.open) d.close();
+    else if (!open && d.open) {
+      analyzeAbortRef.current?.abort();
+      analyzeAbortRef.current = null;
+      setAnalyzing(false);
+      d.close();
+    }
   }, [open]);
 
+  useEffect(() => {
+    return () => {
+      analyzeAbortRef.current?.abort();
+    };
+  }, []);
+
   const resetForm = () => {
+    analyzeAbortRef.current?.abort();
+    analyzeAbortRef.current = null;
+    setAnalyzing(false);
+    setFormError(null);
     setTitle('');
     setTitleAr('');
     setSourceRef('');
@@ -185,6 +215,9 @@ export function StrategyBrainDrawer({
       return;
     }
 
+    analyzeAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
     setAnalyzing(true);
     setAnalysisResult(null);
     try {
@@ -195,8 +228,10 @@ export function StrategyBrainDrawer({
       const res = await fetch('/api/knowledge/analyze-file', {
         method: 'POST',
         body: fd,
+        signal: controller.signal,
       });
       const data = (await res.json()) as AnalyzeUrlResponse;
+      if (controller.signal.aborted) return;
       setAnalysisResult(data);
 
       if (data.ok && data.strategy) {
@@ -208,15 +243,20 @@ export function StrategyBrainDrawer({
         setRegimeScope(data.strategy.regimeScope);
         setPriority(data.strategy.priority);
         setRules(data.strategy.rules);
+        setFormError(null);
       }
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
       setAnalysisResult({
         ok: false,
         errorAr: 'حدث خطأ أثناء رفع وتحليل الملف.',
         errorEn: err instanceof Error ? err.message : 'Upload error',
       });
     } finally {
-      setAnalyzing(false);
+      if (analyzeAbortRef.current === controller) {
+        analyzeAbortRef.current = null;
+        setAnalyzing(false);
+      }
     }
   };
 
@@ -231,12 +271,16 @@ export function StrategyBrainDrawer({
       return;
     }
 
+    analyzeAbortRef.current?.abort();
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
     setAnalyzing(true);
     setAnalysisResult(null);
     try {
       const res = await fetch('/api/knowledge/analyze-url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           url: cleanUrl,
           extraNotes: extraNotes.trim() || undefined,
@@ -245,6 +289,7 @@ export function StrategyBrainDrawer({
         }),
       });
       const data = (await res.json()) as AnalyzeUrlResponse;
+      if (controller.signal.aborted) return;
       setAnalysisResult(data);
 
       if (data.ok && data.strategy) {
@@ -256,24 +301,37 @@ export function StrategyBrainDrawer({
         setRegimeScope(data.strategy.regimeScope);
         setPriority(data.strategy.priority);
         setRules(data.strategy.rules);
+        setFormError(null);
       } else if (data.video) {
         setSourceType('video');
         setSourceRef(data.video.canonicalUrl);
       }
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
       setAnalysisResult({
         ok: false,
         errorAr: 'حدث خطأ أثناء الاتصال بخادم التحليل.',
         errorEn: err instanceof Error ? err.message : 'Network error',
       });
     } finally {
-      setAnalyzing(false);
+      if (analyzeAbortRef.current === controller) {
+        analyzeAbortRef.current = null;
+        setAnalyzing(false);
+      }
     }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!title.trim() || rules.trim().length < 10) return;
+    if (!title.trim() || rules.trim().length < 10) {
+      setFormError(
+        isAr
+          ? 'يرجى إدخال اسم الاستراتيجية (EN) وقواعد لا تقل عن 10 أحرف.'
+          : 'Please enter a strategy title and rules of at least 10 characters.',
+      );
+      return;
+    }
+    setFormError(null);
     onAddStrategy({
       title: title.trim(),
       titleAr: titleAr.trim() || title.trim(),
@@ -300,18 +358,23 @@ export function StrategyBrainDrawer({
   return (
     <dialog
       ref={dialogRef}
+      aria-labelledby="brain-drawer-title"
       onClose={onClose}
+      onPointerDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === dialogRef.current;
+      }}
       onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+        if (pointerDownOnBackdropRef.current && e.target === dialogRef.current) onClose();
+        pointerDownOnBackdropRef.current = false;
       }}
       className="status-dialog m-auto max-w-2xl"
     >
-      <div className="max-h-[88vh] overflow-y-auto p-5">
+      <div className="max-h-[88dvh] overflow-y-auto p-5">
         <div className="flex items-start justify-between gap-2 border-b border-[#1e1e22] pb-3">
           <div className="flex items-start gap-2.5">
             <Brain className="mt-0.5 h-5 w-5 shrink-0 text-[#F5B82E]" />
             <div>
-              <h2 className="text-base font-bold text-white">
+              <h2 id="brain-drawer-title" className="text-base font-bold text-white">
                 {isAr ? 'مكتبة الاستراتيجيات وعقل الذكاء' : 'Strategy Knowledge Brain'}
               </h2>
               <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[#a1a1aa]">
@@ -379,6 +442,7 @@ export function StrategyBrainDrawer({
             <button
               type="button"
               onClick={() => {
+                handleSelectIngestMode('url');
                 setSourceType('video');
                 setShowAdd(true);
               }}
@@ -411,10 +475,7 @@ export function StrategyBrainDrawer({
                 <div className="inline-flex items-center gap-1 rounded-lg border border-[#24242b] bg-[#121216] p-0.5 text-[10px] font-bold">
                   <button
                     type="button"
-                    onClick={() => {
-                      setIngestMode('url');
-                      setAnalysisResult(null);
-                    }}
+                    onClick={() => handleSelectIngestMode('url')}
                     className={`rounded-md px-2 py-1 transition cursor-pointer ${
                       ingestMode === 'url'
                         ? 'bg-[#F5B82E] text-[#060606]'
@@ -425,10 +486,7 @@ export function StrategyBrainDrawer({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setIngestMode('file');
-                      setAnalysisResult(null);
-                    }}
+                    onClick={() => handleSelectIngestMode('file')}
                     className={`rounded-md px-2 py-1 transition cursor-pointer ${
                       ingestMode === 'file'
                         ? 'bg-[#F5B82E] text-[#060606]'
@@ -503,6 +561,7 @@ export function StrategyBrainDrawer({
                     className="hidden"
                     onChange={(e) => {
                       const f = e.target.files?.[0] ?? null;
+                      e.target.value = '';
                       setSelectedFile(f);
                       setAnalysisResult(null);
                       if (f) void handleAnalyzeFile(f);
@@ -537,7 +596,15 @@ export function StrategyBrainDrawer({
                     ) : (
                       <>
                         <Sparkles className="h-3.5 w-3.5" />
-                        <span>{isAr ? 'تحليل الكتاب' : 'Distill Book'}</span>
+                        <span>
+                          {selectedFile && /\.(mp4|mp3|m4a|wav|webm|ogg)$/i.test(selectedFile.name)
+                            ? isAr
+                              ? 'تحليل الفيديو/الصوت'
+                              : 'Analyze Media'
+                            : isAr
+                              ? 'تحليل الكتاب'
+                              : 'Distill Book'}
+                        </span>
                       </>
                     )}
                   </button>
@@ -560,7 +627,7 @@ export function StrategyBrainDrawer({
               {analysisResult && !analysisResult.ok && (
                 <div
                   className={`flex items-start gap-2 rounded-lg border p-2.5 text-[11px] leading-relaxed ${
-                    analysisResult.needsNotes
+                    analysisResult.needsNotes || analysisResult.needsText
                       ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
                       : 'border-red-500/40 bg-red-500/10 text-red-200'
                   }`}
@@ -570,7 +637,7 @@ export function StrategyBrainDrawer({
                 </div>
               )}
 
-              {analysisResult?.ok && analysisResult.strategy && analysisResult.video && (
+              {analysisResult?.ok && analysisResult.strategy && (
                 <div className="space-y-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-[11px]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 font-bold text-emerald-300">
@@ -580,16 +647,29 @@ export function StrategyBrainDrawer({
                         : 'Strategy extracted & populated below'}
                     </span>
                     <span className="font-mono text-[10px] text-emerald-200/90" dir="ltr">
-                      {qualityBadgeText(analysisResult.video.quality, isAr)} ·{' '}
+                      {analysisResult.video
+                        ? `${qualityBadgeText(analysisResult.video.quality, isAr)} · `
+                        : analysisResult.fileMeta
+                          ? `${analysisResult.fileMeta.pages > 0 ? `${analysisResult.fileMeta.pages}p · ` : ''}${analysisResult.fileMeta.wordCount}w · `
+                          : ''}
                       {analysisResult.provider?.toUpperCase()} ·{' '}
                       {analysisResult.latencyMs}ms
                     </span>
                   </div>
-                  {(analysisResult.video.title || analysisResult.video.author) && (
-                    <div className="text-[10px] text-zinc-300">
-                      {analysisResult.video.title}
-                      {analysisResult.video.author
-                        ? ` — ${analysisResult.video.author}`
+                  {analysisResult.video &&
+                    (analysisResult.video.title || analysisResult.video.author) && (
+                      <div className="text-[10px] text-zinc-300">
+                        {analysisResult.video.title}
+                        {analysisResult.video.author
+                          ? ` — ${analysisResult.video.author}`
+                          : ''}
+                      </div>
+                    )}
+                  {analysisResult.fileMeta && (
+                    <div className="text-[10px] text-zinc-300" dir="ltr">
+                      {analysisResult.fileMeta.name}
+                      {analysisResult.fileMeta.kind
+                        ? ` (${analysisResult.fileMeta.kind.toUpperCase()})`
                         : ''}
                     </div>
                   )}
@@ -700,6 +780,10 @@ export function StrategyBrainDrawer({
               }
               className="w-full rounded-lg border border-[#2c2c32] bg-[#09090b] px-3 py-2 text-xs leading-relaxed text-white focus:border-[#F5B82E] focus:outline-none"
             />
+
+            {formError && (
+              <p className="text-[11px] font-semibold text-red-300">{formError}</p>
+            )}
 
             <div className="flex justify-end gap-2">
               <button

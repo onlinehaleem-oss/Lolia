@@ -40,7 +40,7 @@ const MAX_DESC_CHARS = 3_000;
 export function detectVideoPlatform(rawUrl: string): VideoPlatform | null {
   try {
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    if (parsed.protocol !== 'https:' || parsed.port !== '') {
       return null;
     }
     const host = parsed.hostname.toLowerCase();
@@ -52,9 +52,25 @@ export function detectVideoPlatform(rawUrl: string): VideoPlatform | null {
   }
 }
 
+function isAllowedCaptionUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.port !== '') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'youtube.com' ||
+      host.endsWith('.youtube.com') ||
+      host.endsWith('.googlevideo.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function extractYouTubeVideoId(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' || parsed.port !== '') return null;
     const host = parsed.hostname.toLowerCase();
     if (!YOUTUBE_HOSTS.has(host)) return null;
 
@@ -82,22 +98,47 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
-    .replace(/&#x27;/gi, "'")
     .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const n = Number.parseInt(hex, 16);
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff
+        ? String.fromCodePoint(n)
+        : '';
+    })
     .replace(/&#(\d+);/g, (_m, code) => {
       const n = Number(code);
-      return Number.isFinite(n) ? String.fromCodePoint(n) : '';
+      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff
+        ? String.fromCodePoint(n)
+        : '';
     });
 }
 
 export function parseTranscriptXml(xml: string): string {
   if (!xml) return '';
-  const stripped = xml.replace(/<[^>]+>/g, ' ');
-  return decodeHtmlEntities(stripped).replace(/\s+/g, ' ').trim();
+  // Reject non-transcript HTML / error / JSON payloads
+  const looksLikeTranscriptXml =
+    /<(?:transcript|timedtext)\b/i.test(xml) || /<(?:text|s)\b[^>]*>/i.test(xml);
+  if (!looksLikeTranscriptXml) return '';
+
+  const textChunks: string[] = [];
+  const tagRe = /<(?:text|s)\b[^>]*>([\s\S]*?)<\/(?:text|s)>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(xml)) !== null) {
+    const inner = match[1].replace(/<[^>]+>/g, ' ').trim();
+    if (inner) textChunks.push(inner);
+  }
+  const source =
+    textChunks.length > 0
+      ? textChunks.join(' ')
+      : xml
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ');
+  return decodeHtmlEntities(source).replace(/\s+/g, ' ').trim();
 }
 
 const PLACEHOLDER_RULE_RE =
-  /(presented in the video|outlined by the presenter|instructed in the tutorial|shown in the video|shown by the presenter|according to the video|as explained in the video|follow the video to|method shown|criteria presented|signals outlined)/i;
+  /(presented in the video|outlined by the presenter|instructed in the tutorial|shown in the video|shown by the presenter|according to the video|as explained in the video|follow the video to|method shown|criteria presented|signals outlined|اتبع الفيديو|كما في الشرح|حسب الفيديو|الطريقة الموضحة في الفيديو|المعروض في الفيديو)/i;
 
 export function detectPlaceholderRules(rules: string): boolean {
   const clean = rules.trim();
@@ -193,16 +234,28 @@ async function extractYouTube(rawUrl: string): Promise<ExtractedVideoInfo> {
       const tracks =
         pJson.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
       if (tracks.length > 0) {
-        const preferred =
-          tracks.find((t) => t.languageCode?.startsWith('ar')) ??
-          tracks.find((t) => t.languageCode?.startsWith('en')) ??
-          tracks[0];
-        if (preferred?.baseUrl) {
-          const capRes = await fetch(preferred.baseUrl, {
-            signal: AbortSignal.timeout(8_000),
-            cache: 'no-store',
-          });
-          if (capRes.ok) {
+        // Order candidate tracks: ar -> en -> remaining
+        const ordered = [
+          ...tracks.filter((t) => t.languageCode?.startsWith('ar')),
+          ...tracks.filter((t) => t.languageCode?.startsWith('en')),
+          ...tracks.filter(
+            (t) =>
+              !t.languageCode?.startsWith('ar') &&
+              !t.languageCode?.startsWith('en'),
+          ),
+        ];
+        const tried = new Set<string>();
+        for (const track of ordered) {
+          if (!track.baseUrl || tried.has(track.baseUrl)) continue;
+          tried.add(track.baseUrl);
+          if (!isAllowedCaptionUrl(track.baseUrl)) continue;
+          try {
+            const capRes = await fetch(track.baseUrl, {
+              redirect: 'error',
+              signal: AbortSignal.timeout(8_000),
+              cache: 'no-store',
+            });
+            if (!capRes.ok) continue;
             const rawXml = await capRes.text();
             const parsedTr = parseTranscriptXml(rawXml).slice(
               0,
@@ -211,6 +264,9 @@ async function extractYouTube(rawUrl: string): Promise<ExtractedVideoInfo> {
             if (parsedTr.length > transcript.length) {
               transcript = parsedTr;
             }
+            if (transcript.length >= 120) break;
+          } catch {
+            // Try next caption track
           }
         }
       }
@@ -243,20 +299,43 @@ async function extractYouTube(rawUrl: string): Promise<ExtractedVideoInfo> {
   };
 }
 
+async function resolveTikTokShortUrl(startUrl: string): Promise<string> {
+  let current = startUrl;
+  for (let hop = 0; hop < 3; hop++) {
+    const parsed = new URL(current);
+    if (parsed.protocol !== 'https:' || parsed.port !== '') break;
+    if (!TIKTOK_HOSTS.has(parsed.hostname.toLowerCase())) break;
+    const res = await fetch(current, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(6_000),
+      cache: 'no-store',
+    });
+    const loc = res.headers.get('location');
+    if (!loc || res.status < 300 || res.status >= 400) {
+      break;
+    }
+    const nextUrl = new URL(loc, current).toString();
+    if (detectVideoPlatform(nextUrl) !== 'tiktok') {
+      break;
+    }
+    current = nextUrl;
+    if (/\/@[^/]+\/(?:video|photo)\/\d+/.test(current)) {
+      break;
+    }
+  }
+  return current.split('?')[0];
+}
+
 async function extractTikTok(rawUrl: string): Promise<ExtractedVideoInfo> {
   let canonicalUrl = rawUrl.trim();
   const parsed = new URL(canonicalUrl);
   const host = parsed.hostname.toLowerCase();
 
-  // Follow short links (vt.tiktok.com / vm.tiktok.com) strictly within TikTok hosts
+  // Manually follow short links (vt.tiktok.com / vm.tiktok.com) strictly within TikTok HTTPS hosts
   if (host === 'vt.tiktok.com' || host === 'vm.tiktok.com') {
     try {
-      const redir = await fetch(canonicalUrl, {
-        redirect: 'follow',
-        signal: AbortSignal.timeout(8_000),
-        cache: 'no-store',
-      });
-      const resolved = redir.url.split('?')[0];
+      const resolved = await resolveTikTokShortUrl(canonicalUrl);
       if (detectVideoPlatform(resolved) === 'tiktok') {
         canonicalUrl = resolved;
       }
@@ -267,7 +346,7 @@ async function extractTikTok(rawUrl: string): Promise<ExtractedVideoInfo> {
     canonicalUrl = `${parsed.origin}${parsed.pathname}`;
   }
 
-  const idMatch = canonicalUrl.match(/\/@([^/]+)\/video\/(\d+)/);
+  const idMatch = canonicalUrl.match(/\/@([^/]+)\/(?:video|photo)\/(\d+)/);
   let author = idMatch ? `@${idMatch[1]}` : '';
   const videoId = idMatch ? idMatch[2] : null;
   let title = '';
@@ -292,7 +371,9 @@ async function extractTikTok(rawUrl: string): Promise<ExtractedVideoInfo> {
 
       if (!title && oe.html) {
         const cleanedHtml = decodeHtmlEntities(
-          oe.html.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/<[^>]+>/g, ' '),
+          oe.html
+            .replace(/<script[\s\S]*?<\/script>/gi, '')
+            .replace(/<[^>]+>/g, ' '),
         )
           .replace(/\s+/g, ' ')
           .trim();
@@ -332,7 +413,7 @@ export async function extractVideoContent(
 ): Promise<ExtractedVideoInfo> {
   const platform = detectVideoPlatform(rawUrl);
   if (!platform) {
-    throw new Error('Only YouTube and TikTok URLs are supported.');
+    throw new Error('Only HTTPS YouTube and TikTok URLs are supported.');
   }
   return platform === 'youtube'
     ? extractYouTube(rawUrl)

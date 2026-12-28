@@ -12,7 +12,11 @@ export function sanitizeCandles(raw: readonly Candle[]): Candle[] {
       !Number.isFinite(bar.low) ||
       !Number.isFinite(bar.close) ||
       !Number.isFinite(bar.volume) ||
-      bar.time <= 0
+      bar.time <= 0 ||
+      bar.open <= 0 ||
+      bar.high <= 0 ||
+      bar.low <= 0 ||
+      bar.close <= 0
     ) {
       continue;
     }
@@ -50,7 +54,11 @@ export function isValidLiveTick(params: {
     !Number.isFinite(tick.close) ||
     !Number.isFinite(tick.volume) ||
     tick.time <= 0 ||
-    tick.close <= 0
+    tick.open <= 0 ||
+    tick.high <= 0 ||
+    tick.low <= 0 ||
+    tick.close <= 0 ||
+    tick.volume < 0
   ) {
     return false;
   }
@@ -89,12 +97,15 @@ export function detectCrossedLevels(params: {
     return [];
   }
 
+  const seen = new Set<number>();
   const crossed: Array<{ price: number; direction: 'ABOVE' | 'BELOW' }> = [];
   for (const level of levels) {
-    if (!Number.isFinite(level)) continue;
-    if (prevPrice < level && nextPrice >= level) {
+    if (!Number.isFinite(level) || level <= 0 || seen.has(level)) continue;
+    seen.add(level);
+    // Strict side crossing prevents false triggers when price kisses a level and bounces back
+    if (prevPrice < level && nextPrice > level) {
       crossed.push({ price: level, direction: 'ABOVE' });
-    } else if (prevPrice > level && nextPrice <= level) {
+    } else if (prevPrice > level && nextPrice < level) {
       crossed.push({ price: level, direction: 'BELOW' });
     }
   }

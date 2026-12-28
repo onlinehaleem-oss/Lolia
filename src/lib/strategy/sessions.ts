@@ -2,11 +2,16 @@ import type { Candle } from '@/lib/market/types';
 import type { AsianSweepState, SessionName, SessionSnapshot } from './types';
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
+const hourMinuteCache = new Map<
+  string,
+  { hour: number; minute: number; weekday: string; label: string }
+>();
 
 function getFormatter(timeZone: string): Intl.DateTimeFormat {
   let fmt = formatterCache.get(timeZone);
   if (!fmt) {
     fmt = new Intl.DateTimeFormat('en-GB', {
+      weekday: 'short',
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
@@ -20,21 +25,40 @@ function getFormatter(timeZone: string): Intl.DateTimeFormat {
 function getHourAndMinute(unixSec: number, timeZone: string): {
   hour: number;
   minute: number;
+  weekday: string;
   label: string;
 } {
+  const minuteBucket = Math.floor(unixSec / 60);
+  const cacheKey = `${timeZone}:${minuteBucket}`;
+  const cached = hourMinuteCache.get(cacheKey);
+  if (cached) return cached;
+
   const date = new Date(unixSec * 1000);
   const parts = getFormatter(timeZone).formatToParts(date);
 
+  const weekday = parts.find((p) => p.type === 'weekday')?.value ?? '';
   const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? 0) % 24;
   const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? 0);
-  return {
+  const result = {
     hour,
     minute,
+    weekday,
     label: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
   };
+
+  if (hourMinuteCache.size >= 20_000) {
+    hourMinuteCache.clear();
+  }
+  hourMinuteCache.set(cacheKey, result);
+  return result;
 }
 
-function classifySession(londonHour: number, nyHour: number, tokyoHour: number): {
+function classifySession(
+  londonHour: number,
+  nyHour: number,
+  nyWeekday: string,
+  tokyoHour: number,
+): {
   activeSession: SessionName;
   isKillzone: boolean;
   labelAr: string;
@@ -42,8 +66,25 @@ function classifySession(londonHour: number, nyHour: number, tokyoHour: number):
   noteAr: string;
   noteEn: string;
 } {
-  // London & NY Overlap (Peak Gold & FX Liquidity)
-  if (londonHour >= 13 && londonHour < 16) {
+  // Weekend guard (Fri >= 17:00 ET, Sat all day, Sun < 18:00 ET)
+  const isFxWeekend =
+    nyWeekday === 'Sat' ||
+    (nyWeekday === 'Fri' && nyHour >= 17) ||
+    (nyWeekday === 'Sun' && nyHour < 18);
+
+  if (isFxWeekend) {
+    return {
+      activeSession: 'DEAD_ZONE',
+      isKillzone: false,
+      labelAr: 'عطلة نهاية الأسبوع (سيولة منخفضة)',
+      labelEn: 'Weekend Session (Low Liquidity)',
+      noteAr: 'سوق الذهب الفوري مغلق في العطلة — الحذر من التحركات الضعيفة.',
+      noteEn: 'Spot/COMEX Gold is closed for the weekend.',
+    };
+  }
+
+  // London & NY Overlap (DST-safe across US/UK spring & autumn shift gaps)
+  if (londonHour >= 8 && londonHour < 16 && nyHour >= 8 && nyHour < 12) {
     return {
       activeSession: 'OVERLAP_KILLZONE',
       isKillzone: true,
@@ -78,8 +119,8 @@ function classifySession(londonHour: number, nyHour: number, tokyoHour: number):
     };
   }
 
-  // Asian Session (Range Building)
-  if (tokyoHour >= 9 && tokyoHour < 16) {
+  // Asian Session (Range Building — unified 09:00..15:00 Tokyo window)
+  if (tokyoHour >= 9 && tokyoHour < 15) {
     return {
       activeSession: 'ASIA',
       isKillzone: false,
@@ -104,26 +145,32 @@ function classifySession(londonHour: number, nyHour: number, tokyoHour: number):
  * Ported from HimanshuJ16/algo-trading-skills: `multi-timezone-session-scheduling`
  * Strictly DST-safe using IANA timezone keys via Intl.DateTimeFormat (never fixed UTC offsets).
  */
-export function analyzeTradingSession(candles: Candle[]): SessionSnapshot {
+export function analyzeTradingSession(
+  candles: Candle[],
+  options?: { excludeFormingBar?: boolean },
+): SessionSnapshot {
   const lastCandle = candles[candles.length - 1];
   const refTime = lastCandle ? lastCandle.time : Math.floor(Date.now() / 1000);
+  const excludeForming = options?.excludeFormingBar !== false;
+  const closedCandles =
+    excludeForming && candles.length >= 9 ? candles.slice(0, -1) : candles;
 
   const cairo = getHourAndMinute(refTime, 'Africa/Cairo');
   const london = getHourAndMinute(refTime, 'Europe/London');
   const ny = getHourAndMinute(refTime, 'America/New_York');
   const tokyo = getHourAndMinute(refTime, 'Asia/Tokyo');
 
-  const meta = classifySession(london.hour, ny.hour, tokyo.hour);
+  const meta = classifySession(london.hour, ny.hour, ny.weekday, tokyo.hour);
 
-  // Extract Asian session range from candles in Tokyo 09:00..15:00 local time
-  const asianCandles = candles.filter((c) => {
+  // Extract Asian session range strictly from Tokyo 09:00..15:00 closed candles
+  const asianCandles = closedCandles.filter((c) => {
     const t = getHourAndMinute(c.time, 'Asia/Tokyo');
-    return t.hour >= 9 && t.hour < 15;
+    return t.hour >= 9 && t.hour < 15 && t.weekday !== 'Sat' && t.weekday !== 'Sun';
   });
 
   // Use the most recent contiguous cluster of Asian candles (prevents mixing multi-day highs)
   let recentAsian: Candle[] = [];
-  if (asianCandles.length >= 2) {
+  if (asianCandles.length >= 1) {
     recentAsian = [asianCandles[asianCandles.length - 1]];
     for (let i = asianCandles.length - 2; i >= 0; i--) {
       const gap = asianCandles[i + 1].time - asianCandles[i].time;
@@ -135,31 +182,46 @@ export function analyzeTradingSession(candles: Candle[]): SessionSnapshot {
     }
   }
 
+  const barStepSec =
+    closedCandles.length >= 2
+      ? Math.max(
+          60,
+          closedCandles[closedCandles.length - 1].time -
+            closedCandles[closedCandles.length - 2].time,
+        )
+      : 900;
+  const minAsianBars = barStepSec >= 14_400 ? 1 : barStepSec >= 3_600 ? 2 : 3;
+
   let asianHigh: number | null = null;
   let asianLow: number | null = null;
   let asianSweep: AsianSweepState = 'NONE';
 
-  if (recentAsian.length >= 3) {
-    asianHigh = Number(Math.max(...recentAsian.map((c) => c.high)).toFixed(2));
-    asianLow = Number(Math.min(...recentAsian.map((c) => c.low)).toFixed(2));
-
+  if (recentAsian.length >= minAsianBars) {
     const lastAsianTime = recentAsian[recentAsian.length - 1].time;
-    const postAsian = candles.filter((c) => c.time > lastAsianTime).slice(-14);
+    // Ignore stale Friday Asian range after >24h elapsed
+    if (refTime - lastAsianTime <= 24 * 3600) {
+      asianHigh = Number(Math.max(...recentAsian.map((c) => c.high)).toFixed(2));
+      asianLow = Number(Math.min(...recentAsian.map((c) => c.low)).toFixed(2));
 
-    if (postAsian.length > 0) {
-      const sweptLow = postAsian.some(
-        (c) => c.low < asianLow! && c.close > asianLow!,
-      );
-      const sweptHigh = postAsian.some(
-        (c) => c.high > asianHigh! && c.close < asianHigh!,
-      );
-      if (sweptLow && !sweptHigh) asianSweep = 'SWEPT_LOW_BULLISH';
-      else if (sweptHigh && !sweptLow) asianSweep = 'SWEPT_HIGH_BEARISH';
-      else if (sweptLow && sweptHigh) {
-        const last = postAsian[postAsian.length - 1];
-        const mid = (asianHigh + asianLow) / 2;
-        asianSweep =
-          last.close >= mid ? 'SWEPT_LOW_BULLISH' : 'SWEPT_HIGH_BEARISH';
+      const postAsian = closedCandles
+        .filter((c) => c.time > lastAsianTime)
+        .slice(-14);
+
+      if (postAsian.length > 0) {
+        const sweptLow = postAsian.some(
+          (c) => c.low < asianLow! && c.close > asianLow!,
+        );
+        const sweptHigh = postAsian.some(
+          (c) => c.high > asianHigh! && c.close < asianHigh!,
+        );
+        if (sweptLow && !sweptHigh) asianSweep = 'SWEPT_LOW_BULLISH';
+        else if (sweptHigh && !sweptLow) asianSweep = 'SWEPT_HIGH_BEARISH';
+        else if (sweptLow && sweptHigh) {
+          const last = postAsian[postAsian.length - 1];
+          const mid = (asianHigh + asianLow) / 2;
+          asianSweep =
+            last.close >= mid ? 'SWEPT_LOW_BULLISH' : 'SWEPT_HIGH_BEARISH';
+        }
       }
     }
   }

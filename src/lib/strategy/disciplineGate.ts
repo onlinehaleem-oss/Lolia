@@ -42,15 +42,22 @@ export function evaluateDisciplineGate(params: {
     macroAlignment,
   } = params;
 
+  const isBuy = setup ? setup.side === 'BUY' : true;
+  const asianSweepAligned = Boolean(
+    setup &&
+      ((isBuy && session.asianSweep === 'SWEPT_LOW_BULLISH') ||
+        (!isBuy && session.asianSweep === 'SWEPT_HIGH_BEARISH')),
+  );
+
   const volSafe = regime.volatilityState !== 'CRITICAL_SHOCK';
   const smcStrong =
     confluence >= 75 ||
-    (symbol === 'XAUUSD' && session.asianSweep !== 'NONE' && confluence >= 50);
+    (symbol === 'XAUUSD' && asianSweepAligned && confluence >= 50);
   const rrValid = Boolean(setup && setup.riskReward >= 1.5);
 
   const regimeFit =
     !setup ||
-    regime.regime === 'RANGING' && (hasDoublePattern || session.asianSweep !== 'NONE') ||
+    (regime.regime === 'RANGING' && (hasDoublePattern || asianSweepAligned)) ||
     (regime.regime === 'TRENDING_BULL' && setup.side === 'BUY') ||
     (regime.regime === 'TRENDING_BEAR' && setup.side === 'SELL') ||
     (hasDoublePattern && confluence >= 75);
@@ -58,7 +65,7 @@ export function evaluateDisciplineGate(params: {
   const sessionOk =
     symbol === 'BTCUSDT'
       ? true
-      : session.isKillzone || session.asianSweep !== 'NONE';
+      : session.isKillzone || asianSweepAligned;
 
   const htfAligned =
     !htfBias ||
@@ -67,7 +74,9 @@ export function evaluateDisciplineGate(params: {
     (htfBias.bias === 'BULLISH' && setup.side === 'BUY') ||
     (htfBias.bias === 'BEARISH' && setup.side === 'SELL');
 
-  const checks: GateCheck[] = [
+  const htfTfLabel = htfBias?.timeframe.toUpperCase() ?? 'H1';
+
+  const coreChecks: GateCheck[] = [
     {
       id: 'VOLATILITY_SAFE',
       labelAr: 'أمان التقلبات (Volatility)',
@@ -133,21 +142,23 @@ export function evaluateDisciplineGate(params: {
     },
     {
       id: 'HTF_ALIGNMENT',
-      labelAr: 'توافق الفريم الأكبر (H1)',
-      labelEn: 'HTF Bias Alignment',
+      labelAr: `توافق الفريم الأكبر (${htfTfLabel})`,
+      labelEn: `HTF Bias Alignment (${htfTfLabel})`,
       passed: htfAligned,
       detailAr: !htfBias
         ? 'تم التحقق على الفريم الحالي'
         : htfAligned
-          ? `متوافق مع اتجاه ${htfBias.timeframe.toUpperCase()} (${htfBias.bias})`
-          : `يعاكس اتجاه ${htfBias.timeframe.toUpperCase()} (${htfBias.bias})`,
+          ? `متوافق مع اتجاه ${htfTfLabel} (${htfBias.bias})`
+          : `يعاكس اتجاه ${htfTfLabel} (${htfBias.bias})`,
       detailEn: !htfBias
         ? 'Using active timeframe context'
         : htfAligned
-          ? `Aligned with ${htfBias.timeframe.toUpperCase()} (${htfBias.bias})`
-          : `Counter to ${htfBias.timeframe.toUpperCase()} (${htfBias.bias})`,
+          ? `Aligned with ${htfTfLabel} (${htfBias.bias})`
+          : `Counter to ${htfTfLabel} (${htfBias.bias})`,
     },
   ];
+
+  const checks: GateCheck[] = [...coreChecks];
 
   if (dailyLossLocked) {
     checks.unshift({
@@ -186,19 +197,22 @@ export function evaluateDisciplineGate(params: {
   }
 
   const score = checks.filter((c) => c.passed).length;
+  const maxScore = checks.length;
+  // Evaluate the 4-of-6 threshold strictly on core checks so neutral MACRO_FLOW never grants a free +1 credit
+  const corePassedCount = coreChecks.filter((c) => c.passed).length;
   const criticalFail = checks.find((c) => c.critical && !c.passed);
-  const approved = !criticalFail && score >= Math.min(4, checks.length);
+  const approved = !criticalFail && corePassedCount >= 4;
 
   return {
     approved,
     score,
-    maxScore: checks.length,
+    maxScore,
     checks,
     blockedReasonAr: approved
       ? null
-      : criticalFail?.detailAr ?? `عدد الشروط المكتملة ${score}/6 (يلزم 4+)`,
+      : criticalFail?.detailAr ?? `عدد الشروط المكتملة ${corePassedCount}/6 الأساسية (${score}/${maxScore} إجمالي — يلزم 4+ أساسية)`,
     blockedReasonEn: approved
       ? null
-      : criticalFail?.detailEn ?? `Passed ${score}/6 checks (need 4+)`,
+      : criticalFail?.detailEn ?? `Passed ${corePassedCount}/6 core checks (${score}/${maxScore} total — need 4+ core)`,
   };
 }

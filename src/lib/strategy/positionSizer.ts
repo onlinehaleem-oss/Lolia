@@ -4,7 +4,7 @@ import type { PositionSizePlan, VolatilityState } from './types';
 /**
  * Ported from tradermonty/claude-trading-skills (`position-sizer`) &
  * HimanshuJ16/algo-trading-skills (`dynamic-position-sizing-based-on-realized-volatility`).
- * Scales risk down automatically during high volatility / shock regimes.
+ * Strictly floors Gold lot size to 0.01 step so actual risk NEVER exceeds the cap.
  */
 export function calculatePositionSize(params: {
   symbol: SymbolId;
@@ -16,8 +16,14 @@ export function calculatePositionSize(params: {
   tp2: number;
   volatilityState?: VolatilityState;
 }): PositionSizePlan {
-  const safeEquity = Math.max(Number(params.accountEquity) || 0, 0);
-  const safeRiskPct = Math.max(Math.min(Number(params.riskPercent) || 0, 10), 0.1);
+  const safeEquity =
+    Number.isFinite(params.accountEquity) && params.accountEquity > 0
+      ? params.accountEquity
+      : 0;
+  const safeRiskPct = Math.max(
+    Math.min(Number.isFinite(params.riskPercent) ? params.riskPercent : 0, 10),
+    0.1,
+  );
   const volState = params.volatilityState ?? 'NORMAL';
 
   const volatilityMultiplier =
@@ -28,37 +34,73 @@ export function calculatePositionSize(params: {
         : 1.0;
 
   const effectiveRiskPercent = Number(
-    (safeRiskPct * volatilityMultiplier).toFixed(2),
+    (Math.floor(safeRiskPct * volatilityMultiplier * 100) / 100).toFixed(2),
   );
-  const dollarRisk = Number(((safeEquity * effectiveRiskPercent) / 100).toFixed(2));
-  const stopDistance = Math.max(Math.abs(params.entry - params.stopLoss), 0.0001);
-  const rawUnits = dollarRisk / stopDistance;
+  const budgetRiskUsd = (safeEquity * effectiveRiskPercent) / 100;
 
-  const units =
-    params.symbol === 'XAUUSD'
-      ? Number(rawUnits.toFixed(2))
-      : Number(rawUnits.toFixed(4));
+  const validLevels =
+    Number.isFinite(params.entry) &&
+    Number.isFinite(params.stopLoss) &&
+    params.entry > 0 &&
+    params.stopLoss > 0;
+  const stopDistance = validLevels ? Math.abs(params.entry - params.stopLoss) : 0;
 
-  // 1 standard Gold (XAUUSD) lot = 100 troy oz
+  if (!validLevels || stopDistance < params.entry * 0.0001 || safeEquity <= 0) {
+    return {
+      accountEquity: safeEquity,
+      riskPercent: safeRiskPct,
+      volatilityMultiplier,
+      effectiveRiskPercent,
+      dollarRisk: 0,
+      stopDistance: Number(stopDistance.toFixed(2)),
+      units: 0,
+      unitLabel: params.symbol === 'XAUUSD' ? 'oz' : 'BTC',
+      goldLots: params.symbol === 'XAUUSD' ? 0 : null,
+      tp1ProfitUsd: 0,
+      tp2ProfitUsd: 0,
+    };
+  }
+
+  const rawUnits = budgetRiskUsd / stopDistance;
+  const isBuy = params.entry > params.stopLoss;
+  const signedTp1 = Number.isFinite(params.tp1)
+    ? isBuy
+      ? params.tp1 - params.entry
+      : params.entry - params.tp1
+    : 0;
+  const signedTp2 = Number.isFinite(params.tp2)
+    ? isBuy
+      ? params.tp2 - params.entry
+      : params.entry - params.tp2
+    : 0;
+
+  // Floor Gold lots strictly to 0.01 lot (= 1 troy oz) so risk never exceeds budget
   const goldLots =
     params.symbol === 'XAUUSD'
-      ? Number(Math.max(0, rawUnits / 100).toFixed(2))
+      ? Math.max(0, Math.floor(rawUnits) / 100)
       : null;
 
-  const tp1Dist = Math.abs(params.tp1 - params.entry);
-  const tp2Dist = Math.abs(params.tp2 - params.entry);
+  const quantizedUnits =
+    params.symbol === 'XAUUSD'
+      ? (goldLots ?? 0) * 100
+      : Math.floor(rawUnits * 10_000) / 10_000;
+
+  const actualDollarRisk = Number((quantizedUnits * stopDistance).toFixed(2));
 
   return {
     accountEquity: safeEquity,
     riskPercent: safeRiskPct,
     volatilityMultiplier,
     effectiveRiskPercent,
-    dollarRisk,
+    dollarRisk: actualDollarRisk,
     stopDistance: Number(stopDistance.toFixed(2)),
-    units,
+    units:
+      params.symbol === 'XAUUSD'
+        ? Number(quantizedUnits.toFixed(2))
+        : Number(quantizedUnits.toFixed(4)),
     unitLabel: params.symbol === 'XAUUSD' ? 'oz' : 'BTC',
     goldLots,
-    tp1ProfitUsd: Number((rawUnits * tp1Dist).toFixed(2)),
-    tp2ProfitUsd: Number((rawUnits * tp2Dist).toFixed(2)),
+    tp1ProfitUsd: Number((quantizedUnits * Math.max(0, signedTp1)).toFixed(2)),
+    tp2ProfitUsd: Number((quantizedUnits * Math.max(0, signedTp2)).toFixed(2)),
   };
 }

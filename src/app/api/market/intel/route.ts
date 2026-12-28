@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
 import { getMacroIntel } from '@/lib/market/macroIntel';
 
 const querySchema = z.object({
@@ -8,6 +9,9 @@ const querySchema = z.object({
 });
 
 export async function GET(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const { searchParams } = new URL(request.url);
   const parsed = querySchema.safeParse({
     symbol: searchParams.get('symbol') ?? undefined,

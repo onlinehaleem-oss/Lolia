@@ -8,8 +8,8 @@ function round2(v: number): number {
 
 /**
  * Ported from tradermonty/claude-trading-skills: `exit-manager`
- * Evaluates Stop Loss, Take Profit 1/2, Breakeven shift, ATR trailing stop,
- * opposing CHoCH invalidation, volatility shock warning, and stale timeout.
+ * Walks post-entry bars chronologically to maintain persistent TP1/BE/trailing state,
+ * guards against pre-entry CHoCH false invalidation, and handles volatility shocks.
  */
 export function evaluateExitManager(params: {
   candles: Candle[];
@@ -21,42 +21,100 @@ export function evaluateExitManager(params: {
   const { candles, activePosition, atr, lastChoch, regime } = params;
   const lastPrice = candles[candles.length - 1]?.close ?? activePosition.entryPrice;
   const isBuy = activePosition.side === 'BUY';
+  const entry = activePosition.entryPrice > 0 ? activePosition.entryPrice : lastPrice || 1;
+  const safeAtr = Math.max(atr, lastPrice * 0.001);
+
+  const openedSec = Math.floor(activePosition.openedAt / 1000);
+  const postEntryBars = candles.filter((c) => c.time >= openedSec);
+  const barsHeld = postEntryBars.length;
+
+  let tp1Hit = false;
+  let tp2Hit = false;
+  let slHit = false;
+  let activeStop = activePosition.stopLoss;
+  let peakTrail: number | null = null;
+
+  for (const bar of postEntryBars) {
+    if (isBuy) {
+      if (bar.low <= activeStop) {
+        slHit = true;
+        break;
+      }
+      if (bar.high >= activePosition.tp2) {
+        tp2Hit = true;
+        tp1Hit = true;
+        break;
+      }
+      if (!tp1Hit && bar.high >= activePosition.tp1) {
+        tp1Hit = true;
+        activeStop = Math.max(activeStop, activePosition.entryPrice);
+      }
+      if (tp1Hit) {
+        const candidateTrail = round2(
+          Math.max(activePosition.entryPrice, bar.high - safeAtr * 1.5),
+        );
+        peakTrail = peakTrail === null ? candidateTrail : Math.max(peakTrail, candidateTrail);
+        activeStop = Math.max(activeStop, peakTrail);
+      }
+    } else {
+      if (bar.high >= activeStop) {
+        slHit = true;
+        break;
+      }
+      if (bar.low <= activePosition.tp2) {
+        tp2Hit = true;
+        tp1Hit = true;
+        break;
+      }
+      if (!tp1Hit && bar.low <= activePosition.tp1) {
+        tp1Hit = true;
+        activeStop = Math.min(activeStop, activePosition.entryPrice);
+      }
+      if (tp1Hit) {
+        const candidateTrail = round2(
+          Math.min(activePosition.entryPrice, bar.low + safeAtr * 1.5),
+        );
+        peakTrail = peakTrail === null ? candidateTrail : Math.min(peakTrail, candidateTrail);
+        activeStop = Math.min(activeStop, peakTrail);
+      }
+    }
+  }
+
+  // Also check live lastPrice against initial levels when no post-entry bar is available yet
+  if (postEntryBars.length === 0) {
+    tp1Hit = isBuy
+      ? lastPrice >= activePosition.tp1
+      : lastPrice <= activePosition.tp1;
+    tp2Hit = isBuy
+      ? lastPrice >= activePosition.tp2
+      : lastPrice <= activePosition.tp2;
+    slHit = isBuy
+      ? lastPrice <= activePosition.stopLoss
+      : lastPrice >= activePosition.stopLoss;
+    if (tp1Hit) {
+      peakTrail = round2(
+        isBuy
+          ? Math.max(activePosition.entryPrice, lastPrice - safeAtr * 1.5)
+          : Math.min(activePosition.entryPrice, lastPrice + safeAtr * 1.5),
+      );
+    }
+  }
 
   const pnlPct = isBuy
-    ? ((lastPrice - activePosition.entryPrice) / activePosition.entryPrice) * 100
-    : ((activePosition.entryPrice - lastPrice) / activePosition.entryPrice) * 100;
+    ? ((lastPrice - entry) / entry) * 100
+    : ((entry - lastPrice) / entry) * 100;
 
-  const tp1Hit = isBuy
-    ? lastPrice >= activePosition.tp1
-    : lastPrice <= activePosition.tp1;
-  const tp2Hit = isBuy
-    ? lastPrice >= activePosition.tp2
-    : lastPrice <= activePosition.tp2;
-  const slHit = isBuy
-    ? lastPrice <= activePosition.stopLoss
-    : lastPrice >= activePosition.stopLoss;
-
+  // Require opposing CHoCH break bar to have occurred strictly AFTER position entry
+  const chochBarTime = lastChoch ? candles[lastChoch.breakIndex]?.time ?? 0 : 0;
   const opposingChoch = Boolean(
     lastChoch &&
+      chochBarTime >= openedSec &&
       lastChoch.direction === (isBuy ? 'BEARISH' : 'BULLISH') &&
       lastChoch.breakIndex >= candles.length - 5,
   );
 
-  const openedSec = Math.floor(activePosition.openedAt / 1000);
-  const barsHeld = candles.filter((c) => c.time >= openedSec).length;
   const staleWarning = barsHeld >= 24 && Math.abs(pnlPct) < 0.15;
-
-  const safeAtr = Math.max(atr, lastPrice * 0.001);
-  const rawTrail = isBuy
-    ? lastPrice - safeAtr * 1.5
-    : lastPrice + safeAtr * 1.5;
-  const trailingStopPrice = tp1Hit
-    ? round2(
-        isBuy
-          ? Math.max(activePosition.entryPrice, rawTrail)
-          : Math.min(activePosition.entryPrice, rawTrail),
-      )
-    : null;
+  const trailingStopPrice = tp1Hit ? peakTrail : null;
 
   if (tp2Hit || (tp1Hit && opposingChoch)) {
     return {
@@ -73,29 +131,51 @@ export function evaluateExitManager(params: {
     };
   }
 
-  if (slHit || opposingChoch) {
+  if (slHit) {
+    if (tp1Hit) {
+      return {
+        action: 'EXIT_PROFIT',
+        trailingStopPrice,
+        barsHeld,
+        staleWarning: false,
+        reasonAr: `تم لمس وقف الحماية/Trailing Stop عند ${round2(activeStop)} بعد تحقيق TP1 — أُغلقت الصفقة بأمان.`,
+        reasonEn: `Trailing/breakeven stop (${round2(activeStop)}) hit after TP1 — secure remaining exit.`,
+      };
+    }
     return {
       action: 'EXIT_INVALIDATED',
       trailingStopPrice: null,
       barsHeld,
       staleWarning: false,
-      reasonAr: slHit
-        ? `تم كسر وقف الخسارة (${activePosition.stopLoss}) — اخرج فوراً بدون تردد.`
-        : 'ظهر CHoCH معاكس يلغي فكرة الصفقة — الخروج يقلل المخاطرة.',
-      reasonEn: slHit
-        ? `Stop loss (${activePosition.stopLoss}) breached — exit immediately.`
-        : 'Opposing CHoCH invalidates the thesis — exit to cut risk.',
+      reasonAr: `تم كسر وقف الخسارة (${activePosition.stopLoss}) — اخرج فوراً بدون تردد.`,
+      reasonEn: `Stop loss (${activePosition.stopLoss}) breached — exit immediately.`,
+    };
+  }
+
+  if (opposingChoch) {
+    return {
+      action: 'EXIT_INVALIDATED',
+      trailingStopPrice: null,
+      barsHeld,
+      staleWarning: false,
+      reasonAr: 'ظهر CHoCH معاكس بعد الدخول يلغي فكرة الصفقة — الخروج يقلل المخاطرة.',
+      reasonEn: 'Post-entry opposing CHoCH invalidates the thesis — exit to cut risk.',
     };
   }
 
   if (regime.volatilityState === 'CRITICAL_SHOCK') {
+    const inProfit = pnlPct > 0;
     return {
       action: 'TAKE_PARTIAL',
       trailingStopPrice: trailingStopPrice ?? activePosition.stopLoss,
       barsHeld,
       staleWarning: false,
-      reasonAr: 'صدمة تقلب عالية (Z ≥ 2.0) — احجز جزء من الصفقة وقلّل المخاطرة فوراً.',
-      reasonEn: 'Critical volatility shock (Z >= 2.0) — take partials and tighten stop.',
+      reasonAr: inProfit
+        ? 'صدمة تقلب عالية (Z ≥ 2.0) — احجز جزء من الربح وقلّل المخاطرة فوراً.'
+        : 'صدمة تقلب عالية (Z ≥ 2.0) — خفّف حجم الصفقة أو ضيّق الوقف لحماية رأس المال.',
+      reasonEn: inProfit
+        ? 'Critical volatility shock (Z >= 2.0) — secure partial profits and tighten stop.'
+        : 'Critical volatility shock (Z >= 2.0) — reduce exposure and tighten stop to protect capital.',
     };
   }
 

@@ -1,12 +1,12 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Cloud, Database, Radio, Sparkles, X } from 'lucide-react';
-import type { Lang } from '@/config/brand';
+import { AlertCircle, CheckCircle2, Cloud, Database, Loader2, Radio, Sparkles, X } from 'lucide-react';
+import { BRAND, type Lang } from '@/config/brand';
 
 interface HealthData {
   ok: boolean;
-  services: {
+  services?: {
     btcFeed: string;
     goldFeed: string;
     groqAi?: string;
@@ -31,35 +31,60 @@ export function OnlineStatusDrawer({
 }: OnlineStatusDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdropRef = useRef(false);
   const [health, setHealth] = useState<HealthData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
 
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
 
-    if (open && !dialog.open) {
-      dialog.showModal();
-      void fetch('/api/health')
-        .then((r) => r.json())
-        .then((d: HealthData) => setHealth(d))
-        .catch(() => setHealth(null));
-    } else if (!open && dialog.open) {
+    if (open) {
+      if (!dialog.open) dialog.showModal();
+      const controller = new AbortController();
+      setLoading(true);
+      setLoadError(false);
+      void fetch('/api/health', { signal: controller.signal })
+        .then(async (r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          const d = (await r.json()) as HealthData;
+          if (!d.ok || !d.services) throw new Error('Missing health details');
+          if (!controller.signal.aborted) {
+            setHealth(d);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setHealth(null);
+            setLoadError(true);
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setLoading(false);
+        });
+      return () => {
+        controller.abort();
+      };
+    }
+    if (dialog.open) {
       dialog.close();
     }
   }, [open]);
 
-  const handleBackdropClick = (e: React.MouseEvent<HTMLDialogElement>) => {
-    if (e.target === dialogRef.current) {
-      onClose();
-    }
-  };
+  const services = health?.services;
+  const appHost = BRAND.appUrl.replace(/^https?:\/\//, '');
 
-  const rows = [
+  const rows: Array<{
+    icon: typeof Radio;
+    title: string;
+    state: 'loading' | 'error' | 'live' | 'fallback';
+    note: string;
+  }> = [
     {
       icon: Radio,
       title: isAr ? 'بيانات البيتكوين (BTCUSDT)' : 'Bitcoin Feed (BTCUSDT)',
-      status: health?.services.btcFeed ?? 'binance-vision-live',
-      ok: true,
+      state: loading ? 'loading' : loadError || !services ? 'error' : 'live',
       note: isAr
         ? 'مجاني وفوري 24/7 بدون مفتاح API'
         : 'Free 24/7 real-time REST + WebSocket',
@@ -67,10 +92,9 @@ export function OnlineStatusDrawer({
     {
       icon: Radio,
       title: isAr ? 'بيانات الذهب (XAUUSD)' : 'Gold Feed (XAUUSD)',
-      status: health?.services.goldFeed ?? 'comex-gcf-institutional',
-      ok: true,
+      state: loading ? 'loading' : loadError || !services ? 'error' : 'live',
       note:
-        health?.services.goldFeed === 'twelve-data-spot'
+        services?.goldFeed === 'twelve-data-spot'
           ? isAr
             ? 'مربوط بـ Twelve Data Spot'
             : 'Connected to Twelve Data Spot'
@@ -81,10 +105,15 @@ export function OnlineStatusDrawer({
     {
       icon: Sparkles,
       title: isAr ? 'محلل Groq AI السريع' : 'Groq AI Fast Inference',
-      status: health?.services.groqAi ?? 'checking...',
-      ok: health?.services.groqAi === 'configured',
+      state: loading
+        ? 'loading'
+        : loadError || !services
+          ? 'error'
+          : services.groqAi === 'configured'
+            ? 'live'
+            : 'fallback',
       note:
-        health?.services.groqAi === 'configured'
+        services?.groqAi === 'configured'
           ? isAr
             ? 'مفعل (GPT-OSS 120B / Qwen 3.8 27B / ALLaM)'
             : 'Active (GPT-OSS 120B / Qwen 3.8 27B / ALLaM)'
@@ -95,10 +124,15 @@ export function OnlineStatusDrawer({
     {
       icon: Sparkles,
       title: isAr ? 'بوابة NVIDIA NIM AI' : 'NVIDIA NIM AI Inference',
-      status: health?.services.nvidiaAi ?? 'checking...',
-      ok: health?.services.nvidiaAi === 'configured',
+      state: loading
+        ? 'loading'
+        : loadError || !services
+          ? 'error'
+          : services.nvidiaAi === 'configured'
+            ? 'live'
+            : 'fallback',
       note:
-        health?.services.nvidiaAi === 'configured'
+        services?.nvidiaAi === 'configured'
           ? isAr
             ? 'مفعل (Nemotron 3.5 120B / Lightning 30B / GLM 5.3 / Qwen4)'
             : 'Active (Nemotron 3.5 120B / Lightning 30B / GLM 5.3 / Qwen4)'
@@ -109,10 +143,15 @@ export function OnlineStatusDrawer({
     {
       icon: Sparkles,
       title: isAr ? 'بوابة OpenCode AI' : 'OpenCode Console API',
-      status: health?.services.opencodeAi ?? 'checking...',
-      ok: health?.services.opencodeAi === 'configured',
+      state: loading
+        ? 'loading'
+        : loadError || !services
+          ? 'error'
+          : services.opencodeAi === 'configured'
+            ? 'live'
+            : 'fallback',
       note:
-        health?.services.opencodeAi === 'configured'
+        services?.opencodeAi === 'configured'
           ? isAr
             ? 'المفتاح موجود (الموديلات المجانية مقيدة بتطبيق OpenCode — الرصيد/BYOK يعمل خارجياً)'
             : 'Key configured (free models app-gated; credits/BYOK work externally)'
@@ -123,10 +162,15 @@ export function OnlineStatusDrawer({
     {
       icon: Sparkles,
       title: isAr ? 'تحليل Gemini AI' : 'Gemini AI Analyst',
-      status: health?.services.geminiAi ?? 'checking...',
-      ok: health?.services.geminiAi === 'configured',
+      state: loading
+        ? 'loading'
+        : loadError || !services
+          ? 'error'
+          : services.geminiAi === 'configured'
+            ? 'live'
+            : 'fallback',
       note:
-        health?.services.geminiAi === 'configured'
+        services?.geminiAi === 'configured'
           ? isAr
             ? 'متصل بنموذج gemini-helium'
             : 'Connected to gemini-helium'
@@ -137,10 +181,15 @@ export function OnlineStatusDrawer({
     {
       icon: Database,
       title: isAr ? 'قاعدة بيانات Supabase' : 'Supabase Database',
-      status: health?.services.supabase ?? 'checking...',
-      ok: health?.services.supabase === 'configured',
+      state: loading
+        ? 'loading'
+        : loadError || !services
+          ? 'error'
+          : services.supabase === 'configured'
+            ? 'live'
+            : 'fallback',
       note:
-        health?.services.supabase === 'configured'
+        services?.supabase === 'configured'
           ? isAr
             ? 'مربوط وجاهز لحفظ الصفقات والإشارات'
             : 'Connected for positions & signal logs'
@@ -153,15 +202,22 @@ export function OnlineStatusDrawer({
   return (
     <dialog
       ref={dialogRef}
+      aria-labelledby="status-drawer-title"
       onClose={onClose}
-      onClick={handleBackdropClick}
+      onPointerDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === dialogRef.current;
+      }}
+      onClick={(e) => {
+        if (pointerDownOnBackdropRef.current && e.target === dialogRef.current) onClose();
+        pointerDownOnBackdropRef.current = false;
+      }}
       className="status-dialog m-auto"
     >
       <div className="p-5">
         <div className="flex items-center justify-between border-b border-[#1e1e22] pb-3">
           <div className="flex items-center gap-2">
             <Cloud className="h-5 w-5 text-[#F5B82E]" />
-            <h2 className="text-base font-bold text-white">
+            <h2 id="status-drawer-title" className="text-base font-bold text-white">
               {isAr
                 ? 'حالة النظام والنشر أونلاين (Vercel + Supabase)'
                 : 'Online Status & Vercel / Supabase Readiness'}
@@ -176,6 +232,17 @@ export function OnlineStatusDrawer({
             <X className="h-4 w-4" />
           </button>
         </div>
+
+        {loadError && !loading && (
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+            <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
+            <span>
+              {isAr
+                ? 'تعذر قراءة حالة الخدمات من /api/health — تحقق من الاتصال أو تسجيل الدخول.'
+                : 'Could not read service status from /api/health — check connection or sign in.'}
+            </span>
+          </div>
+        )}
 
         <div className="mt-4 space-y-2.5">
           {rows.map((r) => {
@@ -194,13 +261,29 @@ export function OnlineStatusDrawer({
                 </div>
                 <span
                   className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10px] font-bold ${
-                    r.ok
+                    r.state === 'live'
                       ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
-                      : 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/30'
+                      : r.state === 'loading'
+                        ? 'bg-zinc-500/15 text-zinc-300 ring-1 ring-zinc-500/30'
+                        : r.state === 'error'
+                          ? 'bg-red-500/15 text-red-300 ring-1 ring-red-500/30'
+                          : 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/30'
                   }`}
                 >
-                  <CheckCircle2 className="h-3 w-3" />
-                  {r.ok ? (isAr ? 'مفعل' : 'LIVE') : isAr ? 'احتياطي' : 'READY'}
+                  {r.state === 'loading' ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : r.state === 'error' ? (
+                    <AlertCircle className="h-3 w-3" />
+                  ) : (
+                    <CheckCircle2 className="h-3 w-3" />
+                  )}
+                  {r.state === 'live'
+                    ? isAr ? 'مفعل' : 'LIVE'
+                    : r.state === 'loading'
+                      ? isAr ? 'فحص...' : 'CHECKING'
+                      : r.state === 'error'
+                        ? isAr ? 'غير متصل' : 'ERROR'
+                        : isAr ? 'احتياطي' : 'READY'}
                 </span>
               </div>
             );
@@ -210,38 +293,39 @@ export function OnlineStatusDrawer({
         <div className="mt-4 rounded-xl border border-[#26262b] bg-[#0a0a0c] p-3.5 text-xs text-[#d4d4d8]">
           <div className="font-bold text-[#F5B82E]">
             {isAr
-              ? 'روابط التشغيل السريع — lolia.capsolu.com:'
-              : 'Quick Deployment Links — lolia.capsolu.com:'}
+              ? `روابط التشغيل السريع — ${appHost}:`
+              : `Quick Deployment Links — ${appHost}:`}
           </div>
           <ol className="mt-2 list-decimal space-y-1.5 ps-5 leading-relaxed">
             <li>
               {isAr ? 'مستودع GitHub: ' : 'GitHub Repo: '}
               <a
-                href="https://github.com/onlinehaleem-oss/Lolia"
+                href={BRAND.githubUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="font-mono text-[#F5B82E] underline-offset-2 hover:underline"
               >
-                onlinehaleem-oss/Lolia
+                {BRAND.githubUrl.replace(/^https?:\/\/github\.com\//, '')}
               </a>
             </li>
             <li>
-              {isAr
-                ? 'شغّل supabase/migrations/0001_init.sql في '
-                : 'Run supabase/migrations/0001_init.sql in '}
+              {isAr ? 'شغّل ملفات الترحيل في ' : 'Run migrations in '}
               <a
-                href="https://supabase.com/dashboard/project/noatemyctojbrmeelgie/sql/new"
+                href={`${BRAND.supabaseDashboardUrl}/sql/new`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="font-mono text-[#F5B82E] underline-offset-2 hover:underline"
               >
                 Supabase SQL Editor
               </a>
+              <span className="mt-0.5 block font-mono text-[10px] text-[#a1a1aa]" dir="ltr">
+                0001_init.sql · 0002_strategy_knowledge.sql · 0003_security_and_positions_hardening.sql
+              </span>
             </li>
             <li>
               {isAr ? 'اعمل Import للمشروع وأضف المتغيرات في ' : 'Import & set env vars in '}
               <a
-                href="https://vercel.com/cupsdeeps-5405s-projects"
+                href={BRAND.vercelDashboardUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="font-mono text-[#F5B82E] underline-offset-2 hover:underline"
@@ -251,7 +335,7 @@ export function OnlineStatusDrawer({
             </li>
             <li>
               {isAr ? 'اربط الدومين ' : 'Attach custom domain '}
-              <span className="font-mono text-white">lolia.capsolu.com</span>
+              <span className="font-mono text-white">{appHost}</span>
             </li>
           </ol>
         </div>

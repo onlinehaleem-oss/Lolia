@@ -175,14 +175,17 @@ export function MarketIntelStrip({
               )}
               {goldMacro.paxgSpreadPercent !== null && (
                 <span className="text-[#a1a1aa]">
-                  COMEX {goldMacro.paxgSpreadPercent >= 0 ? '+' : ''}
+                  PAXG/COMEX Δ {goldMacro.paxgSpreadPercent >= 0 ? '+' : ''}
                   {goldMacro.paxgSpreadPercent}%
                 </span>
               )}
             </div>
           )}
 
-          {btcDeriv && (
+          {btcDeriv &&
+            (btcDeriv.fundingRatePercent !== null ||
+              btcDeriv.openInterestBtc !== null ||
+              btcDeriv.takerBuySellRatio !== null) && (
             <div
               className="inline-flex items-center gap-2 rounded-lg border border-[#26262d] bg-[#0e0e12] px-2 py-0.5 font-mono text-[10px] tabular-nums"
               dir="ltr"

@@ -1,37 +1,39 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
 import { BUILTIN_STRATEGIES } from '@/lib/knowledge/builtinStrategies';
 import type { StrategyModule } from '@/lib/knowledge/types';
-import { isSupabaseConfigured } from '@/lib/supabase/config';
-import { createServerSupabaseClient } from '@/lib/supabase/server';
 
 const createSchema = z.object({
-  title: z.string().min(2).max(160),
-  titleAr: z.string().max(160).optional(),
+  title: z.string().trim().min(2).max(160),
+  titleAr: z.string().trim().max(160).optional(),
   sourceType: z.enum(['skill', 'book', 'video', 'custom']).default('book'),
-  sourceRef: z.string().max(240).optional(),
+  sourceRef: z.string().trim().max(600).optional(),
   assetScope: z.enum(['XAUUSD', 'BTCUSDT', 'ALL']).default('XAUUSD'),
   regimeScope: z
     .enum(['TRENDING', 'RANGING', 'VOLATILITY_SHOCK', 'ALL'])
     .default('ALL'),
-  rules: z.string().min(10).max(4000),
+  rules: z.string().trim().min(10).max(4000),
   priority: z.number().int().min(1).max(100).default(80),
 });
 
-const patchSchema = z.object({
-  id: z.union([z.string(), z.number()]),
-  enabled: z.boolean().optional(),
-  rules: z.string().min(10).max(4000).optional(),
-  priority: z.number().int().min(1).max(100).optional(),
-});
+const numericIdSchema = z.coerce.number().int().positive();
+
+const patchSchema = z
+  .object({
+    id: numericIdSchema,
+    enabled: z.boolean().optional(),
+    rules: z.string().trim().min(10).max(4000).optional(),
+    priority: z.number().int().min(1).max(100).optional(),
+  })
+  .refine(
+    (v) => v.enabled !== undefined || v.rules !== undefined || v.priority !== undefined,
+    { message: 'At least one field must be updated' },
+  );
 
 function isMissingTableError(error: { code?: string; message?: string } | null): boolean {
   if (!error) return false;
-  return (
-    error.code === '42P01' ||
-    error.code === 'PGRST205' ||
-    (error.message?.includes('strategy_knowledge') ?? false)
-  );
+  return error.code === '42P01' || error.code === 'PGRST205';
 }
 
 function mapRow(row: {
@@ -64,35 +66,13 @@ function mapRow(row: {
 }
 
 export async function GET() {
-  if (!isSupabaseConfigured()) {
-    return NextResponse.json({
-      dbReady: false,
-      mode: 'local',
-      builtin: BUILTIN_STRATEGIES,
-      custom: [],
-    });
-  }
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
 
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
-    return NextResponse.json({
-      dbReady: false,
-      mode: 'local',
-      builtin: BUILTIN_STRATEGIES,
-      custom: [],
-    });
-  }
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  const { data, error } = await supabase
+  const { data, error } = await auth.supabase
     .from('strategy_knowledge')
     .select('*')
+    .eq('user_id', auth.user.id)
     .order('priority', { ascending: false })
     .order('created_at', { ascending: false });
 
@@ -105,18 +85,24 @@ export async function GET() {
         custom: [],
       });
     }
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to load strategies' }, { status: 500 });
   }
 
-  return NextResponse.json({
-    dbReady: true,
-    mode: 'supabase',
-    builtin: BUILTIN_STRATEGIES,
-    custom: (data ?? []).map(mapRow),
-  });
+  return NextResponse.json(
+    {
+      dbReady: true,
+      mode: 'supabase',
+      builtin: BUILTIN_STRATEGIES,
+      custom: (data ?? []).map(mapRow),
+    },
+    { headers: { 'Cache-Control': 'no-store' } },
+  );
 }
 
 export async function POST(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const json = await request.json().catch(() => null);
   const parsed = createSchema.safeParse(json);
   if (!parsed.success) {
@@ -126,24 +112,12 @@ export async function POST(request: Request) {
     );
   }
 
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
-    return NextResponse.json({ dbReady: false, mode: 'local' });
-  }
-
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
-
-  const { data, error } = await supabase
+  const { data, error } = await auth.supabase
     .from('strategy_knowledge')
     .insert({
-      user_id: user.id,
+      user_id: auth.user.id,
       title: parsed.data.title,
-      title_ar: parsed.data.titleAr ?? parsed.data.title,
+      title_ar: parsed.data.titleAr || parsed.data.title,
       source_type: parsed.data.sourceType,
       source_ref: parsed.data.sourceRef ?? null,
       asset_scope: parsed.data.assetScope,
@@ -159,7 +133,7 @@ export async function POST(request: Request) {
     if (isMissingTableError(error)) {
       return NextResponse.json({ dbReady: false, mode: 'local' });
     }
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to save strategy' }, { status: 500 });
   }
 
   return NextResponse.json({
@@ -170,15 +144,16 @@ export async function POST(request: Request) {
 }
 
 export async function PATCH(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const json = await request.json().catch(() => null);
   const parsed = patchSchema.safeParse(json);
   if (!parsed.success) {
-    return NextResponse.json({ error: 'Invalid update payload' }, { status: 400 });
-  }
-
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
-    return NextResponse.json({ dbReady: false, mode: 'local' });
+    return NextResponse.json(
+      { error: 'Invalid update payload', details: parsed.error.flatten() },
+      { status: 400 },
+    );
   }
 
   const updates: Record<string, unknown> = {
@@ -188,18 +163,23 @@ export async function PATCH(request: Request) {
   if (parsed.data.rules !== undefined) updates.rules = parsed.data.rules;
   if (parsed.data.priority !== undefined) updates.priority = parsed.data.priority;
 
-  const { data, error } = await supabase
+  const { data, error } = await auth.supabase
     .from('strategy_knowledge')
     .update(updates)
     .eq('id', parsed.data.id)
+    .eq('user_id', auth.user.id)
     .select('*')
-    .single();
+    .maybeSingle();
 
   if (error) {
     if (isMissingTableError(error)) {
       return NextResponse.json({ dbReady: false, mode: 'local' });
     }
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to update strategy' }, { status: 500 });
+  }
+
+  if (!data) {
+    return NextResponse.json({ error: 'Strategy not found' }, { status: 404 });
   }
 
   return NextResponse.json({
@@ -210,27 +190,31 @@ export async function PATCH(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const { searchParams } = new URL(request.url);
-  const id = searchParams.get('id');
-  if (!id) {
-    return NextResponse.json({ error: 'Missing id' }, { status: 400 });
+  const idParsed = numericIdSchema.safeParse(searchParams.get('id'));
+  if (!idParsed.success) {
+    return NextResponse.json({ error: 'Invalid numeric id' }, { status: 400 });
   }
 
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
-    return NextResponse.json({ dbReady: false, mode: 'local' });
-  }
-
-  const { error } = await supabase
+  const { data, error } = await auth.supabase
     .from('strategy_knowledge')
     .delete()
-    .eq('id', id);
+    .eq('id', idParsed.data)
+    .eq('user_id', auth.user.id)
+    .select('id');
 
   if (error) {
     if (isMissingTableError(error)) {
       return NextResponse.json({ dbReady: false, mode: 'local' });
     }
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: 'Failed to delete strategy' }, { status: 500 });
+  }
+
+  if (!data || data.length === 0) {
+    return NextResponse.json({ error: 'Strategy not found' }, { status: 404 });
   }
 
   return NextResponse.json({ ok: true, dbReady: true });

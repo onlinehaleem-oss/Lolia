@@ -129,35 +129,56 @@ p {
 }
 
 /* Native dialog styling with smooth entry */
-dialog.status-dialog {
-  background: #0d0d10;
-  color: #f4f4f5;
-  border: 1px solid #282932;
-  border-radius: 1rem;
-  max-width: 36rem;
-  width: calc(100dvw - 1rem);
-  max-height: 92dvh;
-  margin: auto;
-  padding: 0;
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.06),
-    0 25px 60px -15px rgba(0, 0, 0, 0.88),
-    0 0 0 1px rgba(245, 184, 46, 0.12);
-  transition: opacity 180ms ease, transform 180ms ease, display 180ms allow-discrete, overlay 180ms allow-discrete;
-  opacity: 0;
-  transform: translateY(6px) scale(0.985);
-}
-
-dialog.status-dialog[open] {
-  opacity: 1;
-  transform: translateY(0) scale(1);
-}
-
-@starting-style {
-  dialog.status-dialog[open] {
+@layer components {
+  dialog.status-dialog {
+    background: #0d0d10;
+    color: #f4f4f5;
+    border: 1px solid #282932;
+    border-radius: 1rem;
+    max-width: 36rem;
+    width: calc(100dvw - 1rem);
+    max-height: 92dvh;
+    margin: auto;
+    padding: 0;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.06),
+      0 25px 60px -15px rgba(0, 0, 0, 0.88),
+      0 0 0 1px rgba(245, 184, 46, 0.12);
+    transition: opacity 180ms ease, transform 180ms ease, display 180ms allow-discrete, overlay 180ms allow-discrete;
     opacity: 0;
-    transform: translateY(8px) scale(0.98);
+    transform: translateY(6px) scale(0.985);
   }
+
+  dialog.status-dialog[open] {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+
+  @starting-style {
+    dialog.status-dialog[open] {
+      opacity: 0;
+      transform: translateY(8px) scale(0.98);
+    }
+  }
+
+  dialog.status-dialog.dialog-wide {
+    max-width: 68rem;
+  }
+
+  @media (min-width: 640px) {
+    dialog.status-dialog {
+      width: calc(100dvw - 2rem);
+    }
+  }
+
+  dialog.status-dialog::backdrop {
+    background: rgba(0, 0, 0, 0.8);
+    backdrop-filter: blur(6px);
+  }
+}
+
+body:has(dialog[open]) {
+  overflow: hidden;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -169,21 +190,6 @@ dialog.status-dialog[open] {
     animation: none !important;
     transition: none !important;
   }
-}
-
-dialog.status-dialog.dialog-wide {
-  max-width: 68rem;
-}
-
-@media (min-width: 640px) {
-  dialog.status-dialog {
-    width: calc(100dvw - 2rem);
-  }
-}
-
-dialog.status-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.8);
-  backdrop-filter: blur(6px);
 }
 
 /* Container-responsive table with stacked mobile cards */

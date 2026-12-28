@@ -85,32 +85,41 @@ export function HeaderBar({
 }: HeaderBarProps) {
   const isAr = lang === 'ar';
   const prevPricesRef = useRef<Partial<Record<SymbolId, number>>>({});
+  const flashTimersRef = useRef<Partial<Record<SymbolId, number>>>({});
   const [flashDir, setFlashDir] = useState<Partial<Record<SymbolId, 'up' | 'down'>>>({});
 
   useEffect(() => {
-    const updates: Partial<Record<SymbolId, 'up' | 'down'>> = {};
     for (const id of ['XAUUSD', 'BTCUSDT'] as SymbolId[]) {
       const price = tickers[id]?.price;
       const prev = prevPricesRef.current[id];
       if (price && prev && price !== prev) {
-        updates[id] = price > prev ? 'up' : 'down';
+        const dir: 'up' | 'down' = price > prev ? 'up' : 'down';
+        setFlashDir((cur) => ({ ...cur, [id]: dir }));
+        const prevTimer = flashTimersRef.current[id];
+        if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+        flashTimersRef.current[id] = window.setTimeout(() => {
+          setFlashDir((cur) => {
+            if (!cur[id]) return cur;
+            const next = { ...cur };
+            delete next[id];
+            return next;
+          });
+          delete flashTimersRef.current[id];
+        }, 400);
       }
       if (price) prevPricesRef.current[id] = price;
     }
-    if (Object.keys(updates).length > 0) {
-      setFlashDir((cur) => ({ ...cur, ...updates }));
-      const timer = window.setTimeout(() => {
-        setFlashDir((cur) => {
-          const next = { ...cur };
-          for (const k of Object.keys(updates) as SymbolId[]) {
-            delete next[k];
-          }
-          return next;
-        });
-      }, 400);
-      return () => window.clearTimeout(timer);
-    }
   }, [tickers]);
+
+  useEffect(() => {
+    const timers = flashTimersRef.current;
+    return () => {
+      for (const id of Object.keys(timers) as SymbolId[]) {
+        const t = timers[id];
+        if (t !== undefined) window.clearTimeout(t);
+      }
+    };
+  }, []);
 
   return (
     <header className="sticky top-0 z-30 border-b border-[#1c1c21] bg-[#060606]/95 backdrop-blur-md">
@@ -147,15 +156,16 @@ export function HeaderBar({
               <button
                 type="button"
                 onClick={onToggleZenMode}
-                className={`flex h-8 w-8 items-center justify-center rounded-lg border text-xs transition cursor-pointer ${
+                className={`flex h-9 w-9 items-center justify-center rounded-lg border text-xs transition cursor-pointer ${
                   zenMode
                     ? 'border-[#F5B82E]/60 bg-[#F5B82E]/15 text-[#F5B82E]'
                     : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
                 }`}
                 title={isAr ? 'وضع التركيز الخالص (Z)' : 'Zen Focus Mode (Z)'}
-                aria-label="Toggle Zen Focus Mode"
+                aria-label={isAr ? 'وضع التركيز الخالص' : 'Toggle Zen Focus Mode'}
+                aria-pressed={zenMode}
               >
-                <Scan className="h-3.5 w-3.5" />
+                <Scan className="h-4 w-4" />
               </button>
             )}
 
@@ -168,7 +178,8 @@ export function HeaderBar({
                       ? 'border-[#F5B82E]/50 bg-[#F5B82E]/15 text-[#F5B82E]'
                       : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa]'
                   }`}
-                  aria-label="Toggle Alerts"
+                  aria-label={isAr ? 'تبديل التنبيهات' : 'Toggle Alerts'}
+                  aria-pressed={alertsEnabled}
                 >
                   {alertsEnabled ? (
                     <Bell className="h-4 w-4" />
@@ -191,7 +202,12 @@ export function HeaderBar({
                       ? isAr ? 'تنبيهات A+/A فقط' : 'Alerts: A+/A Sniper Only'
                       : isAr ? 'كل التنبيهات' : 'Alerts: All Signals'
                   }
-                  aria-label="Toggle Sniper Alerts Filter"
+                  aria-label={
+                    sniperAlertsOnly
+                      ? isAr ? 'تنبيهات A+/A فقط' : 'Sniper A+/A Alerts Only'
+                      : isAr ? 'كل التنبيهات' : 'All Signal Alerts'
+                  }
+                  aria-pressed={sniperAlertsOnly}
                 >
                   {sniperAlertsOnly ? 'A+' : 'ALL'}
                 </button>
@@ -202,7 +218,7 @@ export function HeaderBar({
                   type="button"
                   onClick={onOpenJournal}
                   className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-[#242429] bg-[#0e0e11] text-[#d4d4d8] transition cursor-pointer"
-                  aria-label="Trade Journal"
+                  aria-label={isAr ? 'سجل الصفقات' : 'Trade Journal'}
                 >
                   <BarChart3 className="h-4 w-4" />
                   {dailyLossLocked && (
@@ -338,7 +354,8 @@ export function HeaderBar({
                     : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
                 }`}
                 title={isAr ? 'وضع التركيز الخالص (Z)' : 'Zen Focus Mode (Z)'}
-                aria-label="Toggle Zen Focus Mode"
+                aria-label={isAr ? 'وضع التركيز الخالص' : 'Toggle Zen Focus Mode'}
+                aria-pressed={zenMode}
               >
                 <Scan className="h-3.5 w-3.5" />
               </button>
@@ -362,7 +379,8 @@ export function HeaderBar({
                       ? 'تفعيل تنبيهات الدخول والخروج'
                       : 'Enable Signal Alerts'
                 }
-                aria-label="Toggle Alerts"
+                aria-label={isAr ? 'تبديل التنبيهات' : 'Toggle Alerts'}
+                aria-pressed={alertsEnabled}
               >
                 {alertsEnabled ? (
                   <Bell className="h-3.5 w-3.5" />
@@ -385,7 +403,8 @@ export function HeaderBar({
                     ? isAr ? 'تنبيهات A+/A فقط (اضغط لتفعيل الكل)' : 'Sniper A+/A alerts only'
                     : isAr ? 'كل التنبيهات مفعّلة' : 'All signal alerts active'
                 }
-                aria-label="Toggle Sniper Alerts Filter"
+                aria-label={isAr ? 'تبديل تصفية تنبيهات القناص' : 'Toggle Sniper Alerts Filter'}
+                aria-pressed={sniperAlertsOnly}
               >
                 {sniperAlertsOnly ? 'A+' : 'ALL'}
               </button>

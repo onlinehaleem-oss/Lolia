@@ -17,9 +17,16 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 const appUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://lolia.capsolu.com';
+const metadataBaseUrl = (() => {
+  try {
+    return new URL(appUrl);
+  } catch {
+    return new URL('https://lolia.capsolu.com');
+  }
+})();
 
 export const metadata: Metadata = {
-  metadataBase: new URL(appUrl),
+  metadataBase: metadataBaseUrl,
   title: 'LOLIA — رادار الذهب والبيتكوين بالذكاء الاصطناعي',
   description:
     'منصة تحليل مباشر للذهب (XAUUSD) والبيتكوين (BTCUSDT) بنظام SMC والذكاء الاصطناعي لتحديد قرارات الدخول والخروج والانتظار.',
@@ -36,7 +43,7 @@ export const metadata: Metadata = {
     title: 'LOLIA — رادار الذهب والبيتكوين بالذكاء الاصطناعي',
     description:
       'تحليل مباشر للذهب والبيتكوين بنظام Smart Money Concepts والذكاء الاصطناعي.',
-    url: 'https://lolia.capsolu.com',
+    url: metadataBaseUrl.toString(),
     siteName: 'LOLIA',
     locale: 'ar_EG',
     type: 'website',

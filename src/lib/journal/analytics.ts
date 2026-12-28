@@ -38,6 +38,14 @@ export function computeTradeRMultiple(params: {
   stopLoss: number;
   exitPrice: number;
 }): { rMultiple: number; pnlPercent: number } {
+  if (
+    !Number.isFinite(params.entryPrice) ||
+    !Number.isFinite(params.stopLoss) ||
+    !Number.isFinite(params.exitPrice) ||
+    params.entryPrice <= 0
+  ) {
+    return { rMultiple: 0, pnlPercent: 0 };
+  }
   const isBuy = params.side === 'BUY';
   const rawMove = isBuy
     ? params.exitPrice - params.entryPrice
@@ -47,9 +55,7 @@ export function computeTradeRMultiple(params: {
     params.entryPrice * 0.0005,
   );
   const rMultiple = Number((rawMove / risk).toFixed(2));
-  const pnlPercent = Number(
-    ((rawMove / Math.max(params.entryPrice, 1)) * 100).toFixed(2),
-  );
+  const pnlPercent = Number(((rawMove / params.entryPrice) * 100).toFixed(2));
   return { rMultiple, pnlPercent };
 }
 
@@ -110,9 +116,7 @@ export function computeJournalStats(
   const winRate = Number(((wins / totalTrades) * 100).toFixed(1));
   const avgWinR = wins > 0 ? Number((grossWinR / wins).toFixed(2)) : 0;
   const avgLossR = losses > 0 ? Number((grossLossR / losses).toFixed(2)) : 0;
-  const expectancyR = Number(
-    ((wins / totalTrades) * avgWinR - (losses / totalTrades) * avgLossR).toFixed(2),
-  );
+  const expectancyR = Number((totalR / totalTrades).toFixed(2));
   const profitFactor =
     grossLossR > 0
       ? Number((grossWinR / grossLossR).toFixed(2))

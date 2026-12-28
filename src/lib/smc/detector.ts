@@ -42,17 +42,35 @@ export function detectSwings(
     const cur = candles[i];
     let isHigh = true;
     let isLow = true;
+    let hasLowerLeft = false;
+    let hasLowerRight = false;
+    let hasHigherLeft = false;
+    let hasHigherRight = false;
 
     for (let j = i - left; j <= i + right; j++) {
       if (j === i) continue;
-      if (candles[j].high >= cur.high) isHigh = false;
-      if (candles[j].low <= cur.low) isLow = false;
+      if (candles[j].high > cur.high) isHigh = false;
+      else if (candles[j].high < cur.high) {
+        if (j < i) hasLowerLeft = true;
+        else hasLowerRight = true;
+      } else if (j > i) {
+        // Only the latest bar of a tweezer/equal-high cluster becomes the pivot
+        isHigh = false;
+      }
+
+      if (candles[j].low < cur.low) isLow = false;
+      else if (candles[j].low > cur.low) {
+        if (j < i) hasHigherLeft = true;
+        else hasHigherRight = true;
+      } else if (j > i) {
+        isLow = false;
+      }
     }
 
-    if (isHigh) {
+    if (isHigh && hasLowerLeft && hasLowerRight) {
       swings.push({ index: i, time: cur.time, price: cur.high, kind: 'HIGH' });
     }
-    if (isLow) {
+    if (isLow && hasHigherLeft && hasHigherRight) {
       swings.push({ index: i, time: cur.time, price: cur.low, kind: 'LOW' });
     }
   }
@@ -114,6 +132,7 @@ function detectStructureBreaks(
 }
 
 function detectDoublePattern(
+  candles: Candle[],
   swings: SwingPoint[],
   atr: number,
   totalBars: number,
@@ -130,6 +149,12 @@ function detectDoublePattern(
     const first = lows[i - 1];
     if (second.index - first.index < 3) continue;
     if (Math.abs(second.price - first.price) <= tolerance) {
+      const level = Math.min(first.price, second.price);
+      // Invalidate if any subsequent candle closed below the double bottom floor
+      const broken = candles
+        .slice(second.index + 1)
+        .some((c) => c.close < level - atr * 0.05);
+      if (broken) continue;
       const between = highs.filter(
         (h) => h.index > first.index && h.index < second.index,
       );
@@ -139,7 +164,7 @@ function detectDoublePattern(
           type: 'DOUBLE_BOTTOM',
           firstIndex: first.index,
           secondIndex: second.index,
-          level: Math.min(first.price, second.price),
+          level,
           neckline,
         };
         break;
@@ -154,6 +179,12 @@ function detectDoublePattern(
     const first = highs[i - 1];
     if (second.index - first.index < 3) continue;
     if (Math.abs(second.price - first.price) <= tolerance) {
+      const level = Math.max(first.price, second.price);
+      // Invalidate if any subsequent candle closed above the double top ceiling
+      const broken = candles
+        .slice(second.index + 1)
+        .some((c) => c.close > level + atr * 0.05);
+      if (broken) continue;
       const between = lows.filter(
         (l) => l.index > first.index && l.index < second.index,
       );
@@ -163,7 +194,7 @@ function detectDoublePattern(
           type: 'DOUBLE_TOP',
           firstIndex: first.index,
           secondIndex: second.index,
-          level: Math.max(first.price, second.price),
+          level,
           neckline,
         };
         break;
@@ -369,12 +400,13 @@ function detectFvgs(candles: Candle[], atr: number): FairValueGap[] {
 
       for (let j = i + 2; j < candles.length; j++) {
         const c = candles[j];
+        // Unconditional mitigation catches gap-through closes as well as touches
+        if (c.close < bottom) {
+          mitigated = true;
+          break;
+        }
         if (c.low <= top && c.high >= bottom) {
-          retestIndex = retestIndex ?? j;
-          if (c.close < bottom) {
-            mitigated = true;
-            break;
-          }
+          retestIndex = j;
         }
       }
 
@@ -398,12 +430,12 @@ function detectFvgs(candles: Candle[], atr: number): FairValueGap[] {
 
       for (let j = i + 2; j < candles.length; j++) {
         const c = candles[j];
+        if (c.close > top) {
+          mitigated = true;
+          break;
+        }
         if (c.high >= bottom && c.low <= top) {
-          retestIndex = retestIndex ?? j;
-          if (c.close > top) {
-            mitigated = true;
-            break;
-          }
+          retestIndex = j;
         }
       }
 
@@ -455,19 +487,33 @@ function computePreviousDayLevels(candles: Candle[]): {
   if (candles.length < 24) return { pdh: null, pdl: null };
   const last = candles[candles.length - 1];
   const lastDay = Math.floor(last.time / 86_400);
-  const prevDayBars = candles.filter(
-    (c) => Math.floor(c.time / 86_400) === lastDay - 1,
-  );
-  const pool =
-    prevDayBars.length >= 4
-      ? prevDayBars
-      : candles.length >= 60
-        ? candles.slice(-60, -12)
-        : [];
-  if (pool.length === 0) return { pdh: null, pdl: null };
+
+  // Group prior trading days and pick the most recent day with meaningful coverage
+  // (skips thin 1-hour Sunday open bars on Monday so Friday's session is used for Gold).
+  const byDay = new Map<number, Candle[]>();
+  for (const c of candles) {
+    const day = Math.floor(c.time / 86_400);
+    if (day >= lastDay) continue;
+    const arr = byDay.get(day);
+    if (arr) arr.push(c);
+    else byDay.set(day, [c]);
+  }
+  const priorDays = Array.from(byDay.entries()).sort((a, b) => b[0] - a[0]);
+  const medianStep =
+    candles.length >= 3
+      ? Math.max(60, candles[candles.length - 1].time - candles[candles.length - 2].time)
+      : 900;
+  const minBarsForFullDay = medianStep >= 14_400 ? 2 : medianStep >= 3_600 ? 6 : 24;
+
+  const picked =
+    priorDays.find(([, bars]) => bars.length >= minBarsForFullDay)?.[1] ??
+    priorDays.find(([, bars]) => bars.length >= 4)?.[1] ??
+    (candles.length >= 60 ? candles.slice(-60, -12) : []);
+
+  if (picked.length === 0) return { pdh: null, pdl: null };
   return {
-    pdh: Number(Math.max(...pool.map((c) => c.high)).toFixed(2)),
-    pdl: Number(Math.min(...pool.map((c) => c.low)).toFixed(2)),
+    pdh: Number(Math.max(...picked.map((c) => c.high)).toFixed(2)),
+    pdl: Number(Math.min(...picked.map((c) => c.low)).toFixed(2)),
   };
 }
 
@@ -527,9 +573,11 @@ export function detectLiquiditySweep(
   const wickTol = safeAtr * 0.05;
   const eqTol = safeAtr * 0.25;
   const scanStart = Math.max(5, structCandles.length - 10);
+  const lastDay = Math.floor(structCandles[structCandles.length - 1].time / 86_400);
 
   for (let i = structCandles.length - 1; i >= scanStart; i--) {
     const bar = structCandles[i];
+    const isCurrentDay = Math.floor(bar.time / 86_400) === lastDay;
     const priorLows = swings.filter(
       (s) => s.kind === 'LOW' && s.index < i - 1 && s.index >= i - 45,
     );
@@ -538,19 +586,20 @@ export function detectLiquiditySweep(
     );
 
     const sslLevels: Array<{ price: number; source: LiquiditySweepEvent['source'] }> = [];
-    if (pdl !== null && Number.isFinite(pdl)) {
+    // Only test PDH/PDL on bars belonging to the current trading day (prevents look-ahead)
+    if (isCurrentDay && pdl !== null && Number.isFinite(pdl)) {
       sslLevels.push({ price: pdl, source: 'PDL_PDH' });
     }
     for (let a = 0; a < priorLows.length; a++) {
-      let isEq = false;
+      let eqExtreme: number | null = null;
       for (let b = a + 1; b < priorLows.length; b++) {
         if (Math.abs(priorLows[a].price - priorLows[b].price) <= eqTol) {
-          isEq = true;
+          eqExtreme = Math.min(priorLows[a].price, priorLows[b].price);
           break;
         }
       }
-      if (isEq) {
-        sslLevels.push({ price: priorLows[a].price, source: 'EQ_POOL' });
+      if (eqExtreme !== null) {
+        sslLevels.push({ price: eqExtreme, source: 'EQ_POOL' });
       }
     }
     const recentLow = priorLows[priorLows.length - 1];
@@ -559,19 +608,19 @@ export function detectLiquiditySweep(
     }
 
     const bslLevels: Array<{ price: number; source: LiquiditySweepEvent['source'] }> = [];
-    if (pdh !== null && Number.isFinite(pdh)) {
+    if (isCurrentDay && pdh !== null && Number.isFinite(pdh)) {
       bslLevels.push({ price: pdh, source: 'PDL_PDH' });
     }
     for (let a = 0; a < priorHighs.length; a++) {
-      let isEq = false;
+      let eqExtreme: number | null = null;
       for (let b = a + 1; b < priorHighs.length; b++) {
         if (Math.abs(priorHighs[a].price - priorHighs[b].price) <= eqTol) {
-          isEq = true;
+          eqExtreme = Math.max(priorHighs[a].price, priorHighs[b].price);
           break;
         }
       }
-      if (isEq) {
-        bslLevels.push({ price: priorHighs[a].price, source: 'EQ_POOL' });
+      if (eqExtreme !== null) {
+        bslLevels.push({ price: eqExtreme, source: 'EQ_POOL' });
       }
     }
     const recentHigh = priorHighs[priorHighs.length - 1];
@@ -708,7 +757,12 @@ export function detectSmcStructure(
   const atr = computeAtr(structCandles, 14);
   const swings = detectSwings(structCandles, 2, 2);
   const { breaks, bias } = detectStructureBreaks(structCandles, swings);
-  const doublePattern = detectDoublePattern(swings, atr, structCandles.length);
+  const doublePattern = detectDoublePattern(
+    structCandles,
+    swings,
+    atr,
+    structCandles.length,
+  );
   const trendline = detectTrendline(structCandles, swings, doublePattern);
   const fvgs = detectFvgs(structCandles, atr);
   const orderBlock = detectLatestOrderBlock(structCandles, breaks, atr);

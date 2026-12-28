@@ -174,7 +174,7 @@ export function TradingViewEmbed({
         dir="ltr"
         className={`tradingview-widget-container w-full bg-[#070709] ${
           fullscreen
-            ? 'h-[calc(100dvh-88px)]'
+            ? 'flex-1 min-h-0'
             : 'h-[380px] sm:h-[460px] lg:h-[550px]'
         }`}
       />

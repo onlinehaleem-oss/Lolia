@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { extractText } from 'unpdf';
 import { z } from 'zod';
+import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
 import {
   callOpenAiCompatibleChat,
   extractJsonObject,
@@ -45,6 +46,21 @@ const SYSTEM_PROMPT = [
 ].join('\n');
 
 export async function POST(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
+  const contentLength = Number(request.headers.get('content-length') ?? 0);
+  if (Number.isFinite(contentLength) && contentLength > MAX_FILE_BYTES + 256 * 1024) {
+    return NextResponse.json(
+      {
+        ok: false,
+        errorAr: 'حجم الملف يتجاوز الحد المسموح (4 ميجابايت).',
+        errorEn: 'File size exceeds the 4 MB limit.',
+      },
+      { status: 413 },
+    );
+  }
+
   try {
     const form = await request.formData();
     const file = form.get('file');
@@ -61,7 +77,8 @@ export async function POST(request: Request) {
       );
     }
 
-    const name = file.name || 'document';
+    const rawName = file.name || 'document';
+    const name = rawName.replace(/[\r\n\t\0]/g, '').slice(0, 240) || 'document';
     const lower = name.toLowerCase();
     const isMedia = MEDIA_EXTS.some((ext) => lower.endsWith(ext));
     const allowed =
@@ -136,6 +153,22 @@ export async function POST(request: Request) {
       extracted = String(wJson.text ?? '').replace(/\s+/g, ' ').trim();
     } else if (lower.endsWith('.pdf')) {
       const bytes = new Uint8Array(await file.arrayBuffer());
+      const isPdfMagic =
+        bytes.length >= 4 &&
+        bytes[0] === 0x25 &&
+        bytes[1] === 0x50 &&
+        bytes[2] === 0x44 &&
+        bytes[3] === 0x46;
+      if (!isPdfMagic) {
+        return NextResponse.json(
+          {
+            ok: false,
+            errorAr: 'الملف المرفوع ليس PDF صالحاً.',
+            errorEn: 'Uploaded file is not a valid PDF document.',
+          },
+          { status: 400 },
+        );
+      }
       const res = await extractText(bytes, { mergePages: true });
       pages = res.totalPages ?? 1;
       extracted = String(res.text ?? '').replace(/\s+/g, ' ').trim();
@@ -145,14 +178,23 @@ export async function POST(request: Request) {
 
     const combined = `${extracted}\n${extraNotes}`.trim();
     if (combined.length < 30) {
-      return NextResponse.json({
-        ok: false,
-        needsText: true,
-        errorAr:
-          'ملف PDF هذا يبدو كصور ممسوحة بدون نص قابل للاستخراج. الصق النقاط الأساسية في الملاحظات أو استخدم قراءة الصور في "اسأل AI".',
-        errorEn:
-          'This PDF appears to be scanned images without extractable text. Paste key points or use Chart Vision in Ask AI.',
-      });
+      return NextResponse.json(
+        {
+          ok: false,
+          needsText: true,
+          errorAr: isMedia
+            ? 'لم يُلتقط كلام واضح كافٍ من المقطع الصوتي/الفيديو. تأكد من جودة الصوت أو الصق النقاط الأساسية.'
+            : lower.endsWith('.pdf')
+              ? 'ملف PDF هذا يبدو كصور ممسوحة بدون نص قابل للاستخراج. الصق النقاط الأساسية في الملاحظات أو استخدم قراءة الصور في "اسأل AI".'
+              : 'محتوى الملف النصي قصير جداً لاستخراج استراتيجية. أضف المزيد من التفاصيل أو الملاحظات.',
+          errorEn: isMedia
+            ? 'No clear spoken speech could be transcribed from this media file. Check audio quality or paste key rules.'
+            : lower.endsWith('.pdf')
+              ? 'This PDF appears to be scanned images without extractable text. Paste key points or use Chart Vision in Ask AI.'
+              : 'Text file content is too short to distill a strategy. Add more detail or notes.',
+        },
+        { status: 422 },
+      );
     }
 
     const trimmed = combined.slice(0, MAX_TEXT_CHARS);
@@ -246,10 +288,10 @@ export async function POST(request: Request) {
             kind: isMedia ? 'audio_video_whisper' : 'document',
           },
           strategy: {
-            title: parsed.data.title.trim(),
-            titleAr: parsed.data.titleAr.trim(),
+            title: parsed.data.title.trim().slice(0, 160),
+            titleAr: parsed.data.titleAr.trim().slice(0, 160),
             sourceType: isMedia ? ('video' as const) : ('book' as const),
-            sourceRef: name,
+            sourceRef: name.slice(0, 240),
             assetScope: parsed.data.assetScope,
             regimeScope: parsed.data.regimeScope,
             priority: Math.round(

@@ -99,6 +99,7 @@ export interface ActivePosition {
   side: 'BUY' | 'SELL';
   entryPrice: number;
   stopLoss: number;
+  initialStopLoss?: number;
   tp1: number;
   tp2: number;
   openedAt: number;

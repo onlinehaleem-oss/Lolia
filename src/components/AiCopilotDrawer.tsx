@@ -35,6 +35,7 @@ interface AiCopilotDrawerProps {
   macroIntel: MacroIntelResponse | null;
   activePosition: ActivePosition | null;
   strategies: StrategyModule[];
+  disabledBuiltinIds?: string[];
   aiSelection: { provider: AiProviderId; model: string };
 }
 
@@ -75,14 +76,21 @@ export function AiCopilotDrawer({
   macroIntel,
   activePosition,
   strategies,
+  disabledBuiltinIds = [],
   aiSelection,
 }: AiCopilotDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdropRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
+  const chatAbortRef = useRef<AbortController | null>(null);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messagesBySymbol, setMessagesBySymbol] = useState<Record<SymbolId, ChatMessage[]>>({
+    XAUUSD: [],
+    BTCUSDT: [],
+  });
+  const messages = messagesBySymbol[symbol] ?? [];
   const [input, setInput] = useState('');
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -94,6 +102,19 @@ export function AiCopilotDrawer({
     if (open && !d.open) d.showModal();
     else if (!open && d.open) d.close();
   }, [open]);
+
+  useEffect(() => {
+    chatAbortRef.current?.abort();
+    chatAbortRef.current = null;
+    setLoading(false);
+    setError(null);
+  }, [symbol]);
+
+  useEffect(() => {
+    return () => {
+      chatAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -132,6 +153,9 @@ export function AiCopilotDrawer({
     if (!text && !imageDataUrl) return;
     if (loading) return;
 
+    const reqSymbol = symbol;
+    const prevInput = input;
+    const attachedImg = imageDataUrl;
     const finalText =
       text ||
       (isAr
@@ -142,16 +166,28 @@ export function AiCopilotDrawer({
       id: `u-${Date.now()}`,
       role: 'user',
       content: finalText,
-      imagePreview: imageDataUrl ?? undefined,
+      imagePreview: attachedImg ?? undefined,
     };
 
-    const nextMessages = [...messages, userMsg];
-    setMessages(nextMessages);
+    const nextMessages = [...(messagesBySymbol[reqSymbol] ?? []), userMsg];
+    setMessagesBySymbol((prev) => ({ ...prev, [reqSymbol]: nextMessages }));
     setInput('');
-    const attachedImg = imageDataUrl;
     setImageDataUrl(null);
     setLoading(true);
     setError(null);
+
+    chatAbortRef.current?.abort();
+    const controller = new AbortController();
+    chatAbortRef.current = controller;
+
+    const rollbackFailed = () => {
+      setMessagesBySymbol((prev) => ({
+        ...prev,
+        [reqSymbol]: (prev[reqSymbol] ?? []).filter((m) => m.id !== userMsg.id),
+      }));
+      setInput(prevInput);
+      setImageDataUrl(attachedImg);
+    };
 
     try {
       const marketContext = {
@@ -201,17 +237,19 @@ export function AiCopilotDrawer({
       const res = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           messages: nextMessages.slice(-10).map((m) => ({
             role: m.role,
-            content: m.content,
+            content: m.content.slice(0, 4000),
           })),
           imageDataUrl: attachedImg ?? undefined,
-          symbol,
+          symbol: reqSymbol,
           timeframe,
           lang,
           marketContext,
-          customStrategies: strategies.filter((s) => s.enabled && !s.builtin),
+          customStrategies: strategies.filter((s) => s.enabled && !s.builtin).slice(0, 20),
+          disabledBuiltinIds,
           provider: aiSelection.provider,
           model: aiSelection.model,
         }),
@@ -227,7 +265,10 @@ export function AiCopilotDrawer({
         error?: string;
       };
 
+      if (controller.signal.aborted) return;
+
       if (!res.ok || !data.ok || !data.reply) {
+        rollbackFailed();
         setError(
           data.error ||
             (isAr ? 'تعذر الحصول على رد من الذكاء.' : 'AI reply failed.'),
@@ -235,19 +276,27 @@ export function AiCopilotDrawer({
         return;
       }
 
-      setMessages((prev) => [
+      setMessagesBySymbol((prev) => ({
         ...prev,
-        {
-          id: `a-${Date.now()}`,
-          role: 'assistant',
-          content: data.reply!,
-          meta: `${data.usedVision ? 'VISION · ' : ''}${data.provider?.toUpperCase()} · ${data.latencyMs}ms`,
-        },
-      ]);
+        [reqSymbol]: [
+          ...(prev[reqSymbol] ?? []),
+          {
+            id: `a-${Date.now()}`,
+            role: 'assistant',
+            content: data.reply!,
+            meta: `${data.usedVision ? 'VISION · ' : ''}${data.provider?.toUpperCase()} · ${data.latencyMs}ms`,
+          },
+        ],
+      }));
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+      rollbackFailed();
       setError(err instanceof Error ? err.message : 'Network error');
     } finally {
-      setLoading(false);
+      if (chatAbortRef.current === controller) {
+        chatAbortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
@@ -268,9 +317,14 @@ export function AiCopilotDrawer({
   return (
     <dialog
       ref={dialogRef}
+      aria-labelledby="copilot-drawer-title"
       onClose={onClose}
+      onPointerDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === dialogRef.current;
+      }}
       onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+        if (pointerDownOnBackdropRef.current && e.target === dialogRef.current) onClose();
+        pointerDownOnBackdropRef.current = false;
       }}
       className="status-dialog m-auto max-w-2xl"
     >
@@ -282,7 +336,7 @@ export function AiCopilotDrawer({
               <MessageSquareText className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-bold text-white sm:text-base">
+              <h2 id="copilot-drawer-title" className="text-sm font-bold text-white sm:text-base">
                 {isAr
                   ? 'مساعد LOLIA الذكي + قراءة صور الشارت'
                   : 'LOLIA AI Co-Pilot & Chart Vision'}
@@ -299,7 +353,13 @@ export function AiCopilotDrawer({
             {messages.length > 0 && (
               <button
                 type="button"
-                onClick={() => setMessages([])}
+                onClick={() => {
+                  chatAbortRef.current?.abort();
+                  chatAbortRef.current = null;
+                  setLoading(false);
+                  setError(null);
+                  setMessagesBySymbol((prev) => ({ ...prev, [symbol]: [] }));
+                }}
                 className="rounded-lg p-1.5 text-[#a1a1aa] hover:bg-[#1e1e22] hover:text-red-300 cursor-pointer"
                 title={isAr ? 'مسح المحادثة' : 'Clear chat'}
               >

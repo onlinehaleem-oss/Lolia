@@ -51,13 +51,31 @@ function setCached(key: string, data: MarketFeedResponse, ttlMs: number): void {
   cache.set(key, { data, expiresAt: Date.now() + ttlMs });
 }
 
+const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1h': 3600,
+  '4h': 14400,
+};
+
+const NY_WEEKDAY_FMT = new Intl.DateTimeFormat('en-US', {
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+  timeZone: 'America/New_York',
+});
+
 export function isGoldWeekendUtc(unixSecOrMs: number, isMs = false): boolean {
   const date = new Date(isMs ? unixSecOrMs : unixSecOrMs * 1000);
-  const utcDay = date.getUTCDay(); // 0=Sun, 5=Fri, 6=Sat
-  const utcHour = date.getUTCHours();
-  if (utcDay === 6) return true;
-  if (utcDay === 5 && utcHour >= 22) return true;
-  if (utcDay === 0 && utcHour < 23) return true;
+  const parts = NY_WEEKDAY_FMT.formatToParts(date);
+  const weekday = parts.find((p) => p.type === 'weekday')?.value ?? '';
+  const nyHour = Number(parts.find((p) => p.type === 'hour')?.value ?? 0) % 24;
+  // Spot/COMEX Gold closes Friday 17:00 ET and reopens Sunday 18:00 ET (DST-safe)
+  if (weekday === 'Sat') return true;
+  if (weekday === 'Fri' && nyHour >= 17) return true;
+  if (weekday === 'Sun' && nyHour < 18) return true;
   return false;
 }
 
@@ -85,11 +103,13 @@ export function isSyntheticBarcodeCandles(candles: Candle[]): boolean {
 export function isGoldMarketClosed(
   lastBarTimeSec: number,
   nowMs = Date.now(),
+  timeframe: Timeframe = '5m',
 ): boolean {
   if (isGoldWeekendUtc(nowMs, true)) return true;
 
-  // Holiday / stale bar guard (> 90 minutes old)
-  const ageSec = nowMs / 1000 - lastBarTimeSec;
+  // Holiday / stale bar guard (> 90 minutes past bar CLOSE time, not bar open time)
+  const tfSec = TIMEFRAME_SECONDS[timeframe] ?? 300;
+  const ageSec = nowMs / 1000 - (lastBarTimeSec + tfSec);
   if (lastBarTimeSec > 0 && ageSec > 5400) return true;
 
   return false;
@@ -257,7 +277,7 @@ export async function fetchYahooComexGoldCandles(
   }
 
   const lastBar = candles[candles.length - 1];
-  const marketClosed = isGoldMarketClosed(lastBar.time);
+  const marketClosed = isGoldMarketClosed(lastBar.time, Date.now(), timeframe);
 
   return {
     symbol: 'XAUUSD',
@@ -304,14 +324,29 @@ export async function fetchBinanceVisionCandles(
     ...unknown[],
   ]>;
 
-  const candles: Candle[] = raw.map((row) => ({
-    time: Math.floor(row[0] / 1000),
-    open: Number(row[1]),
-    high: Number(row[2]),
-    low: Number(row[3]),
-    close: Number(row[4]),
-    volume: Number(row[5]),
-  }));
+  const candles: Candle[] = raw
+    .map((row) => ({
+      time: Math.floor(row[0] / 1000),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+    }))
+    .filter(
+      (c) =>
+        Number.isFinite(c.time) &&
+        Number.isFinite(c.open) &&
+        Number.isFinite(c.high) &&
+        Number.isFinite(c.low) &&
+        Number.isFinite(c.close) &&
+        c.open > 0 &&
+        c.high > 0 &&
+        c.low > 0 &&
+        c.close > 0 &&
+        Number.isFinite(c.volume) &&
+        c.volume >= 0,
+    );
 
   if (candles.length === 0) {
     throw new Error(`No candles returned from Binance Vision for ${pair}`);
@@ -385,27 +420,44 @@ export async function fetchTwelveDataGoldCandles(
       const iso = v.datetime.includes('T')
         ? v.datetime
         : `${v.datetime.replace(' ', 'T')}Z`;
-      const o = Number(Number(v.open).toFixed(2));
-      const c = Number(Number(v.close).toFixed(2));
-      const hRaw = Number(Number(v.high).toFixed(2));
-      const lRaw = Number(Number(v.low).toFixed(2));
+      const timeSec = Math.floor(new Date(iso).getTime() / 1000);
+      const o = Number(v.open);
+      const c = Number(v.close);
+      const hRaw = Number(v.high);
+      const lRaw = Number(v.low);
+      const vol = Number(v.volume ?? 0);
+      if (
+        !Number.isFinite(timeSec) ||
+        !Number.isFinite(o) ||
+        !Number.isFinite(c) ||
+        !Number.isFinite(hRaw) ||
+        !Number.isFinite(lRaw) ||
+        o <= 0 ||
+        c <= 0 ||
+        hRaw <= 0 ||
+        lRaw <= 0
+      ) {
+        return null;
+      }
+      const open = Number(o.toFixed(2));
+      const close = Number(c.toFixed(2));
       return {
-        time: Math.floor(new Date(iso).getTime() / 1000),
-        open: o,
-        high: Math.max(o, c, hRaw),
-        low: Math.min(o, c, lRaw),
-        close: c,
-        volume: Number(v.volume ?? 0),
+        time: timeSec,
+        open,
+        high: Number(Math.max(open, close, hRaw).toFixed(2)),
+        low: Number(Math.min(open, close, lRaw).toFixed(2)),
+        close,
+        volume: Number.isFinite(vol) && vol >= 0 ? vol : 0,
       };
     })
-    .filter((c) => !isGoldWeekendUtc(c.time, false));
+    .filter((c): c is Candle => c !== null && !isGoldWeekendUtc(c.time, false));
 
   if (candles.length < 10 || isSyntheticBarcodeCandles(candles)) {
     throw new Error('Twelve Data returned synthetic closed-market barcode bars');
   }
 
   const lastBar = candles[candles.length - 1];
-  const marketClosed = isGoldMarketClosed(lastBar.time);
+  const marketClosed = isGoldMarketClosed(lastBar.time, Date.now(), timeframe);
 
   return {
     symbol: 'XAUUSD',
@@ -496,5 +548,195 @@ export async function getMarketCandles(
     );
     setCached(cacheKey, fallback, binanceTtl);
     return fallback;
+  }
+}
+
+interface DailyCacheEntry {
+  data: {
+    candles: Candle[];
+    provider: MarketFeedResponse['provider'];
+    feedLabel: string;
+  };
+  expiresAt: number;
+}
+
+const dailyCache = new Map<string, DailyCacheEntry>();
+
+function parseBinanceDailyRows(raw: Array<[number, string, string, string, string, string, ...unknown[]]>): Candle[] {
+  return raw
+    .map((row) => ({
+      time: Math.floor(row[0] / 1000),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+    }))
+    .filter(
+      (c) =>
+        Number.isFinite(c.time) &&
+        Number.isFinite(c.open) &&
+        c.open > 0 &&
+        c.high > 0 &&
+        c.low > 0 &&
+        c.close > 0,
+    )
+    .sort((a, b) => a.time - b.time);
+}
+
+export async function fetchDailyCandles(
+  symbol: SymbolId,
+  limit = 400,
+): Promise<{
+  candles: Candle[];
+  provider: MarketFeedResponse['provider'];
+  feedLabel: string;
+}> {
+  const safeLimit = Math.min(Math.max(limit, 30), 1000);
+  const cacheKey = `daily:${symbol}:${safeLimit}`;
+  const hit = dailyCache.get(cacheKey);
+  if (hit && Date.now() <= hit.expiresAt) {
+    return hit.data;
+  }
+
+  if (symbol === 'BTCUSDT') {
+    const url = `https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1d&limit=${safeLimit}`;
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8_000),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Binance Vision 1d HTTP ${res.status} for BTCUSDT`);
+    }
+    const raw = (await res.json()) as Array<[number, string, string, string, string, string, ...unknown[]]>;
+    const candles = parseBinanceDailyRows(raw);
+    if (candles.length === 0) {
+      throw new Error('No 1d candles returned from Binance Vision for BTCUSDT');
+    }
+    const data = {
+      candles,
+      provider: 'binance-vision' as const,
+      feedLabel: 'BTC/USDT · BINANCE 1D',
+    };
+    dailyCache.set(cacheKey, { data, expiresAt: Date.now() + 60_000 });
+    return data;
+  }
+
+  // XAUUSD daily from Yahoo COMEX GC=F, fallback to Binance PAXGUSDT 1d
+  try {
+    const url = 'https://query1.finance.yahoo.com/v8/finance/chart/GC=F?interval=1d&range=2y';
+    const res = await fetch(url, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0',
+      },
+      signal: AbortSignal.timeout(8_000),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Yahoo COMEX GC=F 1d HTTP ${res.status}`);
+    }
+    const payload = (await res.json()) as unknown;
+    const root = payload as {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              open?: Array<number | null>;
+              high?: Array<number | null>;
+              low?: Array<number | null>;
+              close?: Array<number | null>;
+              volume?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+    const result = root?.chart?.result?.[0];
+    const timestamps = result?.timestamp ?? [];
+    const quote = result?.indicators?.quote?.[0];
+    const parsed: Candle[] = [];
+    const seen = new Set<number>();
+    if (quote) {
+      for (let i = 0; i < timestamps.length; i++) {
+        const t = timestamps[i];
+        const o = quote.open?.[i];
+        const h = quote.high?.[i];
+        const l = quote.low?.[i];
+        const c = quote.close?.[i];
+        const v = quote.volume?.[i] ?? 0;
+        if (
+          typeof t !== 'number' ||
+          !Number.isFinite(t) ||
+          typeof o !== 'number' ||
+          typeof h !== 'number' ||
+          typeof l !== 'number' ||
+          typeof c !== 'number' ||
+          o <= 0 ||
+          h <= 0 ||
+          l <= 0 ||
+          c <= 0
+        ) {
+          continue;
+        }
+        if (seen.has(t)) continue;
+        seen.add(t);
+        const open = Number(o.toFixed(2));
+        const close = Number(c.toFixed(2));
+        parsed.push({
+          time: t,
+          open,
+          high: Number(Math.max(open, close, h).toFixed(2)),
+          low: Number(Math.min(open, close, l).toFixed(2)),
+          close,
+          volume: typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0,
+        });
+      }
+    }
+    parsed.sort((a, b) => a.time - b.time);
+    while (parsed.length > 1) {
+      const last = parsed[parsed.length - 1];
+      const isFlat = last.open === last.high && last.high === last.low && last.low === last.close;
+      if (isFlat && last.volume === 0 && last.time % 86400 !== 0) {
+        parsed.pop();
+      } else {
+        break;
+      }
+    }
+    const finalDaily = parsed.slice(-safeLimit);
+    if (finalDaily.length === 0) {
+      throw new Error('No valid 1d candles returned from Yahoo COMEX GC=F');
+    }
+    const data = {
+      candles: finalDaily,
+      provider: 'yahoo-comex' as const,
+      feedLabel: 'GOLD · COMEX GC=F 1D',
+    };
+    dailyCache.set(cacheKey, { data, expiresAt: Date.now() + 60_000 });
+    return data;
+  } catch {
+    const url = `https://data-api.binance.vision/api/v3/klines?symbol=PAXGUSDT&interval=1d&limit=${safeLimit}`;
+    const res = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(8_000),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      throw new Error(`Binance Vision 1d fallback HTTP ${res.status} for PAXGUSDT`);
+    }
+    const raw = (await res.json()) as Array<[number, string, string, string, string, string, ...unknown[]]>;
+    const candles = parseBinanceDailyRows(raw);
+    if (candles.length === 0) {
+      throw new Error('No 1d candles returned from PAXGUSDT fallback');
+    }
+    const data = {
+      candles,
+      provider: 'binance-vision' as const,
+      feedLabel: 'XAUUSD · PAXG 1D (Fallback)',
+    };
+    dailyCache.set(cacheKey, { data, expiresAt: Date.now() + 60_000 });
+    return data;
   }
 }

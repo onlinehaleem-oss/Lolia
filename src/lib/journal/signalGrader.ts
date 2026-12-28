@@ -51,6 +51,14 @@ export interface AccuracyScoreboard {
   bySymbol: Record<SymbolId, SymbolAccuracyBucket>;
 }
 
+const TF_SECONDS: Record<string, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1h': 3600,
+  '4h': 14400,
+};
+
 function round2(v: number): number {
   return Number(v.toFixed(2));
 }
@@ -91,13 +99,14 @@ export function gradeSignalsAgainstCandles(
     const tp2 = toNum(sig.tp2);
     const tp1Raw = toNum(sig.tp1);
 
-    if (
-      (!isBuy && !isSell) ||
-      entry === null ||
-      stopLoss === null ||
-      tp2 === null ||
-      entry <= 0
-    ) {
+    const validGeometry =
+      entry !== null &&
+      stopLoss !== null &&
+      tp2 !== null &&
+      entry > 0 &&
+      (isBuy ? stopLoss < entry && tp2 > entry : stopLoss > entry && tp2 < entry);
+
+    if ((!isBuy && !isSell) || !validGeometry) {
       gradedRows.push({
         ...sig,
         gradeStatus: 'NON_ACTIONABLE',
@@ -110,73 +119,123 @@ export function gradeSignalsAgainstCandles(
 
     totalActionable++;
     const risk = Math.max(Math.abs(entry - stopLoss), entry * 0.0005);
-    const tp1 = tp1Raw ?? (isBuy ? entry + risk : entry - risk);
+    const tp1 =
+      tp1Raw !== null && (isBuy ? tp1Raw > entry : tp1Raw < entry)
+        ? tp1Raw
+        : isBuy
+          ? entry + risk * 1.2
+          : entry - risk * 1.2;
+    const tp1R = Math.abs(tp1 - entry) / risk;
     const key = `${sig.symbol}:${sig.timeframe}`;
     const pool = candlesBySymbolTf.get(key) ?? [];
+    const createdMs = Date.parse(sig.created_at);
+    const tfSec = TF_SECONDS[sig.timeframe] ?? 900;
+    const tfMs = tfSec * 1000;
 
-    if (pool.length === 0) {
+    // Require valid timestamp and contiguous history covering signal creation
+    if (
+      pool.length === 0 ||
+      !Number.isFinite(createdMs) ||
+      pool[0].time * 1000 > createdMs + tfMs
+    ) {
       openCount++;
       gradedRows.push({
         ...sig,
         gradeStatus: 'OPEN',
         rMultiple: null,
-        markPrice: null,
+        markPrice: pool.length > 0 ? round2(pool[pool.length - 1].close) : null,
         exitPrice: null,
       });
       continue;
     }
 
-    const createdMs = Date.parse(sig.created_at);
     const lastBar = pool[pool.length - 1];
     const markPrice = round2(lastBar.close);
 
-    // Filter bars at or after signal timestamp (allow 60s clock skew)
-    const forward = Number.isFinite(createdMs)
-      ? pool.filter((c) => c.time * 1000 >= createdMs - 60_000)
-      : pool;
+    // Include bars whose close is strictly after signal creation
+    const forward = pool.filter((c) => (c.time + tfSec) * 1000 > createdMs);
 
+    // Step 1: Verify real entry fill BEFORE grading SL/TP (zero phantom wins!)
+    let fillIdx = -1;
+    for (let idx = 0; idx < forward.length; idx++) {
+      const bar = forward[idx];
+      const touchedEntry = bar.low <= entry && bar.high >= entry;
+      if (touchedEntry) {
+        fillIdx = idx;
+        break;
+      }
+      // If price hit SL or TP1 before touching entry, setup expired/invalidated unfilled
+      const hitInvalidOrRan = isBuy
+        ? bar.low <= stopLoss || bar.high >= tp1
+        : bar.high >= stopLoss || bar.low <= tp1;
+      if (hitInvalidOrRan) {
+        fillIdx = -2; // Explicitly expired/unfilled
+        break;
+      }
+    }
+
+    if (fillIdx < 0) {
+      gradedRows.push({
+        ...sig,
+        gradeStatus: fillIdx === -2 ? 'NON_ACTIONABLE' : 'OPEN',
+        rMultiple: null,
+        markPrice,
+        exitPrice: null,
+      });
+      if (fillIdx === -1) openCount++;
+      continue;
+    }
+
+    // Step 2: Conservative SL-first evaluation after fill bar (no same-bar TP credit)
     let hitTp1 = false;
     let activeSl = stopLoss;
     let closedStatus: GradedSignalStatus | null = null;
     let exitPrice: number | null = null;
     let rMultiple = 0;
 
-    // Conservative SL-first evaluation across forward bars
-    for (const bar of forward) {
-      const slHit = isBuy ? bar.low <= activeSl : bar.high >= activeSl;
-      const tp2Hit = isBuy ? bar.high >= tp2 : bar.low <= tp2;
-      const tp1HitNow =
-        !hitTp1 && (isBuy ? bar.high >= tp1 : bar.low <= tp1);
+    const fillBar = forward[fillIdx];
+    const slOnFillBar = isBuy ? fillBar.low <= activeSl : fillBar.high >= activeSl;
+    if (slOnFillBar) {
+      closedStatus = 'HIT_SL';
+      exitPrice = round2(activeSl);
+      rMultiple = -1.0;
+    } else {
+      for (let idx = fillIdx + 1; idx < forward.length; idx++) {
+        const bar = forward[idx];
+        const slHit = isBuy ? bar.low <= activeSl : bar.high >= activeSl;
+        const tp2Hit = isBuy ? bar.high >= tp2 : bar.low <= tp2;
+        const tp1HitNow =
+          !hitTp1 && (isBuy ? bar.high >= tp1 : bar.low <= tp1);
 
-      if (slHit) {
-        closedStatus = hitTp1 ? 'HIT_TP1' : 'HIT_SL';
-        exitPrice = round2(activeSl);
-        rMultiple = hitTp1 ? 0.5 : -1.0;
-        break;
-      }
-      if (tp2Hit) {
-        closedStatus = 'HIT_TP2';
-        exitPrice = round2(tp2);
-        rMultiple = round2(0.5 * 1 + 0.5 * (Math.abs(tp2 - entry) / risk));
-        break;
-      }
-      if (tp1HitNow) {
-        hitTp1 = true;
-        activeSl = entry;
+        if (slHit) {
+          closedStatus = hitTp1 ? 'HIT_TP1' : 'HIT_SL';
+          exitPrice = round2(activeSl);
+          rMultiple = hitTp1 ? round2(0.5 * tp1R) : -1.0;
+          break;
+        }
+        if (tp2Hit) {
+          closedStatus = 'HIT_TP2';
+          exitPrice = round2(tp2);
+          rMultiple = round2(0.5 * tp1R + 0.5 * (Math.abs(tp2 - entry) / risk));
+          break;
+        }
+        if (tp1HitNow) {
+          hitTp1 = true;
+          activeSl = entry;
+        }
       }
     }
 
     let finalStatus: GradedSignalStatus;
     if (closedStatus) {
       finalStatus = closedStatus;
-    } else if (hitTp1) {
+    } else {
+      // Unclosed trades (even post-TP1) stay OPEN until finalized by BE-SL or TP2
       const move = isBuy ? markPrice - entry : entry - markPrice;
       const markR = move / risk;
-      rMultiple = round2(Math.max(0.5, 0.5 + 0.5 * markR));
-      finalStatus = 'HIT_TP1';
-    } else {
-      const move = isBuy ? markPrice - entry : entry - markPrice;
-      rMultiple = round2(move / risk);
+      rMultiple = hitTp1
+        ? round2(0.5 * tp1R + 0.5 * markR)
+        : round2(markR);
       finalStatus = 'OPEN';
     }
 

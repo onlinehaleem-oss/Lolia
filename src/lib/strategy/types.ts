@@ -47,7 +47,7 @@ export interface SessionSnapshot {
 }
 
 export interface HtfBiasSnapshot {
-  timeframe: '1h' | '4h';
+  timeframe: '1h' | '4h' | '1d';
   bias: 'BULLISH' | 'BEARISH' | 'RANGING';
   ema20: number;
   ema50: number;

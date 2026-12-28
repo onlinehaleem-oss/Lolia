@@ -70,8 +70,8 @@ export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
     timeframes.map(async (timeframe): Promise<RadarCell> => {
       const htfTf: '1h' | '4h' = timeframe === '1h' ? '4h' : '1h';
       const [feed, htfFeed] = await Promise.all([
-        getMarketCandles(symbol, timeframe, 120, { preferSpot: false }),
-        getMarketCandles(symbol, htfTf, 60, { preferSpot: false }).catch(() => null),
+        getMarketCandles(symbol, timeframe, 180, { preferSpot: false }),
+        getMarketCandles(symbol, htfTf, 120, { preferSpot: false }).catch(() => null),
       ]);
       const htfBias = htfFeed ? computeHtfBias(htfFeed.candles, htfTf) : null;
       const smc = analyzeMarketSmc(feed.candles, null, {
@@ -80,21 +80,22 @@ export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
         newsBlackout: symbol === 'XAUUSD' ? goldNews : null,
         macroIntel: macroBySymbol[symbol],
       });
+      const marketClosed = Boolean(feed.marketClosed);
       return {
         symbol,
         timeframe,
         lastPrice: smc.lastPrice,
-        verdict: smc.verdict,
-        side: smc.setup?.side ?? null,
-        confidence: smc.confidence,
-        grade: smc.signalQuality?.grade ?? 'WAIT',
+        verdict: marketClosed ? 'WAIT' : smc.verdict,
+        side: marketClosed ? null : (smc.setup?.side ?? null),
+        confidence: marketClosed ? Math.min(smc.confidence, 40) : smc.confidence,
+        grade: marketClosed ? 'WAIT' : (smc.signalQuality?.grade ?? 'WAIT'),
         playbookMode: smc.playbookMode,
         gateScore: smc.disciplineGate.score,
         gateMax: smc.disciplineGate.maxScore,
-        gateApproved: smc.disciplineGate.approved,
-        riskReward: smc.setup?.riskReward ?? null,
-        headlineAr: smc.headlineAr,
-        headlineEn: smc.headlineEn,
+        gateApproved: marketClosed ? false : smc.disciplineGate.approved,
+        riskReward: marketClosed ? null : (smc.setup?.riskReward ?? null),
+        headlineAr: marketClosed ? 'السوق مغلق حالياً (عطلة)' : smc.headlineAr,
+        headlineEn: marketClosed ? 'Market closed (weekend/holiday)' : smc.headlineEn,
       };
     }),
   );
@@ -110,6 +111,8 @@ export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
     bestOpportunity: pickBestOpportunity(cells),
   };
 
-  cachedRadar = { data, expiresAt: Date.now() + 30_000 };
+  if (cells.length > 0) {
+    cachedRadar = { data, expiresAt: Date.now() + 30_000 };
+  }
   return data;
 }

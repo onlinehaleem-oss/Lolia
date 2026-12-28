@@ -4,49 +4,59 @@ import {
   callOpenAiCompatibleChat,
   extractJsonObject,
 } from '@/lib/ai/providers';
+import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
+
+const verdictEnum = z.enum([
+  'ENTER_BUY',
+  'ENTER_SELL',
+  'WAIT',
+  'HOLD_POSITION',
+  'EXIT_PROFIT',
+  'EXIT_INVALIDATED',
+]);
 
 const requestSchema = z.object({
   symbol: z.enum(['XAUUSD', 'BTCUSDT']),
   timeframe: z.enum(['1m', '5m', '15m', '1h', '4h']),
   lang: z.enum(['ar', 'en']).default('ar'),
   analysis: z.object({
-    verdict: z.string(),
-    confidence: z.number(),
-    lastPrice: z.number(),
-    playbookMode: z.string().optional(),
-    setup: z.any().nullable().optional(),
-    regime: z.any().optional(),
-    session: z.any().optional(),
-    htfBias: z.any().nullable().optional(),
-    signalQuality: z.any().optional(),
-    macroAlignment: z.any().nullable().optional(),
-    disciplineGate: z.any().optional(),
-    liquiditySweep: z.any().nullable().optional(),
+    verdict: verdictEnum,
+    confidence: z.number().finite().min(0).max(100),
+    lastPrice: z.number().finite().positive(),
+    playbookMode: z.string().max(40).optional(),
+    setup: z.record(z.string(), z.unknown()).nullable().optional(),
+    regime: z.record(z.string(), z.unknown()).optional(),
+    session: z.record(z.string(), z.unknown()).optional(),
+    htfBias: z.record(z.string(), z.unknown()).nullable().optional(),
+    signalQuality: z.record(z.string(), z.unknown()).optional(),
+    macroAlignment: z.record(z.string(), z.unknown()).nullable().optional(),
+    disciplineGate: z.record(z.string(), z.unknown()).optional(),
+    liquiditySweep: z.record(z.string(), z.unknown()).nullable().optional(),
     rejectionConfirmed: z.boolean().optional(),
-    vwap: z.number().nullable().optional(),
-    rvol: z.number().nullable().optional(),
-    premiumDiscount: z.any().nullable().optional(),
+    vwap: z.number().finite().nullable().optional(),
+    rvol: z.number().finite().nullable().optional(),
+    premiumDiscount: z.record(z.string(), z.unknown()).nullable().optional(),
   }),
   customStrategies: z
     .array(
       z.object({
-        title: z.string(),
-        titleAr: z.string().optional(),
-        rules: z.string(),
+        title: z.string().max(200),
+        titleAr: z.string().max(200).optional(),
+        rules: z.string().max(1500),
       }),
     )
     .max(8)
     .optional(),
-  macroIntel: z.any().nullable().optional(),
+  macroIntel: z.record(z.string(), z.unknown()).nullable().optional(),
 });
 
 const voteSchema = z.object({
   verdict: z.enum(['ENTER_BUY', 'ENTER_SELL', 'WAIT']),
   confidence: z.number().min(0).max(100),
-  summaryAr: z.string(),
-  summaryEn: z.string(),
-  devilAdvocateAr: z.string(),
-  devilAdvocateEn: z.string(),
+  summaryAr: z.string().max(600),
+  summaryEn: z.string().max(600),
+  devilAdvocateAr: z.string().max(600),
+  devilAdvocateEn: z.string().max(600),
 });
 
 export interface ConsensusVote {
@@ -63,7 +73,7 @@ export interface ConsensusVote {
 
 const CONSENSUS_SYSTEM_PROMPT = [
   'You are an independent institutional Gold (XAUUSD) & Bitcoin (BTCUSDT) risk committee member.',
-  'Evaluate the provided SMC + Macro snapshot objectively. Always act as a strict devil\'s advocate against weak or trapped entries.',
+  "Evaluate the provided SMC + Macro snapshot objectively. Always act as a strict devil's advocate against weak or trapped entries.",
   'Reply with ONLY a single valid JSON object (no markdown fences):',
   '{',
   '  "verdict": "ENTER_BUY" | "ENTER_SELL" | "WAIT",',
@@ -73,10 +83,21 @@ const CONSENSUS_SYSTEM_PROMPT = [
   '  "devilAdvocateAr": string (1 crisp Arabic objection / biggest trap risk),',
   '  "devilAdvocateEn": string (1 crisp English objection / biggest trap risk)',
   '}',
-  'NEVER invent prices outside the provided snapshot. If the engine verdict is WAIT or a sweep trap/shock is active, return WAIT.',
+  'NEVER invent prices outside the provided snapshot. If the engine verdict is WAIT, HOLD_POSITION, or EXIT_*, return WAIT. Never flip direction.',
 ].join('\n');
 
+function clampConsensusVerdict(
+  voted: 'ENTER_BUY' | 'ENTER_SELL' | 'WAIT',
+  engineVerdict: z.infer<typeof verdictEnum>,
+): 'ENTER_BUY' | 'ENTER_SELL' | 'WAIT' {
+  if (voted === 'WAIT') return 'WAIT';
+  return voted === engineVerdict ? voted : 'WAIT';
+}
+
 export async function POST(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const raw = await request.json().catch(() => null);
   const parsed = requestSchema.safeParse(raw);
   if (!parsed.success) {
@@ -94,7 +115,7 @@ export async function POST(request: Request) {
     activeUserStrategies:
       customStrategies && customStrategies.length > 0 ? customStrategies : null,
     macroIntel: macroIntel ?? null,
-  });
+  }).slice(0, 12_000);
 
   const jobs: Array<Promise<ConsensusVote | null>> = [];
 
@@ -111,19 +132,15 @@ export async function POST(request: Request) {
           expectJson: true,
           useMaxCompletionTokensField: true,
           timeoutMs: 22_000,
+          signal: request.signal,
         });
         if (!res.ok || !res.text) return null;
         const v = voteSchema.safeParse(JSON.parse(extractJsonObject(res.text)));
         if (!v.success) return null;
-        const safeVerdict =
-          (v.data.verdict === 'ENTER_BUY' || v.data.verdict === 'ENTER_SELL') &&
-          analysis.verdict === 'WAIT'
-            ? 'WAIT'
-            : v.data.verdict;
         return {
           provider: 'groq' as const,
           model: 'openai/gpt-oss-120b',
-          verdict: safeVerdict,
+          verdict: clampConsensusVerdict(v.data.verdict, analysis.verdict),
           confidence: Math.round(v.data.confidence),
           latencyMs: res.latencyMs,
           summaryAr: v.data.summaryAr,
@@ -148,19 +165,15 @@ export async function POST(request: Request) {
           expectJson: false,
           extraBody: { chat_template_kwargs: { enable_thinking: false } },
           timeoutMs: 22_000,
+          signal: request.signal,
         });
         if (!res.ok || !res.text) return null;
         const v = voteSchema.safeParse(JSON.parse(extractJsonObject(res.text)));
         if (!v.success) return null;
-        const safeVerdict =
-          (v.data.verdict === 'ENTER_BUY' || v.data.verdict === 'ENTER_SELL') &&
-          analysis.verdict === 'WAIT'
-            ? 'WAIT'
-            : v.data.verdict;
         return {
           provider: 'nvidia' as const,
           model: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
-          verdict: safeVerdict,
+          verdict: clampConsensusVerdict(v.data.verdict, analysis.verdict),
           confidence: Math.round(v.data.confidence),
           latencyMs: res.latencyMs,
           summaryAr: v.data.summaryAr,
@@ -205,13 +218,7 @@ export async function POST(request: Request) {
     }
   }
 
-  // Final risk-first clamp
-  if (
-    (recommendedVerdict === 'ENTER_BUY' || recommendedVerdict === 'ENTER_SELL') &&
-    analysis.verdict === 'WAIT'
-  ) {
-    recommendedVerdict = 'WAIT';
-  }
+  recommendedVerdict = clampConsensusVerdict(recommendedVerdict, analysis.verdict);
 
   return NextResponse.json({
     ok: true,

@@ -6,7 +6,11 @@ import type {
   SmcStructure,
   TradeSetup,
 } from '@/lib/smc/types';
-import type { HtfBiasSnapshot, SessionSnapshot } from '@/lib/strategy/types';
+import type {
+  HtfBiasSnapshot,
+  MarketRegime,
+  SessionSnapshot,
+} from '@/lib/strategy/types';
 import type { StrategyModule } from './types';
 
 export interface CompiledStrategyProfile {
@@ -19,11 +23,56 @@ export interface CompiledStrategyProfile {
   nakedChartHint: boolean;
   slRule: 'SWEEP_WICK' | 'STRUCTURE';
   targetRr: number;
+  directionOnly: 'BOTH' | 'BUY_ONLY' | 'SELL_ONLY';
 }
 
 function roundPrice(value: number): number {
   if (value >= 10) return Number(value.toFixed(2));
   return Number(value.toFixed(4));
+}
+
+function extractTargetRr(haystack: string): number {
+  // Prefer explicit R:R / target tokens and ignore clock times like 11:30 or 1:30 PM
+  const explicitMatches: number[] = [];
+  const re =
+    /(?:r\s*:\s*r|rr|risk[\s/-]*reward|target|tp2?|هدف|عائد)[^0-9\n]{0,16}\b1\s*:\s*(\d+(?:\.\d+)?)\b(?!\s*(?:am|pm|utc|gmt|est|edt|cairo))/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(haystack)) !== null) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val) && val >= 1.2 && val <= 6.0) {
+      explicitMatches.push(val);
+    }
+  }
+  if (explicitMatches.length > 0) {
+    // Pick the max explicit ratio (prefers TP2 1:2.5 / 1:3 over TP1 1:1.2)
+    return Math.max(1.5, Math.min(4.0, Number(Math.max(...explicitMatches).toFixed(1))));
+  }
+
+  // Fallback: standalone `1:X` strictly bounded (not part of HH:MM timestamps)
+  const genericMatches: number[] = [];
+  const genRe = /(?<![0-9:])1\s*:\s*(\d+(?:\.\d+)?)\b(?!\s*(?:am|pm|utc|gmt|est|edt|cairo))/gi;
+  while ((m = genRe.exec(haystack)) !== null) {
+    const val = Number(m[1]);
+    if (Number.isFinite(val) && val >= 1.2 && val <= 6.0) {
+      genericMatches.push(val);
+    }
+  }
+  if (genericMatches.length > 0) {
+    return Math.max(1.5, Math.min(4.0, Number(Math.max(...genericMatches).toFixed(1))));
+  }
+
+  return /(scalp|nearest|سكالب)/i.test(haystack) ? 2.5 : 2.0;
+}
+
+function matchesRegimeScope(
+  scope: StrategyModule['regimeScope'],
+  regime: MarketRegime | undefined,
+): boolean {
+  if (!regime || scope === 'ALL') return true;
+  if (scope === 'TRENDING') {
+    return regime === 'TRENDING_BULL' || regime === 'TRENDING_BEAR';
+  }
+  return scope === regime;
 }
 
 export function compileUserStrategy(
@@ -32,7 +81,7 @@ export function compileUserStrategy(
   const haystack = `${strategy.title} ${strategy.titleAr} ${strategy.rules}`;
 
   const requireHtfAlignment =
-    /(1h\s*(and|&|\/|\+)\s*15m|dual[- ]?timeframe|higher timeframe|\bhtf\b|توافق الفريم|فريمين|1ساعة)/i.test(
+    /(1h\s*(and|&|\/|\+)\s*15m|4h\s*(and|&|\/|\+)\s*1h|dual[- ]?timeframe|higher timeframe|\bhtf\b|\bmtf\b|توافق الفريم|فريمين|الفريم الأكبر|1ساعة|\bh1\b.*\bm15\b|\bh4\b.*\bh1\b)/i.test(
       haystack,
     );
   const requireLiquiditySweep =
@@ -43,7 +92,11 @@ export function compileUserStrategy(
     /(\bpoi\b|point of interest|demand\/supply|supply\/demand|order block|fair value gap|\bfvg\b|\bob\b|مناطق الاهتمام|منطقة طلب|عرض\/طلب|أوردر بلوك|فجوة)/i.test(
       haystack,
     );
+  const negatedKillzone = /(avoid|skip|outside|تجنب|خارج)\s+(?:the\s+)?(?:london|new york|ny|لندن|نيويورك)/i.test(
+    haystack,
+  );
   const requireKillzone =
+    !negatedKillzone &&
     /(killzone|london|new york|ny open|لندن|نيويورك|ذروة السيولة)/i.test(
       haystack,
     );
@@ -64,13 +117,12 @@ export function compileUserStrategy(
       ? 'SWEEP_WICK'
       : 'STRUCTURE';
 
-  const rrMatch = haystack.match(/1\s*:\s*(\d+(?:\.\d+)?)/);
-  const parsedRr = rrMatch ? Number(rrMatch[1]) : NaN;
-  const targetRr = Number.isFinite(parsedRr)
-    ? Math.max(1.5, Math.min(4.0, Number(parsedRr.toFixed(1))))
-    : /(scalp|nearest|سكالب)/i.test(haystack)
-      ? 2.5
-      : 2.0;
+  const buyOnly = /(buy only|long only|شراء فقط)/i.test(haystack);
+  const sellOnly = /(sell only|short only|بيع فقط)/i.test(haystack);
+  const directionOnly: CompiledStrategyProfile['directionOnly'] =
+    buyOnly && !sellOnly ? 'BUY_ONLY' : sellOnly && !buyOnly ? 'SELL_ONLY' : 'BOTH';
+
+  const targetRr = extractTargetRr(haystack);
 
   const anyRule =
     requireHtfAlignment ||
@@ -90,6 +142,7 @@ export function compileUserStrategy(
     nakedChartHint,
     slRule,
     targetRr,
+    directionOnly,
   };
 }
 
@@ -103,6 +156,7 @@ export function evaluateCustomStrategiesOnChart(params: {
   structure: SmcStructure;
   session: SessionSnapshot;
   htfBias: HtfBiasSnapshot | null;
+  regime?: MarketRegime;
   macroIntel?: MacroIntelResponse | null;
   baseSetup: TradeSetup | null;
   fvgNearOrRetested: boolean;
@@ -119,6 +173,7 @@ export function evaluateCustomStrategiesOnChart(params: {
     structure,
     session,
     htfBias,
+    regime,
     macroIntel,
     baseSetup,
     fvgNearOrRetested,
@@ -127,15 +182,13 @@ export function evaluateCustomStrategiesOnChart(params: {
     extremePdTrap,
   } = params;
 
-  const activeUser = strategies
-    .filter(
-      (s) =>
-        !s.builtin &&
-        s.enabled &&
-        (s.assetScope === 'ALL' || s.assetScope === symbol),
-    )
-    .sort((a, b) => b.priority - a.priority)
-    .slice(0, 4);
+  const activeUser = strategies.filter(
+    (s) =>
+      !s.builtin &&
+      s.enabled &&
+      (s.assetScope === 'ALL' || s.assetScope === symbol) &&
+      matchesRegimeScope(s.regimeScope, regime),
+  );
 
   if (activeUser.length === 0) return [];
 
@@ -153,28 +206,46 @@ export function evaluateCustomStrategiesOnChart(params: {
     (htfBias && htfBias.bias === targetBias) || mtfAligned3Plus,
   );
   const poiOk = Boolean(fvgNearOrRetested || obIsNearby);
+  const dirSweepMatch =
+    structure.liquiditySweep &&
+    ((isBuy && structure.liquiditySweep.type === 'BULLISH_SSL_SWEEP') ||
+      (!isBuy && structure.liquiditySweep.type === 'BEARISH_BSL_SWEEP'));
   const liqSweepOk = Boolean(
-    (isBuy &&
-      (structure.liquiditySweep?.type === 'BULLISH_SSL_SWEEP' ||
-        session.asianSweep === 'SWEPT_LOW_BULLISH')) ||
-      (!isBuy &&
-        (structure.liquiditySweep?.type === 'BEARISH_BSL_SWEEP' ||
-          session.asianSweep === 'SWEPT_HIGH_BEARISH')),
+    dirSweepMatch ||
+      (isBuy && session.asianSweep === 'SWEPT_LOW_BULLISH') ||
+      (!isBuy && session.asianSweep === 'SWEPT_HIGH_BEARISH'),
   );
   const killzoneOk = symbol === 'BTCUSDT' ? true : session.isKillzone;
   const freshStructureBreak = structure.breaks.some(
-    (b) =>
-      b.direction === targetBias &&
-      closedLen - 1 - b.breakIndex <= 18,
+    (b) => b.direction === targetBias && closedLen - 1 - b.breakIndex <= 18,
   );
   const confirmOk = Boolean(
     structure.rejectionConfirmed || freshStructureBreak,
   );
-  const pdOk = isBuy ? pdPct <= 60 : pdPct >= 40;
+  const pdOk = isBuy ? pdPct <= 50 : pdPct >= 50;
 
   const results: CustomStrategyEvaluation[] = activeUser.map((strat) => {
     const profile = compileUserStrategy(strat);
     const checks: CustomStrategyCheck[] = [];
+
+    const dirMismatch =
+      (profile.directionOnly === 'BUY_ONLY' && !isBuy) ||
+      (profile.directionOnly === 'SELL_ONLY' && isBuy);
+
+    if (profile.directionOnly !== 'BOTH') {
+      checks.push({
+        id: 'DIR_SCOPE',
+        labelAr:
+          profile.directionOnly === 'BUY_ONLY'
+            ? 'اتجاه الاستراتيجية: شراء فقط'
+            : 'اتجاه الاستراتيجية: بيع فقط',
+        labelEn:
+          profile.directionOnly === 'BUY_ONLY'
+            ? 'Direction Scope: BUY only'
+            : 'Direction Scope: SELL only',
+        passed: !dirMismatch,
+      });
+    }
 
     if (profile.requireHtfAlignment) {
       checks.push({
@@ -240,23 +311,22 @@ export function evaluateCustomStrategiesOnChart(params: {
       let stopLoss = baseSetup.stopLoss;
       let usedSweepSl = false;
 
-      if (
-        profile.slRule === 'SWEEP_WICK' &&
-        liqSweepOk &&
-        structure.liquiditySweep
-      ) {
+      if (profile.slRule === 'SWEEP_WICK' && dirSweepMatch && structure.liquiditySweep) {
         const sweepBar = closedCandles[structure.liquiditySweep.index];
         if (sweepBar) {
           const rawSl = isBuy
             ? sweepBar.low - safeAtr * 0.15
             : sweepBar.high + safeAtr * 0.15;
-          const rawDist = Math.abs(entry - rawSl);
-          const clampedRisk = Math.max(
-            safeAtr * 1.0,
-            Math.min(rawDist > 0 ? rawDist : safeAtr * 1.15, safeAtr * 3.5),
-          );
-          stopLoss = roundPrice(isBuy ? entry - clampedRisk : entry + clampedRisk);
-          usedSweepSl = true;
+          const onProtectiveSide = isBuy ? rawSl < entry : rawSl > entry;
+          if (onProtectiveSide) {
+            const rawDist = Math.abs(entry - rawSl);
+            const clampedRisk = Math.max(
+              safeAtr * 1.0,
+              Math.min(rawDist, safeAtr * 3.5),
+            );
+            stopLoss = roundPrice(isBuy ? entry - clampedRisk : entry + clampedRisk);
+            usedSweepSl = true;
+          }
         }
       }
 
@@ -304,9 +374,12 @@ export function evaluateCustomStrategiesOnChart(params: {
     };
   });
 
-  return results.sort((a, b) => {
-    if (a.triggered !== b.triggered) return a.triggered ? -1 : 1;
-    if (b.pct !== a.pct) return b.pct - a.pct;
-    return b.priority - a.priority;
-  });
+  // Sort ALL evaluated strategies first, then slice top 4
+  return results
+    .sort((a, b) => {
+      if (a.triggered !== b.triggered) return a.triggered ? -1 : 1;
+      if (b.pct !== a.pct) return b.pct - a.pct;
+      return b.priority - a.priority;
+    })
+    .slice(0, 4);
 }

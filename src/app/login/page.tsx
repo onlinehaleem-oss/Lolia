@@ -11,8 +11,20 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [configWarning, setConfigWarning] = useState(false);
 
   const isAr = lang === 'ar';
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('error') === 'auth_unconfigured') {
+        setConfigWarning(true);
+      }
+    } catch {
+      // Ignore
+    }
+  }, []);
 
   useEffect(() => {
     document.documentElement.lang = lang;
@@ -127,6 +139,17 @@ export default function LoginPage() {
                 ? 'أدخل البريد الإلكتروني وكلمة المرور المصرح بهما للوصول إلى الرادار المباشر.'
                 : 'Enter the authorized email and password to access the live radar.'}
             </p>
+
+            {configWarning && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-amber-400/45 bg-amber-500/10 px-3.5 py-2.5 text-xs font-semibold text-amber-200"
+              >
+                {isAr
+                  ? 'خدمة المصادقة (Supabase) غير مهيّأة بعد. يرجى إضافة متغيرات البيئة المطلوبة.'
+                  : 'Supabase authentication is not configured yet. Please set the required environment variables.'}
+              </div>
+            )}
 
             <form onSubmit={handleSubmit} className="mt-6 space-y-4">
               <div>

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
-import { getMarketCandles } from '@/lib/market/providers';
+import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
+import { fetchDailyCandles, getMarketCandles } from '@/lib/market/providers';
 import { computeHtfBias } from '@/lib/strategy/goldPlaybook';
 
 const querySchema = z.object({
@@ -12,6 +13,9 @@ const querySchema = z.object({
 });
 
 export async function GET(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const { searchParams } = new URL(request.url);
   const parsed = querySchema.safeParse({
     symbol: searchParams.get('symbol') ?? undefined,
@@ -46,18 +50,21 @@ export async function GET(request: Request) {
     const responsePayload = { ...rawData };
 
     if (parsed.data.includeHtf === '1') {
-      const htfTf: '1h' | '4h' =
-        parsed.data.timeframe === '1h' || parsed.data.timeframe === '4h'
-          ? '4h'
-          : '1h';
       try {
-        const htfFeed = await getMarketCandles(
-          parsed.data.symbol,
-          htfTf,
-          80,
-          htfOpts,
-        );
-        responsePayload.htfBias = computeHtfBias(htfFeed.candles, htfTf);
+        if (parsed.data.timeframe === '4h') {
+          const daily = await fetchDailyCandles(parsed.data.symbol, 120);
+          responsePayload.htfBias = computeHtfBias(daily.candles, '1d');
+        } else {
+          const htfTf: '1h' | '4h' =
+            parsed.data.timeframe === '1h' ? '4h' : '1h';
+          const htfFeed = await getMarketCandles(
+            parsed.data.symbol,
+            htfTf,
+            150,
+            htfOpts,
+          );
+          responsePayload.htfBias = computeHtfBias(htfFeed.candles, htfTf);
+        }
       } catch {
         responsePayload.htfBias = null;
       }

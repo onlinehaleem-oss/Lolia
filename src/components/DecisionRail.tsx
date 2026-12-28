@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -29,6 +29,7 @@ import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import type { SymbolId, Timeframe } from '@/lib/market/types';
 import type { ActivePosition, SignalVerdict, SmcAnalysisResult } from '@/lib/smc/types';
 import { calculatePositionSize } from '@/lib/strategy/positionSizer';
+import { loadUiTabs, updateUiTabsClient } from '@/lib/prefs/viewPrefs';
 import {
   ConfluenceRadialGauge,
   GateSixPips,
@@ -182,24 +183,50 @@ export function DecisionRail({
   const VerdictIcon = style.icon;
 
   const [tab, setTab] = useState<RailTab>('setup');
+  const handleSelectTab = (next: RailTab) => {
+    setTab(next);
+    updateUiTabsClient({ decisionTab: next });
+  };
+  useEffect(() => {
+    setTab(loadUiTabs().decisionTab);
+  }, []);
   const [testingApi, setTestingApi] = useState(false);
   const [testResult, setTestResult] = useState<AiTestResult | null>(null);
   const [consensusLoading, setConsensusLoading] = useState(false);
   const [consensusResult, setConsensusResult] = useState<ConsensusResult | null>(null);
   const [consensusError, setConsensusError] = useState<string | null>(null);
+  const consensusAbortRef = useRef<AbortController | null>(null);
+  const consensusSeqRef = useRef(0);
+  const testAbortRef = useRef<AbortController | null>(null);
+  const testSeqRef = useRef(0);
 
   useEffect(() => {
+    consensusAbortRef.current?.abort();
+    consensusAbortRef.current = null;
+    setConsensusLoading(false);
     setConsensusResult(null);
     setConsensusError(null);
   }, [symbol, timeframe]);
 
+  useEffect(() => {
+    return () => {
+      consensusAbortRef.current?.abort();
+      testAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleRunConsensus = async () => {
+    consensusAbortRef.current?.abort();
+    const controller = new AbortController();
+    consensusAbortRef.current = controller;
+    const seq = ++consensusSeqRef.current;
     setConsensusLoading(true);
     setConsensusError(null);
     try {
       const res = await fetch('/api/ai/consensus', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           symbol,
           timeframe,
@@ -234,6 +261,7 @@ export function DecisionRail({
         }),
       });
       const data = (await res.json()) as ConsensusResult;
+      if (controller.signal.aborted || seq !== consensusSeqRef.current) return;
       if (!res.ok || !data.ok) {
         setConsensusError(
           data.error ?? (isAr ? 'تعذر تشغيل التحكيم المزدوج' : 'Consensus call failed'),
@@ -241,27 +269,36 @@ export function DecisionRail({
         return;
       }
       setConsensusResult(data);
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
       setConsensusError(isAr ? 'خطأ في الاتصال بالخادم' : 'Network error');
     } finally {
-      setConsensusLoading(false);
+      if (seq === consensusSeqRef.current) {
+        setConsensusLoading(false);
+      }
     }
   };
   const [accountEquity, setAccountEquity] = useState<number>(1000);
+  const [equityInput, setEquityInput] = useState<string>('1000');
   const [riskPercent, setRiskPercent] = useState<number>(1);
   const [showCustomEntry, setShowCustomEntry] = useState(false);
   const [copiedTicket, setCopiedTicket] = useState(false);
+  const [customSide, setCustomSide] = useState<'BUY' | 'SELL'>('BUY');
   const [customEntry, setCustomEntry] = useState('');
   const [customSl, setCustomSl] = useState('');
   const [customTp1, setCustomTp1] = useState('');
   const [customTp2, setCustomTp2] = useState('');
+  const [customError, setCustomError] = useState<string | null>(null);
 
   useEffect(() => {
     try {
       const saved = window.localStorage.getItem(EQUITY_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as { equity?: number; risk?: number };
-        if (parsed.equity && parsed.equity > 0) setAccountEquity(parsed.equity);
+        if (parsed.equity && parsed.equity > 0) {
+          setAccountEquity(parsed.equity);
+          setEquityInput(String(parsed.equity));
+        }
         if (parsed.risk && parsed.risk > 0) setRiskPercent(parsed.risk);
       }
     } catch {
@@ -305,7 +342,9 @@ export function DecisionRail({
     activeStep >= 1 && activeStep <= 6 ? analysis.steps[activeStep - 1] : null;
 
   const openCustomForm = () => {
+    setCustomError(null);
     if (analysis.setup) {
+      setCustomSide(analysis.setup.side);
       setCustomEntry(String(analysis.setup.entry));
       setCustomSl(String(analysis.setup.stopLoss));
       setCustomTp1(String(analysis.setup.tp1));
@@ -320,9 +359,38 @@ export function DecisionRail({
     const sl = Number(customSl);
     const tp1 = Number(customTp1);
     const tp2 = Number(customTp2);
-    if (!entry || !sl || !tp1 || !tp2) return;
+    if (
+      !Number.isFinite(entry) ||
+      !Number.isFinite(sl) ||
+      !Number.isFinite(tp1) ||
+      !Number.isFinite(tp2) ||
+      entry <= 0 ||
+      sl <= 0 ||
+      tp1 <= 0 ||
+      tp2 <= 0
+    ) {
+      setCustomError(isAr ? 'أدخل أسعاراً موجبة صحيحة.' : 'Enter valid positive prices.');
+      return;
+    }
+    const validGeom =
+      customSide === 'BUY'
+        ? sl < entry && entry < tp1 && tp1 <= tp2
+        : sl > entry && entry > tp1 && tp1 >= tp2;
+    if (!validGeom) {
+      setCustomError(
+        customSide === 'BUY'
+          ? isAr
+            ? 'لصفقة شراء يجب: SL < ENTRY < TP1 ≤ TP2'
+            : 'For BUY require: SL < ENTRY < TP1 ≤ TP2'
+          : isAr
+            ? 'لصفقة بيع يجب: SL > ENTRY > TP1 ≥ TP2'
+            : 'For SELL require: SL > ENTRY > TP1 ≥ TP2',
+      );
+      return;
+    }
+    setCustomError(null);
     onTrackTrade({
-      side: analysis.setup?.side ?? (tp2 >= entry ? 'BUY' : 'SELL'),
+      side: customSide,
       entryPrice: entry,
       stopLoss: sl,
       tp1,
@@ -343,17 +411,24 @@ export function DecisionRail({
       : activeOption?.shortLabel ?? aiProvider.toUpperCase();
 
   const handleTestApi = async () => {
+    testAbortRef.current?.abort();
+    const controller = new AbortController();
+    testAbortRef.current = controller;
+    const seq = ++testSeqRef.current;
     setTestingApi(true);
     setTestResult(null);
     try {
       const res = await fetch('/api/ai/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify(aiSelection),
       });
       const data = (await res.json()) as AiTestResult;
+      if (controller.signal.aborted || seq !== testSeqRef.current) return;
       setTestResult(data);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
       setTestResult({
         ok: false,
         provider: aiSelection.provider,
@@ -365,12 +440,37 @@ export function DecisionRail({
         errorDetail: err instanceof Error ? err.message : 'Network error',
       });
     } finally {
-      setTestingApi(false);
+      if (seq === testSeqRef.current) {
+        setTestingApi(false);
+      }
     }
   };
 
+  const displaySetup = activePosition
+    ? {
+        side: activePosition.side,
+        entry: activePosition.entryPrice,
+        stopLoss: activePosition.stopLoss,
+        tp1: activePosition.tp1,
+        tp2: activePosition.tp2,
+        riskReward: analysis.setup?.riskReward ?? (() => {
+          const risk = Math.abs(activePosition.entryPrice - (activePosition.initialStopLoss ?? activePosition.stopLoss));
+          const reward = Math.abs(activePosition.tp2 - activePosition.entryPrice);
+          return risk > 0 ? Number((reward / risk).toFixed(2)) : 0;
+        })(),
+        entryRationaleAr: isAr ? 'صفقتك المفتوحة' : 'Active trade',
+        entryRationaleEn: 'Active trade',
+        stopRationaleAr: activePosition.stopLoss === activePosition.entryPrice ? 'نقطة التعادل (BE)' : 'وقف الخسارة النشط',
+        stopRationaleEn: activePosition.stopLoss === activePosition.entryPrice ? 'Breakeven (BE)' : 'Active stop loss',
+        tp1RationaleAr: 'الهدف الأول (1:1.2)',
+        tp1RationaleEn: 'Target 1 (1:1.2)',
+        tp2RationaleAr: 'الهدف الثاني',
+        tp2RationaleEn: 'Target 2',
+      }
+    : analysis.setup;
+
   const handleCopyMt5Ticket = async () => {
-    const s = analysis.setup;
+    const s = displaySetup;
     if (!s) return;
     const lotText = sizePlan
       ? symbol === 'XAUUSD'
@@ -381,7 +481,7 @@ export function DecisionRail({
       `LOLIA · ${symbol === 'XAUUSD' ? 'XAUUSD (GOLD)' : 'BTCUSDT'} · ${s.side}`,
       `ENTRY: ${fmt(s.entry)}`,
       `SL: ${fmt(s.stopLoss)}`,
-      `TP1: ${fmt(s.tp1)} (1:1 BE)`,
+      `TP1: ${fmt(s.tp1)} (1:1.2 BE)`,
       `TP2: ${fmt(s.tp2)} (R:R 1:${s.riskReward})`,
       lotText ? `SIZE: ${lotText}` : null,
       `GATE: ${analysis.disciplineGate.score}/${analysis.disciplineGate.maxScore} · ${analysis.verdict}`,
@@ -402,7 +502,7 @@ export function DecisionRail({
     return computeTradeRMultiple({
       side: activePosition.side,
       entryPrice: activePosition.entryPrice,
-      stopLoss: activePosition.stopLoss,
+      stopLoss: activePosition.initialStopLoss ?? activePosition.stopLoss,
       exitPrice: analysis.lastPrice,
     });
   }, [activePosition, analysis.lastPrice]);
@@ -439,7 +539,7 @@ export function DecisionRail({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => setTab('ai')}
+              onClick={() => handleSelectTab('ai')}
               className="inline-flex items-center gap-1 rounded-md border border-[#26262b] bg-[#141416] px-2 py-0.5 font-mono text-[10px] text-[#d4d4d8] transition hover:border-[#F5B82E]/60 hover:text-[#F5B82E] cursor-pointer"
               title={isAr ? 'تبديل أو اختبار نموذج الذكاء' : 'Switch or test AI model'}
             >
@@ -601,11 +701,12 @@ export function DecisionRail({
             value={analysis.confidence}
             verdict={analysis.verdict}
             label={isAr ? 'درجة الثقة' : 'Confidence'}
+            lang={lang}
           />
           <GateSixPips
             checks={analysis.disciplineGate.checks}
             lang={lang}
-            onClick={() => setTab('gate')}
+            onClick={() => handleSelectTab('gate')}
           />
         </div>
 
@@ -616,7 +717,11 @@ export function DecisionRail({
       </div>
 
       {/* 4 Clean Cockpit Tabs */}
-      <div className="grid grid-cols-4 border-b border-[#1e1e22] bg-[#09090b] text-xs font-bold">
+      <div
+        role="tablist"
+        aria-label={isAr ? 'أقسام لوحة القرار' : 'Decision panel tabs'}
+        className="grid grid-cols-4 border-b border-[#1e1e22] bg-[#09090b] text-xs font-bold"
+      >
         {[
           { id: 'setup' as RailTab, label: isAr ? 'الصفقة' : 'Setup' },
           { id: 'gate' as RailTab, label: isAr ? `البوابة ${analysis.disciplineGate.score}` : `Gate ${analysis.disciplineGate.score}` },
@@ -626,7 +731,9 @@ export function DecisionRail({
           <button
             key={t.id}
             type="button"
-            onClick={() => setTab(t.id)}
+            role="tab"
+            aria-selected={tab === t.id}
+            onClick={() => handleSelectTab(t.id)}
             className={`relative min-h-[40px] px-1 py-2.5 text-center transition cursor-pointer ${
               tab === t.id
                 ? 'bg-[#121215] text-[#F5B82E]'
@@ -779,18 +886,18 @@ export function DecisionRail({
                   <div className="flex items-center gap-2">
                     <span
                       className={`rounded px-2 py-0.5 font-mono text-[11px] font-extrabold ${
-                        analysis.setup.side === 'BUY'
+                        (displaySetup?.side ?? analysis.setup.side) === 'BUY'
                           ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
                           : 'bg-red-500/20 text-red-300 ring-1 ring-red-500/40'
                       }`}
                     >
-                      {analysis.setup.side}
+                      {displaySetup?.side ?? analysis.setup.side}
                     </span>
                     <span className="font-mono text-xs font-bold text-white">{symbol}</span>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="font-mono text-xs font-bold text-[#F5B82E] tabular-nums" dir="ltr">
-                      R:R 1 : {analysis.setup.riskReward}
+                      R:R 1 : {displaySetup?.riskReward ?? analysis.setup.riskReward}
                     </span>
                     <button
                       type="button"
@@ -860,23 +967,23 @@ export function DecisionRail({
                   {[
                     {
                       label: 'ENTRY',
-                      price: analysis.setup.entry,
-                      note: isAr ? analysis.setup.entryRationaleAr : analysis.setup.entryRationaleEn,
+                      price: displaySetup!.entry,
+                      note: isAr ? displaySetup!.entryRationaleAr : displaySetup!.entryRationaleEn,
                     },
                     {
                       label: 'STOP',
-                      price: analysis.setup.stopLoss,
-                      note: isAr ? analysis.setup.stopRationaleAr : analysis.setup.stopRationaleEn,
+                      price: displaySetup!.stopLoss,
+                      note: isAr ? displaySetup!.stopRationaleAr : displaySetup!.stopRationaleEn,
                     },
                     {
                       label: 'TP 1',
-                      price: analysis.setup.tp1,
-                      note: isAr ? analysis.setup.tp1RationaleAr : analysis.setup.tp1RationaleEn,
+                      price: displaySetup!.tp1,
+                      note: isAr ? displaySetup!.tp1RationaleAr : displaySetup!.tp1RationaleEn,
                     },
                     {
                       label: 'TP 2',
-                      price: analysis.setup.tp2,
-                      note: isAr ? analysis.setup.tp2RationaleAr : analysis.setup.tp2RationaleEn,
+                      price: displaySetup!.tp2,
+                      note: isAr ? displaySetup!.tp2RationaleAr : displaySetup!.tp2RationaleEn,
                     },
                   ].map((row) => (
                     <div key={row.label} className="grid grid-cols-3 items-center py-2 text-xs">
@@ -916,12 +1023,22 @@ export function DecisionRail({
                       {isAr ? 'رأس المال ($)' : 'Account ($)'}
                     </label>
                     <input
-                      type="number"
-                      min={10}
-                      step={50}
+                      type="text"
+                      inputMode="decimal"
                       dir="ltr"
-                      value={accountEquity}
-                      onChange={(e) => saveRisk(Number(e.target.value) || 0, riskPercent)}
+                      value={equityInput}
+                      onChange={(e) => {
+                        const raw = e.target.value.replace(/[^0-9.]/g, '');
+                        const normalized =
+                          raw.length > 1 && raw.startsWith('0') && !raw.startsWith('0.')
+                            ? raw.replace(/^0+/, '') || '0'
+                            : raw;
+                        setEquityInput(normalized);
+                        const num = Number(normalized);
+                        if (Number.isFinite(num) && num >= 0) {
+                          saveRisk(num, riskPercent);
+                        }
+                      }}
                       className="w-full rounded-lg border border-[#2c2c32] bg-[#141416] px-2.5 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none"
                     />
                   </div>
@@ -1011,10 +1128,36 @@ export function DecisionRail({
                       onSubmit={submitCustomTrade}
                       className="grid grid-cols-2 gap-1.5 rounded-xl border border-[#26262b] bg-[#09090b] p-2.5"
                     >
-                      <input type="number" step="any" required value={customEntry} onChange={(e) => setCustomEntry(e.target.value)} placeholder="ENTRY" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
-                      <input type="number" step="any" required value={customSl} onChange={(e) => setCustomSl(e.target.value)} placeholder="SL" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
-                      <input type="number" step="any" required value={customTp1} onChange={(e) => setCustomTp1(e.target.value)} placeholder="TP1" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
-                      <input type="number" step="any" required value={customTp2} onChange={(e) => setCustomTp2(e.target.value)} placeholder="TP2" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      <div className="col-span-2 grid grid-cols-2 gap-1">
+                        {(['BUY', 'SELL'] as const).map((sideOpt) => (
+                          <button
+                            key={sideOpt}
+                            type="button"
+                            onClick={() => {
+                              setCustomSide(sideOpt);
+                              setCustomError(null);
+                            }}
+                            className={`rounded-lg border py-1 font-mono text-[11px] font-extrabold transition cursor-pointer ${
+                              customSide === sideOpt
+                                ? sideOpt === 'BUY'
+                                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-300'
+                                  : 'border-red-400 bg-red-500/20 text-red-300'
+                                : 'border-[#2c2c32] bg-[#141416] text-[#a1a1aa]'
+                            }`}
+                          >
+                            {sideOpt === 'BUY' ? (isAr ? 'شراء BUY' : 'BUY') : isAr ? 'بيع SELL' : 'SELL'}
+                          </button>
+                        ))}
+                      </div>
+                      <input type="number" step="any" min="0" required value={customEntry} onChange={(e) => { setCustomEntry(e.target.value); setCustomError(null); }} placeholder="ENTRY" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      <input type="number" step="any" min="0" required value={customSl} onChange={(e) => { setCustomSl(e.target.value); setCustomError(null); }} placeholder="SL" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      <input type="number" step="any" min="0" required value={customTp1} onChange={(e) => { setCustomTp1(e.target.value); setCustomError(null); }} placeholder="TP1" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      <input type="number" step="any" min="0" required value={customTp2} onChange={(e) => { setCustomTp2(e.target.value); setCustomError(null); }} placeholder="TP2" className="rounded-lg border border-[#2c2c32] bg-[#141416] px-2 py-1.5 font-mono text-xs text-white focus:border-[#F5B82E] focus:outline-none" />
+                      {customError && (
+                        <p className="col-span-2 text-[10px] font-semibold text-red-300">
+                          {customError}
+                        </p>
+                      )}
                       <button type="submit" className="col-span-2 rounded-lg bg-[#F5B82E] py-1.5 text-xs font-bold text-[#060606] hover:bg-[#ffd059] cursor-pointer">
                         {isAr ? 'ابدأ مراقبة الخروج' : 'Start Exit Monitor'}
                       </button>
@@ -1205,14 +1348,16 @@ export function DecisionRail({
                     <span className="font-semibold text-white">{isAr ? item.labelAr : item.labelEn}</span>
                   </div>
                 ))}
-                <a
-                  href={BRAND.ctaUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="mt-2 block w-full rounded-xl bg-[#F5B82E] py-2 text-center text-xs font-extrabold text-[#060606] hover:bg-[#ffd059]"
-                >
-                  {isAr ? BRAND.ctaLabelAr : BRAND.ctaLabelEn}
-                </a>
+                {BRAND.ctaUrl && (
+                  <a
+                    href={BRAND.ctaUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-2 block w-full rounded-xl bg-[#F5B82E] py-2 text-center text-xs font-extrabold text-[#060606] hover:bg-[#ffd059]"
+                  >
+                    {isAr ? BRAND.ctaLabelAr : BRAND.ctaLabelEn}
+                  </a>
+                )}
               </div>
             )}
           </div>
@@ -1234,6 +1379,7 @@ export function DecisionRail({
               </div>
 
               <select
+                aria-label={isAr ? 'اختيار مزوّد ونموذج الذكاء الاصطناعي' : 'Select AI provider and model'}
                 value={`${aiSelection.provider}::${aiSelection.model}`}
                 onChange={(e) => {
                   const [prov, ...rest] = e.target.value.split('::');
@@ -1245,35 +1391,35 @@ export function DecisionRail({
                 }}
                 className="w-full rounded-lg border border-[#2c2c32] bg-[#141416] px-2.5 py-2 font-mono text-[11px] text-white focus:border-[#F5B82E] focus:outline-none"
               >
-                <optgroup label="Groq — Live Free (Fastest)">
+                <optgroup label={isAr ? 'Groq — مجاني وسريع جداً' : 'Groq — Live Free (Fastest)'}>
                   {AI_MODEL_CATALOG.filter((m) => m.provider === 'groq').map((m) => (
                     <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
                       {isAr ? m.labelAr : m.label}
                     </option>
                   ))}
                 </optgroup>
-                <optgroup label="NVIDIA NIM — Live Free (Nemotron 120B / GLM / Qwen4)">
+                <optgroup label={isAr ? 'NVIDIA NIM — مجاني (Nemotron 120B / GLM / Qwen4)' : 'NVIDIA NIM — Live Free (Nemotron 120B / GLM / Qwen4)'}>
                   {AI_MODEL_CATALOG.filter((m) => m.provider === 'nvidia').map((m) => (
                     <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
                       {isAr ? m.labelAr : m.label}
                     </option>
                   ))}
                 </optgroup>
-                <optgroup label="OpenCode — Free* (App-Gated) & Credits/BYOK">
+                <optgroup label={isAr ? 'OpenCode — مجاني* (مقيد) ورصيد/BYOK' : 'OpenCode — Free* (App-Gated) & Credits/BYOK'}>
                   {AI_MODEL_CATALOG.filter((m) => m.provider === 'opencode').map((m) => (
                     <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
                       {isAr ? m.labelAr : m.label}
                     </option>
                   ))}
                 </optgroup>
-                <optgroup label="Google Gemini">
+                <optgroup label={isAr ? 'Google Gemini' : 'Google Gemini'}>
                   {AI_MODEL_CATALOG.filter((m) => m.provider === 'gemini').map((m) => (
                     <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
                       {isAr ? m.labelAr : m.label}
                     </option>
                   ))}
                 </optgroup>
-                <optgroup label="Local Engine">
+                <optgroup label={isAr ? 'المحرك المحلي (بدون API)' : 'Local Engine'}>
                   {AI_MODEL_CATALOG.filter((m) => m.provider === 'deterministic').map((m) => (
                     <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
                       {isAr ? m.labelAr : m.label}
@@ -1339,8 +1485,11 @@ export function DecisionRail({
             {/* Structured Bull / Bear / Key Risk AI Thesis */}
             {analysis.aiThesis &&
               (analysis.aiThesis.bullCaseAr ||
+                analysis.aiThesis.bullCaseEn ||
                 analysis.aiThesis.bearCaseAr ||
+                analysis.aiThesis.bearCaseEn ||
                 analysis.aiThesis.keyRiskAr ||
+                analysis.aiThesis.keyRiskEn ||
                 analysis.aiThesis.hallucinationGuarded) && (
                 <div className="rounded-xl border border-[#24242d] bg-[#0a0a0e] p-3 space-y-2 text-[11px]">
                   <div className="flex flex-wrap items-center justify-between gap-1.5">

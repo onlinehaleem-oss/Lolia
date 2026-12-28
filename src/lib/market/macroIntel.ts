@@ -75,10 +75,25 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
-const newsCache: { entry: CacheEntry<NewsFilterSnapshot> | null } = { entry: null };
+const rawNewsCache: { entry: CacheEntry<RawEvent[]> | null } = { entry: null };
 const goldMacroCache: { entry: CacheEntry<GoldMacroSnapshot> | null } = { entry: null };
 const btcDerivCache: { entry: CacheEntry<BtcDerivativesSnapshot> | null } = { entry: null };
 const mtfCache = new Map<string, CacheEntry<MtfBiasItem[]>>();
+
+function resolveNy0830UtcMs(dateStr: string): number {
+  // DST-safe: 08:30 America/New_York is 12:30 UTC in EDT (-4) and 13:30 UTC in EST (-5)
+  const probe = new Date(`${dateStr}T12:30:00Z`);
+  const nyParts = new Intl.DateTimeFormat('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'America/New_York',
+  }).formatToParts(probe);
+  const nyHour = Number(nyParts.find((p) => p.type === 'hour')?.value ?? 8) % 24;
+  return nyHour === 8
+    ? Date.parse(`${dateStr}T12:30:00Z`)
+    : Date.parse(`${dateStr}T13:30:00Z`);
+}
 
 export function evaluateNewsBlackout(
   events: RawEvent[],
@@ -109,7 +124,10 @@ export function evaluateNewsBlackout(
     .filter((e) => e.minutesUntil > -windowMinutes && e.minutesUntil <= 72 * 60)
     .slice(0, 5);
 
-  const nextEvent = upcoming.find((e) => e.minutesUntil > windowMinutes) ?? upcoming[0] ?? null;
+  const nextEvent =
+    upcoming.find((e) => e.minutesUntil > windowMinutes) ??
+    upcoming.find((e) => e.minutesUntil > 0) ??
+    null;
 
   if (activeEvent) {
     const absMin = Math.abs(activeEvent.minutesUntil);
@@ -198,11 +216,13 @@ export function classifyBtcOrderFlow(params: {
 }
 
 async function fetchNewsSnapshot(): Promise<NewsFilterSnapshot> {
-  if (newsCache.entry && Date.now() < newsCache.entry.expiresAt) {
-    return newsCache.entry.value;
+  if (rawNewsCache.entry && Date.now() < rawNewsCache.entry.expiresAt) {
+    // Re-evaluate blackout window fresh against Date.now() on every call!
+    return evaluateNewsBlackout(rawNewsCache.entry.value, Date.now());
   }
 
   const events: RawEvent[] = [];
+  let fetchedAny = false;
 
   // Primary: Forex Factory weekly JSON
   try {
@@ -212,6 +232,7 @@ async function fetchNewsSnapshot(): Promise<NewsFilterSnapshot> {
       cache: 'no-store',
     });
     if (res.ok) {
+      fetchedAny = true;
       const list = (await res.json()) as Array<{
         title?: string;
         country?: string;
@@ -254,6 +275,7 @@ async function fetchNewsSnapshot(): Promise<NewsFilterSnapshot> {
         },
       );
       if (res.ok) {
+        fetchedAny = true;
         const body = (await res.json()) as {
           events?: Array<{
             title?: string;
@@ -269,11 +291,9 @@ async function fetchNewsSnapshot(): Promise<NewsFilterSnapshot> {
             item.date &&
             item.title
           ) {
-            // Only treat full timestamp entries as exact blackout triggers; date-only -> 13:30 UTC US macro slot
-            const iso = item.date.includes('T')
-              ? item.date
-              : `${item.date}T13:30:00Z`;
-            const ms = Date.parse(iso);
+            const ms = item.date.includes('T')
+              ? Date.parse(item.date)
+              : resolveNy0830UtcMs(item.date);
             if (Number.isFinite(ms)) {
               events.push({
                 title: item.title,
@@ -286,13 +306,15 @@ async function fetchNewsSnapshot(): Promise<NewsFilterSnapshot> {
         }
       }
     } catch {
-      // Return empty clear snapshot
+      // Short retry TTL below when both feeds fail
     }
   }
 
-  const snap = evaluateNewsBlackout(events);
-  newsCache.entry = { value: snap, expiresAt: Date.now() + 5 * 60_000 };
-  return snap;
+  rawNewsCache.entry = {
+    value: events,
+    expiresAt: Date.now() + (fetchedAny ? 5 * 60_000 : 60_000),
+  };
+  return evaluateNewsBlackout(events, Date.now());
 }
 
 async function fetchYahooQuote(symbol: string): Promise<{
@@ -303,7 +325,10 @@ async function fetchYahooQuote(symbol: string): Promise<{
     const res = await fetch(
       `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=15m`,
       {
-        headers: { Accept: 'application/json' },
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0',
+        },
         signal: AbortSignal.timeout(6_000),
         cache: 'no-store',
       },
@@ -336,7 +361,7 @@ async function fetchYahooQuote(symbol: string): Promise<{
       meta.chartPreviousClose > 0
         ? meta.chartPreviousClose
         : null;
-    if (base === null || base === price) {
+    if (base === null) {
       const closes = (result?.indicators?.quote?.[0]?.close ?? []).filter(
         (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0,
       );
@@ -352,50 +377,45 @@ async function fetchYahooQuote(symbol: string): Promise<{
 }
 
 async function fetchGoldMacro(paxgPrice?: number | null): Promise<GoldMacroSnapshot> {
-  if (
-    goldMacroCache.entry &&
-    Date.now() < goldMacroCache.entry.expiresAt
-  ) {
-    const cached = goldMacroCache.entry.value;
-    if (paxgPrice && cached.comexGoldPrice && cached.comexGoldPrice > 0) {
-      return {
-        ...cached,
-        paxgSpreadPercent: Number(
-          (((paxgPrice - cached.comexGoldPrice) / cached.comexGoldPrice) * 100).toFixed(2),
-        ),
-      };
-    }
-    return cached;
+  let baseSnap: GoldMacroSnapshot;
+  if (goldMacroCache.entry && Date.now() < goldMacroCache.entry.expiresAt) {
+    baseSnap = goldMacroCache.entry.value;
+  } else {
+    const [dxy, gc] = await Promise.all([
+      fetchYahooQuote('DX-Y.NYB'),
+      fetchYahooQuote('GC=F'),
+    ]);
+
+    const dxyBias: GoldMacroSnapshot['dxyBias'] =
+      dxy.changePercent === null
+        ? 'FLAT'
+        : dxy.changePercent >= 0.08
+          ? 'UP'
+          : dxy.changePercent <= -0.08
+            ? 'DOWN'
+            : 'FLAT';
+
+    baseSnap = {
+      dxyPrice: dxy.price,
+      dxyChangePercent: dxy.changePercent,
+      dxyBias,
+      comexGoldPrice: gc.price,
+      paxgSpreadPercent: null, // Never store caller-supplied spread in shared cache
+    };
+    goldMacroCache.entry = { value: baseSnap, expiresAt: Date.now() + 60_000 };
   }
 
-  const [dxy, gc] = await Promise.all([
-    fetchYahooQuote('DX-Y.NYB'),
-    fetchYahooQuote('GC=F'),
-  ]);
-
-  const dxyBias: GoldMacroSnapshot['dxyBias'] =
-    dxy.changePercent === null
-      ? 'FLAT'
-      : dxy.changePercent >= 0.08
-        ? 'UP'
-        : dxy.changePercent <= -0.08
-          ? 'DOWN'
-          : 'FLAT';
-
   const paxgSpreadPercent =
-    paxgPrice && gc.price && gc.price > 0
-      ? Number((((paxgPrice - gc.price) / gc.price) * 100).toFixed(2))
+    paxgPrice && baseSnap.comexGoldPrice && baseSnap.comexGoldPrice > 0
+      ? Number(
+          (((paxgPrice - baseSnap.comexGoldPrice) / baseSnap.comexGoldPrice) * 100).toFixed(2),
+        )
       : null;
 
-  const snap: GoldMacroSnapshot = {
-    dxyPrice: dxy.price,
-    dxyChangePercent: dxy.changePercent,
-    dxyBias,
-    comexGoldPrice: gc.price,
+  return {
+    ...baseSnap,
     paxgSpreadPercent,
   };
-  goldMacroCache.entry = { value: snap, expiresAt: Date.now() + 60_000 };
-  return snap;
 }
 
 async function fetchBtcDerivatives(): Promise<BtcDerivativesSnapshot> {
@@ -478,7 +498,7 @@ async function fetchMtfMatrix(symbol: SymbolId): Promise<MtfBiasItem[]> {
 
   const tfs: Array<'5m' | '15m' | '1h' | '4h'> = ['5m', '15m', '1h', '4h'];
   const results = await Promise.allSettled(
-    tfs.map((tf) => getMarketCandles(symbol, tf, 60)),
+    tfs.map((tf) => getMarketCandles(symbol, tf, 150)),
   );
 
   const matrix: MtfBiasItem[] = tfs.map((tf, i) => {

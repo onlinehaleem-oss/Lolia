@@ -1,8 +1,8 @@
 import type { Candle } from './types';
 
-// Curated 44-candle XAUUSD M5 DB × FVG scenario matching the reference playbook:
+// Curated 41-candle XAUUSD M5 DB × FVG scenario matching the reference playbook:
 // Downtrend (2x BOS) -> Double Bottom (~4308) -> Trendline Break -> CHoCH -> FVG (4323-4329) -> Retest -> Entry 4329 / SL 4305 / TP1 4353 / TP2 4372 -> Rally to 4373
-const BASE_TIME = Math.floor(new Date('2026-12-26T13:00:00Z').getTime() / 1000); // 15:00 Cairo
+const BASE_TIME = Math.floor(new Date('2026-12-24T13:00:00Z').getTime() / 1000); // Thu 15:00 Cairo (London/NY Overlap, past timestamp)
 
 const RAW_BARS: Array<[number, number, number, number]> = [
   // [open, high, low, close]

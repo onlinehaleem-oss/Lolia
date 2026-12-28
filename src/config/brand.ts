@@ -8,7 +8,7 @@ export const BRAND = {
     'https://supabase.com/dashboard/project/noatemyctojbrmeelgie',
   ctaLabelAr: 'انضم لقناة التوصيات',
   ctaLabelEn: 'Join Signal Channel',
-  ctaUrl: 'https://t.me/',
+  ctaUrl: process.env.NEXT_PUBLIC_CTA_URL || '',
   disclaimerAr: 'مش نصيحة مالية – إدارة مخاطر أولاً',
   disclaimerEn: 'Not financial advice — risk management first',
   taglineAr: 'رادار الهيكل والسيولة المباشر · ذهب × بيتكوين',

@@ -31,6 +31,7 @@ import type {
   JournalStats,
 } from '@/lib/journal/analytics';
 import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
+import { loadUiTabs, updateUiTabsClient } from '@/lib/prefs/viewPrefs';
 
 interface CoachReport {
   ok: boolean;
@@ -148,7 +149,15 @@ export function JournalBacktestDrawer({
 }: JournalBacktestDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdropRef = useRef(false);
   const [tab, setTab] = useState<'journal' | 'backtest' | 'signals'>('journal');
+  const handleSelectTab = (next: 'journal' | 'backtest' | 'signals') => {
+    setTab(next);
+    updateUiTabsClient({ journalTab: next });
+  };
+  useEffect(() => {
+    setTab(loadUiTabs().journalTab);
+  }, []);
   const [btResult, setBtResult] = useState<BacktestSummary | null>(null);
   const [signals, setSignals] = useState<GradedSignalRow[]>([]);
   const [scoreboard, setScoreboard] = useState<AccuracyScoreboard | null>(null);
@@ -158,10 +167,17 @@ export function JournalBacktestDrawer({
   const [coachReport, setCoachReport] = useState<CoachReport | null>(null);
   const [ruleAdded, setRuleAdded] = useState(false);
 
+  // Clear instant backtest summary when symbol or timeframe changes
   useEffect(() => {
-    if (!open || tab !== 'signals') return;
+    setBtResult(null);
+  }, [symbol, timeframe]);
+
+  // Load graded signals whenever the drawer opens so AI Coach always sees live signals
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
     setSignalsLoading(true);
-    void fetch('/api/signals?limit=30&grade=1')
+    void fetch('/api/signals?limit=30&grade=1', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
       .then(
         (
@@ -170,13 +186,19 @@ export function JournalBacktestDrawer({
             scoreboard?: AccuracyScoreboard | null;
           } | null,
         ) => {
+          if (controller.signal.aborted) return;
           if (d?.signals) setSignals(d.signals);
           if (d?.scoreboard !== undefined) setScoreboard(d.scoreboard);
         },
       )
       .catch(() => {})
-      .finally(() => setSignalsLoading(false));
-  }, [open, tab]);
+      .finally(() => {
+        if (!controller.signal.aborted) setSignalsLoading(false);
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [open]);
 
   const handleRunCoach = async () => {
     setCoachLoading(true);
@@ -270,19 +292,24 @@ export function JournalBacktestDrawer({
   return (
     <dialog
       ref={dialogRef}
+      aria-labelledby="journal-drawer-title"
       onClose={onClose}
+      onPointerDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === dialogRef.current;
+      }}
       onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+        if (pointerDownOnBackdropRef.current && e.target === dialogRef.current) onClose();
+        pointerDownOnBackdropRef.current = false;
       }}
       className="status-dialog m-auto max-w-2xl"
     >
-      <div className="max-h-[88vh] overflow-y-auto p-5">
+      <div className="max-h-[88dvh] overflow-y-auto p-5">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-[#1e1e22] pb-3">
           <div className="flex items-center gap-2">
             <BarChart3 className="h-5 w-5 text-[#F5B82E]" />
             <div>
-              <h2 className="text-base font-bold text-white">
+              <h2 id="journal-drawer-title" className="text-base font-bold text-white">
                 {isAr
                   ? 'سجل الصفقات واختبار الاستراتيجية'
                   : 'Trade Journal & Instant Backtest'}
@@ -305,10 +332,16 @@ export function JournalBacktestDrawer({
         </div>
 
         {/* Tabs */}
-        <div className="mt-3 grid grid-cols-3 gap-1 rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-1 text-xs font-bold">
+        <div
+          role="tablist"
+          aria-label={isAr ? 'أقسام سجل الصفقات' : 'Journal drawer tabs'}
+          className="mt-3 grid grid-cols-3 gap-1 rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-1 text-xs font-bold"
+        >
           <button
             type="button"
-            onClick={() => setTab('journal')}
+            role="tab"
+            aria-selected={tab === 'journal'}
+            onClick={() => handleSelectTab('journal')}
             className={`rounded-lg py-2 transition cursor-pointer ${
               tab === 'journal'
                 ? 'bg-[#F5B82E] text-[#060606]'
@@ -319,7 +352,9 @@ export function JournalBacktestDrawer({
           </button>
           <button
             type="button"
-            onClick={() => setTab('backtest')}
+            role="tab"
+            aria-selected={tab === 'backtest'}
+            onClick={() => handleSelectTab('backtest')}
             className={`rounded-lg py-2 transition cursor-pointer ${
               tab === 'backtest'
                 ? 'bg-[#F5B82E] text-[#060606]'
@@ -330,7 +365,9 @@ export function JournalBacktestDrawer({
           </button>
           <button
             type="button"
-            onClick={() => setTab('signals')}
+            role="tab"
+            aria-selected={tab === 'signals'}
+            onClick={() => handleSelectTab('signals')}
             className={`inline-flex items-center justify-center gap-1 rounded-lg py-2 transition cursor-pointer ${
               tab === 'signals'
                 ? 'bg-[#F5B82E] text-[#060606]'

@@ -5,11 +5,42 @@ import { isSupabaseConfigured } from '@/lib/supabase/config';
 import { createServerSupabaseClient } from '@/lib/supabase/server';
 
 const loginSchema = z.object({
-  email: z.string().email(),
-  password: z.string().min(1),
+  email: z.string().email().max(254),
+  password: z.string().min(1).max(256),
 });
 
+const RATE_WINDOW_MS = 5 * 60_000;
+const RATE_MAX_ATTEMPTS = 15;
+const attemptsByIp = new Map<string, number[]>();
+
+function isRateLimited(ip: string): boolean {
+  const now = Date.now();
+  if (attemptsByIp.size > 500) attemptsByIp.clear();
+  const list = (attemptsByIp.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  if (list.length >= RATE_MAX_ATTEMPTS) {
+    attemptsByIp.set(ip, list);
+    return true;
+  }
+  list.push(now);
+  attemptsByIp.set(ip, list);
+  return false;
+}
+
 export async function POST(request: Request) {
+  const ip =
+    request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    request.headers.get('x-real-ip')?.trim() ||
+    'unknown';
+  if (isRateLimited(ip)) {
+    return NextResponse.json(
+      {
+        error: 'محاولات كثيرة جداً — انتظر بضع دقائق وحاول مرة أخرى',
+        errorEn: 'Too many login attempts — please try again shortly',
+      },
+      { status: 429 },
+    );
+  }
+
   const raw = await request.json().catch(() => null);
   const parsed = loginSchema.safeParse(raw);
 
@@ -23,19 +54,7 @@ export async function POST(request: Request) {
     );
   }
 
-  const normalizedEmail = parsed.data.email.trim().toLowerCase();
-
-  // Strictly block any email other than the single authorized owner account
-  if (!isAllowedEmail(normalizedEmail)) {
-    return NextResponse.json(
-      {
-        error: 'هذا الحساب غير مصرح له بالدخول',
-        errorEn: 'This account is not authorized',
-      },
-      { status: 403 },
-    );
-  }
-
+  // Check service configuration before email allowlist to prevent enumeration
   if (!isSupabaseConfigured()) {
     return NextResponse.json(
       {
@@ -43,6 +62,19 @@ export async function POST(request: Request) {
         errorEn: 'Authentication service is not configured',
       },
       { status: 503 },
+    );
+  }
+
+  const normalizedEmail = parsed.data.email.trim().toLowerCase();
+
+  // Uniform 401 prevents account enumeration oracle
+  if (!isAllowedEmail(normalizedEmail)) {
+    return NextResponse.json(
+      {
+        error: 'بيانات الدخول غير صحيحة',
+        errorEn: 'Invalid email or password',
+      },
+      { status: 401 },
     );
   }
 
@@ -62,7 +94,10 @@ export async function POST(request: Request) {
     password: parsed.data.password,
   });
 
-  if (error || !data.user) {
+  if (error || !data.user || !isAllowedEmail(data.user.email)) {
+    if (data.user && !isAllowedEmail(data.user.email)) {
+      await supabase.auth.signOut({ scope: 'local' }).catch(() => {});
+    }
     return NextResponse.json(
       {
         error: 'بيانات الدخول غير صحيحة',
@@ -72,17 +107,7 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!isAllowedEmail(data.user.email)) {
-    await supabase.auth.signOut();
-    return NextResponse.json(
-      {
-        error: 'هذا الحساب غير مصرح له بالدخول',
-        errorEn: 'This account is not authorized',
-      },
-      { status: 403 },
-    );
-  }
-
+  attemptsByIp.delete(ip);
   return NextResponse.json({
     ok: true,
     user: { email: data.user.email },

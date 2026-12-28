@@ -24,7 +24,12 @@ export async function createServerSupabaseClient(): Promise<SupabaseClient | nul
         setAll(cookiesToSet) {
           try {
             cookiesToSet.forEach(({ name, value, options }) => {
-              cookieStore.set(name, value, options);
+              cookieStore.set(name, value, {
+                ...options,
+                httpOnly: true,
+                sameSite: 'lax',
+                secure: process.env.NODE_ENV === 'production',
+              });
             });
           } catch {
             // Safe to ignore when called from Server Components

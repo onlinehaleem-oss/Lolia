@@ -21,6 +21,10 @@ import {
 } from '@/lib/backtest/smcBacktester';
 import type { StrategyModule } from '@/lib/knowledge/types';
 import type { SymbolId, Timeframe } from '@/lib/market/types';
+import {
+  loadBacktestStudioPrefs,
+  saveBacktestStudioPrefs,
+} from '@/lib/prefs/viewPrefs';
 
 type CompareMode = 'none' | 'baseline' | 'assets' | 'timeframes';
 
@@ -227,6 +231,11 @@ export function BacktestStudioDrawer({
 }: BacktestStudioDrawerProps) {
   const isAr = lang === 'ar';
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdropRef = useRef(false);
+  const runAbortRef = useRef<AbortController | null>(null);
+  const lastAppliedInitialIdRef = useRef<string | null>(null);
+  const lastRunSigRef = useRef<string | null>(null);
+  const hasUserPrefsRef = useRef(false);
 
   const [config, setConfig] = useState<BacktestFilterConfig>({
     ...DEFAULT_BACKTEST_CONFIG,
@@ -236,11 +245,20 @@ export function BacktestStudioDrawer({
   const [selectedStrategyId, setSelectedStrategyId] = useState<string>('');
   const [hints, setHints] = useState<{ ar: string[]; en: string[] }>({ ar: [], en: [] });
   const [compareMode, setCompareMode] = useState<CompareMode>('baseline');
+  const [btHydrated, setBtHydrated] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<BacktestStudioResult | null>(null);
   const [comparisons, setComparisons] = useState<ComparisonItem[]>([]);
   const [latencyMs, setLatencyMs] = useState<number>(0);
+
+  const currentSig = useMemo(
+    () => JSON.stringify({ config, compareMode, selectedStrategyId }),
+    [config, compareMode, selectedStrategyId],
+  );
+  const isResultStale = Boolean(
+    result && lastRunSigRef.current && lastRunSigRef.current !== currentSig,
+  );
 
   const userStrategies = useMemo(
     () => strategies.filter((s) => !s.builtin),
@@ -255,6 +273,43 @@ export function BacktestStudioDrawer({
     [strategies, selectedStrategyId],
   );
 
+  // Restore saved Backtest Studio options once on client mount
+  useEffect(() => {
+    const saved = loadBacktestStudioPrefs();
+    if (saved) {
+      hasUserPrefsRef.current = true;
+      setConfig(saved.config);
+      setCompareMode(saved.compareMode);
+      setSelectedStrategyId(saved.selectedStrategyId);
+    }
+    setBtHydrated(true);
+  }, []);
+
+  // Keep auto-mapped rule hint pills visible when selectedStrategyId resolves from saved prefs
+  useEffect(() => {
+    if (!selectedStrategyId || hints.ar.length > 0) return;
+    const strat = strategies.find((s) => s.id === selectedStrategyId);
+    if (!strat) return;
+    const inferred = inferPresetFromStrategy(strat, config);
+    setHints({ ar: inferred.matchedHintsAr, en: inferred.matchedHintsEn });
+  }, [selectedStrategyId, strategies, hints.ar.length, config]);
+
+  // Auto-save Backtest Studio selections only after hydration and explicit prefs exist
+  useEffect(() => {
+    if (!btHydrated || !hasUserPrefsRef.current) return;
+    saveBacktestStudioPrefs({
+      config,
+      compareMode,
+      selectedStrategyId,
+    });
+  }, [btHydrated, config, compareMode, selectedStrategyId]);
+
+  useEffect(() => {
+    return () => {
+      runAbortRef.current?.abort();
+    };
+  }, []);
+
   useEffect(() => {
     const d = dialogRef.current;
     if (!d) return;
@@ -262,24 +317,46 @@ export function BacktestStudioDrawer({
     else if (!open && d.open) d.close();
   }, [open]);
 
-  // Apply pre-selected strategy when opened from Strategy Brain
+  // Apply pre-selected strategy once per open session when opened from Strategy Brain;
+  // otherwise keep the user's saved Backtest Studio options untouched!
   useEffect(() => {
-    if (!open) return;
-    if (initialStrategyId) {
+    if (!open) {
+      lastAppliedInitialIdRef.current = null;
+      return;
+    }
+    if (!btHydrated) return;
+    const syncedTf: Timeframe = timeframe === '1m' ? '5m' : timeframe;
+    if (initialStrategyId && lastAppliedInitialIdRef.current !== initialStrategyId) {
       const strat = strategies.find((s) => s.id === initialStrategyId);
       if (strat) {
         const inferred = inferPresetFromStrategy(strat, {
           symbol,
-          timeframe: timeframe === '1m' ? '5m' : timeframe,
+          timeframe: syncedTf,
         });
+        hasUserPrefsRef.current = true;
+        lastAppliedInitialIdRef.current = initialStrategyId;
         setSelectedStrategyId(strat.id);
         setConfig(inferred.config);
         setHints({ ar: inferred.matchedHintsAr, en: inferred.matchedHintsEn });
+        return;
       }
     }
-  }, [open, initialStrategyId, strategies, symbol, timeframe]);
+    if (!hasUserPrefsRef.current) {
+      setConfig((prev) => ({
+        ...prev,
+        symbol,
+        timeframe: syncedTf,
+      }));
+    }
+  }, [open, btHydrated, initialStrategyId, strategies, symbol, timeframe]);
+
+  const updateConfig = (updater: (prev: BacktestFilterConfig) => BacktestFilterConfig) => {
+    hasUserPrefsRef.current = true;
+    setConfig(updater);
+  };
 
   const handleSelectStrategy = (id: string) => {
+    hasUserPrefsRef.current = true;
     setSelectedStrategyId(id);
     if (!id) {
       setHints({ ar: [], en: [] });
@@ -303,15 +380,27 @@ export function BacktestStudioDrawer({
   };
 
   const handleRun = async () => {
+    runAbortRef.current?.abort();
+    const controller = new AbortController();
+    runAbortRef.current = controller;
+    const runSig = currentSig;
     setLoading(true);
     setError(null);
     try {
       const res = await fetch('/api/backtest/studio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ config, compareMode }),
+        signal: controller.signal,
+        body: JSON.stringify({
+          config,
+          compareMode,
+          ...(selectedStrategy && !selectedStrategy.builtin
+            ? { strategy: selectedStrategy }
+            : {}),
+        }),
       });
       const body = (await res.json()) as StudioApiResponse;
+      if (controller.signal.aborted) return;
       if (!res.ok || !body.ok || !body.primary) {
         setError(
           body.error ||
@@ -319,18 +408,23 @@ export function BacktestStudioDrawer({
         );
         return;
       }
+      lastRunSigRef.current = runSig;
       setResult(body.primary);
       setComparisons(body.comparisons ?? []);
       setLatencyMs(body.latencyMs ?? 0);
     } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
       setError(err instanceof Error ? err.message : 'Network error');
     } finally {
-      setLoading(false);
+      if (runAbortRef.current === controller) {
+        runAbortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 
   const toggleBool = (key: keyof BacktestFilterConfig) => {
-    setConfig((prev) => ({ ...prev, [key]: !prev[key] }));
+    updateConfig((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
   const baselineEq =
@@ -343,9 +437,14 @@ export function BacktestStudioDrawer({
   return (
     <dialog
       ref={dialogRef}
+      aria-labelledby="bt-studio-title"
       onClose={onClose}
+      onPointerDown={(e) => {
+        pointerDownOnBackdropRef.current = e.target === dialogRef.current;
+      }}
       onClick={(e) => {
-        if (e.target === dialogRef.current) onClose();
+        if (pointerDownOnBackdropRef.current && e.target === dialogRef.current) onClose();
+        pointerDownOnBackdropRef.current = false;
       }}
       className="status-dialog dialog-wide m-auto"
     >
@@ -357,7 +456,7 @@ export function BacktestStudioDrawer({
               <FlaskConical className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <h2 className="truncate text-sm font-extrabold text-white sm:text-base">
+              <h2 id="bt-studio-title" className="truncate text-sm font-extrabold text-white sm:text-base">
                 {isAr
                   ? 'مختبر اختبار الاستراتيجيات المتقدّم (Backtest Studio)'
                   : 'Advanced Strategy Backtest Studio'}
@@ -457,7 +556,7 @@ export function BacktestStudioDrawer({
               <select
                 value={config.symbol}
                 onChange={(e) =>
-                  setConfig((p) => ({ ...p, symbol: e.target.value as SymbolId }))
+                  updateConfig((p) => ({ ...p, symbol: e.target.value as SymbolId }))
                 }
                 className="min-h-[40px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 text-xs font-bold text-white focus:border-[#F5B82E] focus:outline-none"
               >
@@ -473,7 +572,7 @@ export function BacktestStudioDrawer({
               <select
                 value={config.timeframe}
                 onChange={(e) =>
-                  setConfig((p) => ({ ...p, timeframe: e.target.value as Timeframe }))
+                  updateConfig((p) => ({ ...p, timeframe: e.target.value as Timeframe }))
                 }
                 className="min-h-[40px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 font-mono text-xs font-bold text-white focus:border-[#F5B82E] focus:outline-none"
               >
@@ -491,7 +590,7 @@ export function BacktestStudioDrawer({
               <select
                 value={config.bars}
                 onChange={(e) =>
-                  setConfig((p) => ({
+                  updateConfig((p) => ({
                     ...p,
                     bars: Number(e.target.value) as BacktestFilterConfig['bars'],
                   }))
@@ -511,7 +610,10 @@ export function BacktestStudioDrawer({
               </span>
               <select
                 value={compareMode}
-                onChange={(e) => setCompareMode(e.target.value as CompareMode)}
+                onChange={(e) => {
+                  hasUserPrefsRef.current = true;
+                  setCompareMode(e.target.value as CompareMode);
+                }}
                 className="min-h-[40px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 text-xs font-bold text-white focus:border-[#F5B82E] focus:outline-none"
               >
                 <option value="none">{isAr ? 'بدون مقارنة' : 'Single Run'}</option>
@@ -534,9 +636,11 @@ export function BacktestStudioDrawer({
                 { key: 'requireDisciplineGate', ar: 'بوابة الانضباط', en: 'Discipline Gate' },
                 { key: 'requireOrderBlock', ar: 'Order Block', en: 'Order Block' },
                 { key: 'requireFvg', ar: 'فجوة FVG', en: 'FVG Confluence' },
+                { key: 'requireLiquiditySweep', ar: 'سحب السيولة ($$)', en: 'Liquidity Sweep' },
+                { key: 'requireRejectionConfirm', ar: 'شمعة التأكيد / MS', en: 'Confirm / MS' },
                 { key: 'requirePremiumDiscount', ar: 'خصم/علاوة P/D', en: 'Prem / Discount' },
                 { key: 'breakevenAtTp1', ar: 'تأمين TP1 (BE)', en: 'TP1 Breakeven' },
-                { key: 'requireActionableVerdict', ar: 'إشارات ENTER فقط', en: 'ENTER Only (Sniper)' },
+                { key: 'requireActionableVerdict', ar: 'إشارات ENTER فقط', en: 'ENTER Only (Live)' },
               ] as const
             ).map((f) => {
               const active = Boolean(config[f.key]);
@@ -563,7 +667,29 @@ export function BacktestStudioDrawer({
           </div>
 
           {/* Fine Tuning Row */}
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+            <label className="space-y-1 col-span-2 sm:col-span-1">
+              <span className="text-[10px] font-semibold text-[#a1a1aa]">
+                {isAr ? 'وضع التنفيذ' : 'Execution Mode'}
+              </span>
+              <select
+                value={config.executionMode ?? 'REALISTIC_LIMIT'}
+                onChange={(e) =>
+                  updateConfig((p) => ({
+                    ...p,
+                    executionMode: e.target.value as BacktestFilterConfig['executionMode'],
+                  }))
+                }
+                className="min-h-[38px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 text-xs font-bold text-white"
+              >
+                <option value="REALISTIC_LIMIT">
+                  {isAr ? 'Limit حقيقي (FVG/OB)' : 'Realistic Limit'}
+                </option>
+                <option value="NEXT_BAR_OPEN">
+                  {isAr ? 'سوق فوري (افتتاح الشمعة)' : 'Market (Next Open)'}
+                </option>
+              </select>
+            </label>
             <label className="space-y-1">
               <span className="text-[10px] font-semibold text-[#a1a1aa]">
                 {isAr ? 'حد البوابة' : 'Min Gate'}
@@ -571,7 +697,7 @@ export function BacktestStudioDrawer({
               <select
                 value={config.minGateScore}
                 onChange={(e) =>
-                  setConfig((p) => ({ ...p, minGateScore: Number(e.target.value) }))
+                  updateConfig((p) => ({ ...p, minGateScore: Number(e.target.value) }))
                 }
                 className="min-h-[38px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 font-mono text-xs text-white"
               >
@@ -588,9 +714,14 @@ export function BacktestStudioDrawer({
               </span>
               <select
                 value={config.minRiskReward}
-                onChange={(e) =>
-                  setConfig((p) => ({ ...p, minRiskReward: Number(e.target.value) }))
-                }
+                onChange={(e) => {
+                  const nextMin = Number(e.target.value);
+                  updateConfig((p) => ({
+                    ...p,
+                    minRiskReward: nextMin,
+                    maxRiskRewardCap: Math.max(p.maxRiskRewardCap, nextMin),
+                  }));
+                }}
                 className="min-h-[38px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 font-mono text-xs text-white"
               >
                 <option value={1.5}>1 : 1.5</option>
@@ -605,14 +736,26 @@ export function BacktestStudioDrawer({
               </span>
               <select
                 value={config.maxRiskRewardCap}
-                onChange={(e) =>
-                  setConfig((p) => ({ ...p, maxRiskRewardCap: Number(e.target.value) }))
-                }
+                onChange={(e) => {
+                  const nextCap = Number(e.target.value);
+                  updateConfig((p) => ({
+                    ...p,
+                    maxRiskRewardCap: nextCap,
+                    minRiskReward: Math.min(p.minRiskReward, nextCap),
+                  }));
+                }}
                 className="min-h-[38px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 font-mono text-xs text-white"
               >
+                <option value={2}>1 : 2.0</option>
                 <option value={2.5}>1 : 2.5</option>
+                <option value={3}>1 : 3.0</option>
                 <option value={3.5}>1 : 3.5</option>
                 <option value={4}>1 : 4.0</option>
+                {![2, 2.5, 3, 3.5, 4].includes(config.maxRiskRewardCap) && (
+                  <option value={config.maxRiskRewardCap}>
+                    1 : {config.maxRiskRewardCap.toFixed(1)}
+                  </option>
+                )}
               </select>
             </label>
 
@@ -623,7 +766,7 @@ export function BacktestStudioDrawer({
               <select
                 value={config.slippageBps}
                 onChange={(e) =>
-                  setConfig((p) => ({ ...p, slippageBps: Number(e.target.value) }))
+                  updateConfig((p) => ({ ...p, slippageBps: Number(e.target.value) }))
                 }
                 className="min-h-[38px] w-full rounded-lg border border-[#2c2c34] bg-[#0a0a0d] px-2.5 font-mono text-xs text-white"
               >
@@ -670,6 +813,16 @@ export function BacktestStudioDrawer({
           {/* Results */}
           {result && vStyle && (
             <div className="space-y-4 border-t border-[#1e1e22] pt-4">
+              {isResultStale && (
+                <div className="flex items-center gap-2 rounded-xl border border-amber-400/50 bg-amber-500/15 px-3 py-2 text-[11px] font-bold text-amber-100">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                  <span>
+                    {isAr
+                      ? 'النتائج المعروضة من إعدادات سابقة — اضغط "تشغيل الاختبار المتقدّم" لتحديثها.'
+                      : 'Displayed results are from previous settings — re-run backtest to update.'}
+                  </span>
+                </div>
+              )}
               {/* Verdict Banner */}
               <div
                 className={`flex flex-col gap-2 rounded-xl border p-3 sm:flex-row sm:items-center sm:justify-between ${vStyle.cls}`}
@@ -692,14 +845,68 @@ export function BacktestStudioDrawer({
                   </div>
                 </div>
                 <div
-                  className="font-mono text-[10px] opacity-80 whitespace-nowrap"
+                  className="font-mono text-[10px] opacity-85 whitespace-nowrap"
                   dir="ltr"
                 >
-                  {result.barsScanned} bars · {fmtDate(result.startTime)} →{' '}
-                  {fmtDate(result.endTime)}
+                  {result.feedLabel ? `${result.feedLabel} · ` : ''}
+                  HTF {result.htfTimeframeUsed.toUpperCase()} · {result.barsScanned} bars ·{' '}
+                  {fmtDate(result.startTime)} → {fmtDate(result.endTime)}
                   {latencyMs > 0 ? ` · ${latencyMs}ms` : ''}
                 </div>
               </div>
+
+              {/* Execution Parity & Data Depth Notices */}
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span
+                  className={`rounded-lg border px-2.5 py-1 font-bold ${
+                    result.config.requireActionableVerdict
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                      : 'border-[#2e2e38] bg-[#111116] text-[#d4d4d8]'
+                  }`}
+                >
+                  {result.config.requireActionableVerdict
+                    ? isAr
+                      ? '✓ مطابقة إشارات الشارت الحية (ENTER فقط)'
+                      : '✓ Live Chart Signal Parity (ENTER only)'
+                    : isAr
+                      ? 'وضع أبحاث الفلاتر (Setup Research — يشمل WAIT)'
+                      : 'Setup Research Mode (includes WAIT setups)'}
+                </span>
+                <span className="rounded-lg border border-[#F5B82E]/35 bg-[#F5B82E]/10 px-2.5 py-1 font-bold text-[#F5B82E]">
+                  {result.config.executionMode === 'NEXT_BAR_OPEN'
+                    ? isAr
+                      ? 'تنفيذ: سوق فوري (افتتاح الشمعة)'
+                      : 'Fill: Next Bar Open'
+                    : isAr
+                      ? `تنفيذ: Limit حقيقي (${result.fillRatePct}% تفعيل · ${result.unfilledOrders} غير مفعّل)`
+                      : `Fill: Realistic Limit (${result.fillRatePct}% filled · ${result.unfilledOrders} unfilled)`}
+                </span>
+                {result.usedCompiledStrategy && (
+                  <span className="rounded-lg border border-sky-400/40 bg-sky-500/10 px-2.5 py-1 font-bold text-sky-200">
+                    {isAr
+                      ? `محرك الاستراتيجية المجمّع: ${result.compiledStrategyTitle ?? ''}`
+                      : `Compiled Strategy Engine: ${result.compiledStrategyTitle ?? ''}`}
+                  </span>
+                )}
+                {result.config.poiMatchMode === 'OR' &&
+                  result.config.requireOrderBlock &&
+                  result.config.requireFvg && (
+                    <span className="rounded-lg border border-purple-400/40 bg-purple-500/10 px-2.5 py-1 font-bold text-purple-200">
+                      {isAr ? 'شرط POI: OB أو FVG' : 'POI: OB or FVG'}
+                    </span>
+                  )}
+              </div>
+
+              {result.barsScanned < result.requestedBars && (
+                <div className="flex items-center gap-2 rounded-xl border border-amber-400/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>
+                    {isAr
+                      ? `المصدر أعاد ${result.barsScanned} شمعة فقط من أصل ${result.requestedBars} مطلوبة (${result.feedLabel ?? 'Source Limit'}).`
+                      : `Feed returned ${result.barsScanned} of ${result.requestedBars} requested bars (${result.feedLabel ?? 'Source Limit'}).`}
+                  </span>
+                </div>
+              )}
 
               {/* 6 Symmetrical KPI Cards */}
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
@@ -713,7 +920,10 @@ export function BacktestStudioDrawer({
                   {
                     label: isAr ? 'معامل الربح' : 'Profit Factor',
                     val: result.profitFactor.toFixed(2),
-                    sub: result.profitFactor >= 1.4 ? 'Strong' : 'Check',
+                    sub:
+                      result.profitFactor >= 1.4
+                        ? isAr ? 'قوي' : 'Strong'
+                        : isAr ? 'يحتاج مراجعة' : 'Check',
                     cls: result.profitFactor >= 1.4 ? 'text-[#F5B82E]' : 'text-white',
                   },
                   {
@@ -735,9 +945,9 @@ export function BacktestStudioDrawer({
                     cls: result.maxDrawdownR <= 5 ? 'text-amber-200' : 'text-red-300',
                   },
                   {
-                    label: isAr ? 'الصفقات والتتابع' : 'Trades / Streak',
+                    label: isAr ? 'الصفقات والتفعيل' : 'Trades / Fill %',
                     val: String(result.totalTrades),
-                    sub: `W${result.maxWinStreak} / L${result.maxLossStreak}`,
+                    sub: `${result.fillRatePct}% fill · ${result.unfilledOrders} exp`,
                     cls: 'text-white',
                   },
                 ].map((k) => (
@@ -779,31 +989,31 @@ export function BacktestStudioDrawer({
                     role="region"
                     aria-label={isAr ? 'جدول مقارنة الأداء' : 'Backtest comparison table'}
                   >
-                    <table className="stack-mobile font-mono text-[11px]" dir="ltr">
+                    <table className="stack-mobile font-mono text-[11px]" dir={isAr ? 'rtl' : 'ltr'}>
                       <thead className="bg-[#111114] text-[#a1a1aa]">
                         <tr>
-                          <th className="px-3 py-2 text-start">SCENARIO</th>
-                          <th className="px-3 py-2 text-end">TRADES</th>
-                          <th className="px-3 py-2 text-end">WIN %</th>
+                          <th className="px-3 py-2 text-start">{isAr ? 'السيناريو' : 'SCENARIO'}</th>
+                          <th className="px-3 py-2 text-end">{isAr ? 'الصفقات' : 'TRADES'}</th>
+                          <th className="px-3 py-2 text-end">{isAr ? 'النجاح %' : 'WIN %'}</th>
                           <th className="px-3 py-2 text-end">PF</th>
-                          <th className="px-3 py-2 text-end">NET R</th>
-                          <th className="px-3 py-2 text-end">MAX DD</th>
-                          <th className="px-3 py-2 text-center">VERDICT</th>
+                          <th className="px-3 py-2 text-end">{isAr ? 'صافي R' : 'NET R'}</th>
+                          <th className="px-3 py-2 text-end">{isAr ? 'أقصى تراجع' : 'MAX DD'}</th>
+                          <th className="px-3 py-2 text-center">{isAr ? 'الحكم' : 'VERDICT'}</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#18181c]">
                         {comparisons.map((c) => (
                           <tr key={c.id}>
                             <td
-                              data-label="SCENARIO"
+                              data-label={isAr ? 'السيناريو' : 'SCENARIO'}
                               className="px-3 py-2 font-sans font-bold text-white"
                             >
                               {isAr ? c.labelAr : c.labelEn}
                             </td>
-                            <td data-label="TRADES" className="px-3 py-2 text-end tabular-nums">
+                            <td data-label={isAr ? 'الصفقات' : 'TRADES'} className="px-3 py-2 text-end tabular-nums">
                               {c.result.totalTrades}
                             </td>
-                            <td data-label="WIN %" className="px-3 py-2 text-end tabular-nums">
+                            <td data-label={isAr ? 'النجاح %' : 'WIN %'} className="px-3 py-2 text-end tabular-nums">
                               {c.result.winRate}%
                             </td>
                             <td
@@ -813,25 +1023,29 @@ export function BacktestStudioDrawer({
                               {c.result.profitFactor.toFixed(2)}
                             </td>
                             <td
-                              data-label="NET R"
+                              data-label={isAr ? 'صافي R' : 'NET R'}
                               className={`px-3 py-2 text-end font-bold tabular-nums ${
                                 c.result.netR >= 0 ? 'text-emerald-300' : 'text-red-300'
                               }`}
+                              dir="ltr"
                             >
                               {c.result.netR >= 0 ? '+' : ''}
                               {c.result.netR}R
                             </td>
                             <td
-                              data-label="MAX DD"
+                              data-label={isAr ? 'أقصى تراجع' : 'MAX DD'}
                               className="px-3 py-2 text-end text-amber-200 tabular-nums"
+                              dir="ltr"
                             >
                               -{c.result.maxDrawdownR}R
                             </td>
-                            <td data-label="VERDICT" className="px-3 py-2 text-center">
+                            <td data-label={isAr ? 'الحكم' : 'VERDICT'} className="px-3 py-2 text-center">
                               <span
                                 className={`rounded border px-1.5 py-0.5 text-[9px] font-bold ${verdictStyle(c.result.verdict).cls}`}
                               >
-                                {verdictStyle(c.result.verdict).labelEn}
+                                {isAr
+                                  ? verdictStyle(c.result.verdict).labelAr
+                                  : verdictStyle(c.result.verdict).labelEn}
                               </span>
                             </td>
                           </tr>
@@ -888,12 +1102,17 @@ export function BacktestStudioDrawer({
                       { k: 'Killzone', v: result.filteredOutCounts.killzone },
                       { k: 'DeadZone', v: result.filteredOutCounts.deadZone },
                       { k: 'HTF', v: result.filteredOutCounts.htf },
+                      { k: 'Verdict', v: result.filteredOutCounts.verdict },
                       { k: 'Gate', v: result.filteredOutCounts.gate },
+                      { k: 'Sweep', v: result.filteredOutCounts.liquiditySweep },
+                      { k: 'Confirm', v: result.filteredOutCounts.rejection },
                       { k: 'OB', v: result.filteredOutCounts.orderBlock },
                       { k: 'FVG', v: result.filteredOutCounts.fvg },
                       { k: 'P/D', v: result.filteredOutCounts.premiumDiscount },
                       { k: 'R:R', v: result.filteredOutCounts.rr },
                       { k: 'Dir', v: result.filteredOutCounts.direction },
+                      { k: 'Missed/Inv', v: result.filteredOutCounts.missedOrInvalid },
+                      { k: 'Unfilled', v: result.filteredOutCounts.unfilled },
                     ].map((it) => (
                       <span
                         key={it.k}
@@ -929,6 +1148,7 @@ export function BacktestStudioDrawer({
                         <tr>
                           <th className="px-3 py-2 text-start">TIME</th>
                           <th className="px-3 py-2 text-start">SIDE</th>
+                          <th className="px-3 py-2 text-center">FILL</th>
                           <th className="px-3 py-2 text-end">ENTRY → EXIT</th>
                           <th className="px-3 py-2 text-center">GATE</th>
                           <th className="px-3 py-2 text-center">OUTCOME</th>
@@ -950,6 +1170,17 @@ export function BacktestStudioDrawer({
                                 }`}
                               >
                                 {t.side}
+                              </span>
+                            </td>
+                            <td data-label="FILL" className="px-3 py-2 text-center">
+                              <span
+                                className={`rounded px-1.5 py-0.5 text-[9px] font-bold ${
+                                  t.fillType === 'LIMIT'
+                                    ? 'bg-sky-500/15 text-sky-300'
+                                    : 'bg-amber-500/15 text-amber-200'
+                                }`}
+                              >
+                                {t.fillType === 'LIMIT' ? `LIMIT +${t.waitBars}b` : 'MKT'}
                               </span>
                             </td>
                             <td

@@ -3,21 +3,25 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { isAllowedEmail } from '@/lib/auth/allowlist';
 import { isSupabaseConfigured } from '@/lib/supabase/config';
 
-const PUBLIC_PATHS = new Set([
-  '/login',
-  '/api/auth/login',
-  '/api/auth/logout',
-  '/api/health',
+const STATIC_PUBLIC_PATHS = new Set([
   '/manifest.webmanifest',
   '/favicon.ico',
   '/robots.txt',
   '/sitemap.xml',
 ]);
 
+const PUBLIC_PATHS = new Set([
+  '/login',
+  '/api/auth/login',
+  '/api/auth/logout',
+  '/api/health',
+  ...STATIC_PUBLIC_PATHS,
+]);
+
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  if (pathname.startsWith('/_next/') || pathname === '/manifest.webmanifest') {
+  if (pathname.startsWith('/_next/') || STATIC_PUBLIC_PATHS.has(pathname)) {
     return NextResponse.next();
   }
 
@@ -55,7 +59,12 @@ export async function middleware(request: NextRequest) {
           });
           response = NextResponse.next({ request });
           cookiesToSet.forEach(({ name, value, options }) => {
-            response.cookies.set(name, value, options);
+            response.cookies.set(name, value, {
+              ...options,
+              httpOnly: true,
+              sameSite: 'lax',
+              secure: process.env.NODE_ENV === 'production',
+            });
           });
         },
       },
@@ -78,7 +87,12 @@ export async function middleware(request: NextRequest) {
       const url = request.nextUrl.clone();
       url.pathname = '/';
       url.search = '';
-      return NextResponse.redirect(url);
+      const redirectResp = NextResponse.redirect(url);
+      // Preserve rotated Supabase refresh cookies across redirect
+      response.cookies.getAll().forEach((cookie) => {
+        redirectResp.cookies.set(cookie);
+      });
+      return redirectResp;
     }
     return response;
   }
@@ -93,7 +107,11 @@ export async function middleware(request: NextRequest) {
     }
     const url = request.nextUrl.clone();
     url.pathname = '/login';
-    return NextResponse.redirect(url);
+    const redirectResp = NextResponse.redirect(url);
+    response.cookies.getAll().forEach((cookie) => {
+      redirectResp.cookies.set(cookie);
+    });
+    return redirectResp;
   }
 
   return response;

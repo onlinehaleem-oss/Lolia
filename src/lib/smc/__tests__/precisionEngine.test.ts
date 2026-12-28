@@ -248,8 +248,12 @@ describe('LOLIA v7 Precision Engine', () => {
       { time: t0 + 1800, open: 111, high: 122, low: 105, close: 121, volume: 10 },
     ]);
     map.set('BTCUSDT:1h', [
-      { time: t0 + 3600, open: 100, high: 112, low: 98, close: 109, volume: 10 },
-      { time: t0 + 7200, open: 109, high: 110, low: 99, close: 101, volume: 10 },
+      // Bar 0 fills limit entry at 100 (no same-bar TP credit)
+      { time: t0 + 3600, open: 101, high: 104, low: 99, close: 103, volume: 10 },
+      // Bar 1 hits TP1 (110) -> SL moves to BE (100)
+      { time: t0 + 7200, open: 103, high: 112, low: 102, close: 109, volume: 10 },
+      // Bar 2 pulls back to entry BE (100) -> HIT_TP1 (+0.5R)
+      { time: t0 + 10800, open: 109, high: 110, low: 99, close: 101, volume: 10 },
     ]);
 
     const { signals: graded, scoreboard } = gradeSignalsAgainstCandles(signals, map);

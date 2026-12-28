@@ -55,12 +55,14 @@ function indexToX(
   candles: Candle[],
   index: number,
 ): number | null {
-  const logicalX = timeScale.logicalToCoordinate(index as Logical);
-  if (logicalX !== null && Number.isFinite(logicalX)) return logicalX;
+  // Always resolve by timestamp FIRST so overlays never drift after 220+ live bars
   const c = candles[index];
-  if (!c) return null;
-  const tX = timeScale.timeToCoordinate(c.time as UTCTimestamp);
-  return tX !== null && Number.isFinite(tX) ? tX : null;
+  if (c) {
+    const tX = timeScale.timeToCoordinate(c.time as UTCTimestamp);
+    if (tX !== null && Number.isFinite(tX)) return tX;
+  }
+  const logicalX = timeScale.logicalToCoordinate(index as Logical);
+  return logicalX !== null && Number.isFinite(logicalX) ? logicalX : null;
 }
 
 class SmcOverlayRenderer implements IPrimitivePaneRenderer {
@@ -108,28 +110,32 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
           ) {
             const anchorIdx = Math.max(0, data.candles.length - 16);
             const rawX = indexToX(timeScale, data.candles, anchorIdx);
-            const startX =
-              rawX !== null
-                ? Math.max(0, Math.min(rightEdge - 40 * hpr, rawX * hpr))
-                : Math.max(0, rightEdge * 0.65);
-            const boxW = Math.max(2, rightEdge - startX);
+            if (rawX !== null && rawX * hpr >= rightEdge) {
+              // Zone lies completely past right edge while viewing history
+            } else {
+              const startX =
+                rawX !== null
+                  ? Math.max(0, rawX * hpr)
+                  : Math.max(0, rightEdge * 0.65);
+              const boxW = Math.max(2, rightEdge - startX);
 
-            if (startX < rightEdge && boxW > 0) {
-              const profitTop = Math.min(yEntry, yTp2) * vpr;
-              const profitH = Math.max(Math.abs(yTp2 - yEntry) * vpr, 2);
-              const pGrad = ctx.createLinearGradient(startX, 0, rightEdge, 0);
-              pGrad.addColorStop(0, 'rgba(16, 185, 129, 0.03)');
-              pGrad.addColorStop(1, 'rgba(16, 185, 129, 0.13)');
-              ctx.fillStyle = pGrad;
-              ctx.fillRect(startX, profitTop, boxW, profitH);
+              if (startX < rightEdge && boxW > 0) {
+                const profitTop = Math.min(yEntry, yTp2) * vpr;
+                const profitH = Math.max(Math.abs(yTp2 - yEntry) * vpr, 2);
+                const pGrad = ctx.createLinearGradient(startX, 0, rightEdge, 0);
+                pGrad.addColorStop(0, 'rgba(16, 185, 129, 0.03)');
+                pGrad.addColorStop(1, 'rgba(16, 185, 129, 0.13)');
+                ctx.fillStyle = pGrad;
+                ctx.fillRect(startX, profitTop, boxW, profitH);
 
-              const lossTop = Math.min(yEntry, ySl) * vpr;
-              const lossH = Math.max(Math.abs(ySl - yEntry) * vpr, 2);
-              const lGrad = ctx.createLinearGradient(startX, 0, rightEdge, 0);
-              lGrad.addColorStop(0, 'rgba(239, 68, 68, 0.03)');
-              lGrad.addColorStop(1, 'rgba(239, 68, 68, 0.13)');
-              ctx.fillStyle = lGrad;
-              ctx.fillRect(startX, lossTop, boxW, lossH);
+                const lossTop = Math.min(yEntry, ySl) * vpr;
+                const lossH = Math.max(Math.abs(ySl - yEntry) * vpr, 2);
+                const lGrad = ctx.createLinearGradient(startX, 0, rightEdge, 0);
+                lGrad.addColorStop(0, 'rgba(239, 68, 68, 0.03)');
+                lGrad.addColorStop(1, 'rgba(239, 68, 68, 0.13)');
+                ctx.fillStyle = lGrad;
+                ctx.fillRect(startX, lossTop, boxW, lossH);
+              }
             }
           }
         }
@@ -158,6 +164,7 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
 
             const topPx = Math.min(yTop, yBot) * vpr;
             const hPx = Math.max(Math.abs(yBot - yTop) * vpr, 5 * vpr);
+            if (topPx + hPx < 0 || topPx > bottomEdge) continue;
             const isBull = fvg.type === 'BULLISH';
 
             const fGrad = ctx.createLinearGradient(x, 0, rightEdge, 0);
@@ -232,6 +239,7 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
             const wPx = Math.max(2, rightEdge - x);
             const topPx = Math.min(yTop, yBot) * vpr;
             const hPx = Math.max(Math.abs(yBot - yTop) * vpr, 6 * vpr);
+            if (topPx + hPx >= 0 && topPx <= bottomEdge) {
             const isBull = ob.type === 'BULLISH';
 
             ctx.fillStyle = isBull
@@ -268,6 +276,7 @@ class SmcOverlayRenderer implements IPrimitivePaneRenderer {
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
             ctx.fillText(label, bX + bW / 2, bY + bH / 2 + 0.4 * vpr);
+            }
           }
         }
 

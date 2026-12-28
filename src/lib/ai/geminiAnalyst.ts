@@ -10,9 +10,11 @@ import type { Candle, SymbolId, Timeframe } from '@/lib/market/types';
 import type { MacroIntelResponse } from '@/lib/market/macroIntel';
 import type { ActivePosition, SmcAnalysisResult } from '@/lib/smc/types';
 import {
+  AI_MODEL_CATALOG,
   callOpenAiCompatibleChat,
   extractJsonObject,
   getDefaultSelection,
+  shouldDisableNvidiaThinking,
   type AiProviderId,
 } from './providers';
 
@@ -31,8 +33,8 @@ const aiStepSchema = z.object({
   stepNumber: z.number().int().min(1).max(6),
   titleAr: z.string(),
   titleEn: z.string(),
-  bulletsAr: z.array(z.string()).min(1).max(3),
-  bulletsEn: z.array(z.string()).min(1).max(3),
+  bulletsAr: z.array(z.string()).min(1).max(6),
+  bulletsEn: z.array(z.string()).min(1).max(6),
 });
 
 const aiRecapSchema = z.object({
@@ -50,7 +52,7 @@ const aiPayloadSchema = z.object({
     'EXIT_PROFIT',
     'EXIT_INVALIDATED',
   ]),
-  confidence: z.number().min(0).max(100),
+  confidence: z.number().transform((n) => Math.max(0, Math.min(100, n))),
   headlineAr: z.string(),
   headlineHighlightAr: z.string(),
   headlineEn: z.string(),
@@ -61,15 +63,15 @@ const aiPayloadSchema = z.object({
   instructionEn: z.string(),
   invalidationAr: z.string(),
   invalidationEn: z.string(),
-  citedStrategies: z.array(z.string()).max(8).optional(),
+  citedStrategies: z.array(z.string()).optional(),
   bullCaseAr: z.string().optional(),
   bullCaseEn: z.string().optional(),
   bearCaseAr: z.string().optional(),
   bearCaseEn: z.string().optional(),
   keyRiskAr: z.string().optional(),
   keyRiskEn: z.string().optional(),
-  steps: z.array(aiStepSchema).length(6).optional(),
-  recap: z.array(aiRecapSchema).length(4).optional(),
+  steps: z.array(aiStepSchema).optional(),
+  recap: z.array(aiRecapSchema).optional(),
 });
 
 export type ParsedAiPayload = z.infer<typeof aiPayloadSchema>;
@@ -88,7 +90,7 @@ const AI_JSON_SCHEMA = {
         'EXIT_INVALIDATED',
       ],
     },
-    confidence: { type: 'number' },
+    confidence: { type: 'number', minimum: 0, maximum: 100 },
     headlineAr: { type: 'string' },
     headlineHighlightAr: { type: 'string' },
     headlineEn: { type: 'string' },
@@ -99,7 +101,7 @@ const AI_JSON_SCHEMA = {
     instructionEn: { type: 'string' },
     invalidationAr: { type: 'string' },
     invalidationEn: { type: 'string' },
-    citedStrategies: { type: 'array', items: { type: 'string' } },
+    citedStrategies: { type: 'array', items: { type: 'string' }, maxItems: 8 },
     bullCaseAr: { type: 'string' },
     bullCaseEn: { type: 'string' },
     bearCaseAr: { type: 'string' },
@@ -108,20 +110,24 @@ const AI_JSON_SCHEMA = {
     keyRiskEn: { type: 'string' },
     steps: {
       type: 'array',
+      minItems: 6,
+      maxItems: 6,
       items: {
         type: 'object',
         properties: {
-          stepNumber: { type: 'number' },
+          stepNumber: { type: 'number', minimum: 1, maximum: 6 },
           titleAr: { type: 'string' },
           titleEn: { type: 'string' },
-          bulletsAr: { type: 'array', items: { type: 'string' } },
-          bulletsEn: { type: 'array', items: { type: 'string' } },
+          bulletsAr: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 3 },
+          bulletsEn: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 3 },
         },
         required: ['stepNumber', 'titleAr', 'titleEn', 'bulletsAr', 'bulletsEn'],
       },
     },
     recap: {
       type: 'array',
+      minItems: 4,
+      maxItems: 4,
       items: {
         type: 'object',
         properties: {
@@ -185,7 +191,38 @@ interface CachedAi {
   expiresAt: number;
 }
 
+const MAX_AI_CACHE_SIZE = 100;
 const aiCache = new Map<string, CachedAi>();
+
+function setAiCacheEntry(key: string, response: AiAnalysisResponse): void {
+  const now = Date.now();
+  for (const [k, v] of aiCache.entries()) {
+    if (now >= v.expiresAt) aiCache.delete(k);
+  }
+  while (aiCache.size >= MAX_AI_CACHE_SIZE) {
+    const oldestKey = aiCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    aiCache.delete(oldestKey);
+  }
+  aiCache.set(key, { response, expiresAt: now + 30_000 });
+}
+
+function normalizeArabicDigits(input: string): string {
+  return input
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/٬/g, ',')
+    .replace(/٫/g, '.');
+}
+
+function quickHash(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
 
 function buildUserPrompt(params: {
   symbol: SymbolId;
@@ -272,6 +309,8 @@ function containsHallucinatedPrice(
   base: SmcAnalysisResult,
 ): boolean {
   if (!text || !Number.isFinite(base.lastPrice) || base.lastPrice <= 0) return false;
+  const normalized = normalizeArabicDigits(text);
+
   const refs = [
     base.lastPrice,
     base.setup?.entry,
@@ -286,24 +325,52 @@ function containsHallucinatedPrice(
     base.structure.activeFvg?.bottom,
     base.structure.orderBlock?.top,
     base.structure.orderBlock?.bottom,
+    base.structure.doublePattern?.level,
     base.session.asianHigh,
     base.session.asianLow,
+    base.htfBias?.ema20,
+    base.htfBias?.ema50,
+    base.htfBias?.lastClose,
   ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
   if (refs.length === 0) return false;
 
-  const minRef = Math.min(...refs) * 0.85;
-  const maxRef = Math.max(...refs) * 1.15;
+  const atrBuffer = Math.max((base.regime.atr || 0) * 6, 0);
+  const minRef = Math.min(...refs) * 0.94 - atrBuffer;
+  const maxRef = Math.max(...refs) * 1.06 + atrBuffer;
   const minCandidate = base.lastPrice * 0.25;
 
-  const matches = text.match(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d{3,6}(?:\.\d+)?\b/g);
-  if (!matches) return false;
-
-  for (const m of matches) {
-    const val = Number(m.replace(/,/g, ''));
+  const priceRe =
+    /(?:(?:\$|@|entry|sl|tp\d?|وقف|دخول|هدف)\s*[:=]?\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{3,6}(?:\.\d+)?)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = priceRe.exec(normalized)) !== null) {
+    const rawNum = match[1];
+    const val = Number(rawNum.replace(/,/g, ''));
     if (!Number.isFinite(val)) continue;
-    // Skip small integers (percentages, periods, years like 2026 on BTC)
-    if (val < minCandidate) continue;
-    if (val >= 2020 && val <= 2035 && base.lastPrice > 10_000) continue;
+
+    const fullPrefix = match[0].slice(0, match[0].length - rawNum.length);
+    const hasPriceLabel = /\$|@|entry|sl|tp\d?|وقف|دخول|هدف/i.test(fullPrefix);
+    const startIdx = match.index + fullPrefix.length;
+    const before = normalized.slice(Math.max(0, startIdx - 12), startIdx);
+    const after = normalized.slice(startIdx + rawNum.length, startIdx + rawNum.length + 10);
+
+    // Exempt calendar years & UTC/CAIRO clock times when NOT explicitly labeled as a price
+    if (!hasPriceLabel) {
+      if (val >= 2020 && val <= 2035 && !rawNum.includes('.') && !rawNum.includes(',')) {
+        continue;
+      }
+      if (/^\s*(?:utc|gmt|est|edt|cairo|القاهرة|am|pm)\b/i.test(after)) {
+        continue;
+      }
+      // Exempt plain account equity/dollar risk mentions like "$1,000 account" or "1000 دولار"
+      if (/(?:account|equity|balance|رأس\s*المال|حساب)/i.test(`${before} ${after}`)) {
+        continue;
+      }
+      if (val < minCandidate) continue;
+    } else if (val < base.lastPrice * 0.05) {
+      // Tiny labeled numbers (e.g. "$10 risk", "$50 profit") are not price levels
+      continue;
+    }
+
     if (val < minRef || val > maxRef) {
       return true;
     }
@@ -316,15 +383,28 @@ export function validateAndClampAiOutput(
   aiData: ParsedAiPayload,
 ): {
   safeVerdict: SmcAnalysisResult['verdict'];
+  verdictClamped: boolean;
   safeConfidence: number;
+  headlineAr: string;
+  headlineEn: string;
+  actionTitleAr: string;
+  actionTitleEn: string;
   instructionAr: string;
   instructionEn: string;
   invalidationAr: string;
   invalidationEn: string;
+  bullCaseAr: string;
+  bullCaseEn: string;
+  bearCaseAr: string;
+  bearCaseEn: string;
+  keyRiskAr: string;
+  keyRiskEn: string;
   hallucinationGuarded: boolean;
 } {
-  // Risk-first guardrail: AI may NEVER override a blocked gate or volatility shock into an entry,
-  // and may cautiously downgrade a deterministic entry to WAIT.
+  // Risk-first guardrail:
+  // - When managing an open position, only position-management verdicts are permitted.
+  // - When flat, position-only verdicts are rejected, and ENTER_BUY/ENTER_SELL are allowed
+  //   ONLY when they match the engine's exact direction (AI can downgrade ENTER -> WAIT, never flip!).
   let safeVerdict = aiData.verdict;
   if (base.positionMetrics !== null) {
     if (
@@ -334,14 +414,24 @@ export function validateAndClampAiOutput(
     ) {
       safeVerdict = base.verdict;
     }
-  } else if (
-    (safeVerdict === 'ENTER_BUY' || safeVerdict === 'ENTER_SELL') &&
-    (!base.disciplineGate.approved ||
-      base.regime.volatilityState === 'CRITICAL_SHOCK' ||
-      base.verdict === 'WAIT')
-  ) {
-    safeVerdict = 'WAIT';
+  } else {
+    if (
+      safeVerdict === 'HOLD_POSITION' ||
+      safeVerdict === 'EXIT_PROFIT' ||
+      safeVerdict === 'EXIT_INVALIDATED'
+    ) {
+      safeVerdict = base.verdict;
+    } else if (
+      (safeVerdict === 'ENTER_BUY' || safeVerdict === 'ENTER_SELL') &&
+      (!base.disciplineGate.approved ||
+        base.regime.volatilityState === 'CRITICAL_SHOCK' ||
+        safeVerdict !== base.verdict)
+    ) {
+      safeVerdict = 'WAIT';
+    }
   }
+
+  const verdictClamped = safeVerdict !== aiData.verdict;
 
   // Clamp AI confidence within ±12 of quantitative quality score, and <= 65% on WAIT
   const refScore = base.signalQuality?.score ?? base.confidence;
@@ -353,35 +443,67 @@ export function validateAndClampAiOutput(
   }
 
   let hallucinationGuarded = false;
-  let instructionAr = aiData.instructionAr;
-  let instructionEn = aiData.instructionEn;
-  let invalidationAr = aiData.invalidationAr;
-  let invalidationEn = aiData.invalidationEn;
+  const guardField = (value: string, fallback: string): string => {
+    if (!value) return fallback;
+    if (containsHallucinatedPrice(value, base)) {
+      hallucinationGuarded = true;
+      return fallback;
+    }
+    return value;
+  };
 
-  if (containsHallucinatedPrice(instructionAr, base)) {
-    instructionAr = base.instructionAr;
-    hallucinationGuarded = true;
-  }
-  if (containsHallucinatedPrice(instructionEn, base)) {
-    instructionEn = base.instructionEn;
-    hallucinationGuarded = true;
-  }
-  if (containsHallucinatedPrice(invalidationAr, base)) {
-    invalidationAr = base.invalidationAr;
-    hallucinationGuarded = true;
-  }
-  if (containsHallucinatedPrice(invalidationEn, base)) {
-    invalidationEn = base.invalidationEn;
-    hallucinationGuarded = true;
-  }
+  // Whenever verdict was clamped/flipped, revert headline/action/instruction/invalidation to base
+  // so a WAIT badge NEVER displays "ENTER BUY NOW" prose!
+  const headlineAr = verdictClamped
+    ? base.headlineAr
+    : guardField(aiData.headlineAr, base.headlineAr);
+  const headlineEn = verdictClamped
+    ? base.headlineEn
+    : guardField(aiData.headlineEn, base.headlineEn);
+  const actionTitleAr = verdictClamped
+    ? base.actionTitleAr
+    : guardField(aiData.actionTitleAr, base.actionTitleAr);
+  const actionTitleEn = verdictClamped
+    ? base.actionTitleEn
+    : guardField(aiData.actionTitleEn, base.actionTitleEn);
+  const instructionAr = verdictClamped
+    ? base.instructionAr
+    : guardField(aiData.instructionAr, base.instructionAr);
+  const instructionEn = verdictClamped
+    ? base.instructionEn
+    : guardField(aiData.instructionEn, base.instructionEn);
+  const invalidationAr = verdictClamped
+    ? base.invalidationAr
+    : guardField(aiData.invalidationAr, base.invalidationAr);
+  const invalidationEn = verdictClamped
+    ? base.invalidationEn
+    : guardField(aiData.invalidationEn, base.invalidationEn);
+
+  const bullCaseAr = guardField(aiData.bullCaseAr ?? '', '');
+  const bullCaseEn = guardField(aiData.bullCaseEn ?? '', '');
+  const bearCaseAr = guardField(aiData.bearCaseAr ?? '', '');
+  const bearCaseEn = guardField(aiData.bearCaseEn ?? '', '');
+  const keyRiskAr = guardField(aiData.keyRiskAr ?? '', '');
+  const keyRiskEn = guardField(aiData.keyRiskEn ?? '', '');
 
   return {
     safeVerdict,
+    verdictClamped,
     safeConfidence,
+    headlineAr,
+    headlineEn,
+    actionTitleAr,
+    actionTitleEn,
     instructionAr,
     instructionEn,
     invalidationAr,
     invalidationEn,
+    bullCaseAr,
+    bullCaseEn,
+    bearCaseAr,
+    bearCaseEn,
+    keyRiskAr,
+    keyRiskEn,
     hallucinationGuarded,
   };
 }
@@ -401,31 +523,39 @@ function mergeAiOutput(
   const aiData = parsed.data;
   const guarded = validateAndClampAiOutput(base, aiData);
 
-  const safeHighlightAr = aiData.headlineAr.includes(aiData.headlineHighlightAr)
-    ? aiData.headlineHighlightAr
-    : '';
-  const safeHighlightEn = aiData.headlineEn.includes(aiData.headlineHighlightEn)
-    ? aiData.headlineHighlightEn
-    : '';
+  const safeHighlightAr = guarded.verdictClamped
+    ? base.headlineHighlightAr
+    : guarded.headlineAr.includes(aiData.headlineHighlightAr)
+      ? aiData.headlineHighlightAr
+      : '';
+  const safeHighlightEn = guarded.verdictClamped
+    ? base.headlineHighlightEn
+    : guarded.headlineEn.includes(aiData.headlineHighlightEn)
+      ? aiData.headlineHighlightEn
+      : '';
 
-  const mergedSteps = aiData.steps
-    ? base.steps.map((s) => {
-        const override = aiData.steps?.find((o) => o.stepNumber === s.stepNumber);
-        if (!override) return s;
-        return {
-          ...s,
-          titleAr: override.titleAr,
-          titleEn: override.titleEn,
-          bulletsAr: override.bulletsAr,
-          bulletsEn: override.bulletsEn,
-        };
-      })
-    : base.steps;
+  const mergedSteps =
+    aiData.steps && aiData.steps.length === 6
+      ? base.steps.map((s) => {
+          const override = aiData.steps?.find((o) => o.stepNumber === s.stepNumber);
+          if (!override) return s;
+          return {
+            ...s,
+            titleAr: override.titleAr,
+            titleEn: override.titleEn,
+            bulletsAr: override.bulletsAr.slice(0, 3),
+            bulletsEn: override.bulletsEn.slice(0, 3),
+          };
+        })
+      : base.steps;
 
   const hasThesis = Boolean(
-    aiData.bullCaseAr ||
-      aiData.bearCaseAr ||
-      aiData.keyRiskAr ||
+    guarded.bullCaseAr ||
+      guarded.bullCaseEn ||
+      guarded.bearCaseAr ||
+      guarded.bearCaseEn ||
+      guarded.keyRiskAr ||
+      guarded.keyRiskEn ||
       guarded.hallucinationGuarded ||
       failoverUsed,
   );
@@ -434,30 +564,31 @@ function mergeAiOutput(
     ...base,
     verdict: guarded.safeVerdict,
     confidence: guarded.safeConfidence,
-    headlineAr: aiData.headlineAr,
+    headlineAr: guarded.headlineAr,
     headlineHighlightAr: safeHighlightAr,
-    headlineEn: aiData.headlineEn,
+    headlineEn: guarded.headlineEn,
     headlineHighlightEn: safeHighlightEn,
-    actionTitleAr: aiData.actionTitleAr,
-    actionTitleEn: aiData.actionTitleEn,
+    actionTitleAr: guarded.actionTitleAr,
+    actionTitleEn: guarded.actionTitleEn,
     instructionAr: guarded.instructionAr,
     instructionEn: guarded.instructionEn,
     invalidationAr: guarded.invalidationAr,
     invalidationEn: guarded.invalidationEn,
     citedStrategies:
       aiData.citedStrategies && aiData.citedStrategies.length > 0
-        ? aiData.citedStrategies
+        ? aiData.citedStrategies.slice(0, 8)
         : activeStrategies.map((s) => s.id),
     steps: mergedSteps,
-    recap: aiData.recap ?? base.recap,
+    recap:
+      aiData.recap && aiData.recap.length === 4 ? aiData.recap : base.recap,
     aiThesis: hasThesis
       ? {
-          bullCaseAr: aiData.bullCaseAr ?? '',
-          bullCaseEn: aiData.bullCaseEn ?? '',
-          bearCaseAr: aiData.bearCaseAr ?? '',
-          bearCaseEn: aiData.bearCaseEn ?? '',
-          keyRiskAr: aiData.keyRiskAr ?? '',
-          keyRiskEn: aiData.keyRiskEn ?? '',
+          bullCaseAr: guarded.bullCaseAr,
+          bullCaseEn: guarded.bullCaseEn,
+          bearCaseAr: guarded.bearCaseAr,
+          bearCaseEn: guarded.bearCaseEn,
+          keyRiskAr: guarded.keyRiskAr,
+          keyRiskEn: guarded.keyRiskEn,
           hallucinationGuarded: guarded.hallucinationGuarded,
           failoverUsed: failoverUsed ?? null,
         }
@@ -473,12 +604,15 @@ export async function runGeminiAnalyst(params: {
   activePosition?: ActivePosition | null;
   macroIntel?: MacroIntelResponse | null;
   customStrategies?: StrategyModule[];
+  disabledBuiltinIds?: string[];
   provider?: AiProviderId;
   model?: string;
   forceRefresh?: boolean;
+  signal?: AbortSignal;
 }): Promise<AiAnalysisResponse> {
+  const disabledSet = new Set(params.disabledBuiltinIds ?? []);
   const allModules = [
-    ...BUILTIN_STRATEGIES,
+    ...BUILTIN_STRATEGIES.filter((s) => !disabledSet.has(s.id)),
     ...(params.customStrategies ?? []),
   ];
   const activeStrategies = selectActiveStrategies(allModules, {
@@ -489,7 +623,10 @@ export async function runGeminiAnalyst(params: {
 
   const def = getDefaultSelection();
   const provider: AiProviderId = params.provider ?? def.provider;
-  const model = params.model ?? (provider === def.provider ? def.model : def.model);
+  const providerDefaultModel =
+    AI_MODEL_CATALOG.find((m) => m.provider === provider)?.model ??
+    (provider === 'custom' ? process.env.AI_CUSTOM_MODEL || 'custom-model' : def.model);
+  const model = params.model ?? providerDefaultModel;
 
   const deterministicFallback = (note?: string): AiAnalysisResponse => ({
     source: 'deterministic-smc',
@@ -512,8 +649,13 @@ export async function runGeminiAnalyst(params: {
   const posSig = params.activePosition
     ? `${params.activePosition.side}:${params.activePosition.entryPrice}:${params.activePosition.stopLoss}`
     : 'none';
-  const stratSig = activeStrategies.map((s) => s.id).join(',');
-  const cacheKey = `${provider}:${model}:${params.symbol}:${params.timeframe}:${params.smc.lastCandleTime}:${params.smc.verdict}:${posSig}:${stratSig}`;
+  const stratSig = quickHash(
+    activeStrategies.map((s) => `${s.id}:${s.priority}:${s.rules}`).join('|'),
+  );
+  const macroSig = params.macroIntel
+    ? `${params.macroIntel.news.blackoutActive ? 1 : 0}:${params.macroIntel.goldMacro?.dxyChangePercent ?? ''}:${params.macroIntel.btcDerivatives?.flowSignal ?? ''}`
+    : 'none';
+  const cacheKey = `${provider}:${model}:${params.symbol}:${params.timeframe}:${params.smc.lastCandleTime}:${params.smc.verdict}:${posSig}:${stratSig}:${macroSig}`;
 
   if (!params.forceRefresh) {
     const hit = aiCache.get(cacheKey);
@@ -544,9 +686,21 @@ export async function runGeminiAnalyst(params: {
     return deterministicFallback('No configured AI provider keys available');
   }
 
+  const overallDeadline = Date.now() + 32_000;
   let lastErr = '';
+
   for (let idx = 0; idx < attempts.length; idx++) {
+    if (params.signal?.aborted) {
+      return deterministicFallback('Request aborted');
+    }
+    const remainingMs = overallDeadline - Date.now();
+    if (remainingMs <= 1500) {
+      lastErr = lastErr || 'AI failover budget exhausted';
+      break;
+    }
+
     const attempt = attempts[idx];
+    const perAttemptTimeout = Math.min(remainingMs, attempt.provider === 'nvidia' ? 22_000 : 18_000);
     const isFailover = idx > 0;
     const failoverLabel = isFailover
       ? `${provider}/${model} -> ${attempt.provider}/${attempt.model}`
@@ -566,6 +720,8 @@ export async function runGeminiAnalyst(params: {
           maxCompletionTokens: 2400,
           expectJson: attempt.model !== 'allam-2-7b',
           useMaxCompletionTokensField: true,
+          timeoutMs: perAttemptTimeout,
+          signal: params.signal,
         });
         latencyMs = res.latencyMs;
         if (!res.ok || !res.text) {
@@ -583,10 +739,11 @@ export async function runGeminiAnalyst(params: {
           maxCompletionTokens: 2400,
           expectJson: false,
           useMaxCompletionTokensField: false,
-          extraBody: attempt.model.startsWith('nvidia/')
+          extraBody: shouldDisableNvidiaThinking(attempt.model)
             ? { chat_template_kwargs: { enable_thinking: false } }
             : undefined,
-          timeoutMs: 25_000,
+          timeoutMs: perAttemptTimeout,
+          signal: params.signal,
         });
         latencyMs = res.latencyMs;
         if (!res.ok || !res.text) {
@@ -604,6 +761,8 @@ export async function runGeminiAnalyst(params: {
           maxCompletionTokens: 2000,
           expectJson: false,
           useMaxCompletionTokensField: false,
+          timeoutMs: perAttemptTimeout,
+          signal: params.signal,
         });
         latencyMs = res.latencyMs;
         if (!res.ok || !res.text) {
@@ -624,6 +783,8 @@ export async function runGeminiAnalyst(params: {
           maxCompletionTokens: 2200,
           expectJson: true,
           useMaxCompletionTokensField: false,
+          timeoutMs: perAttemptTimeout,
+          signal: params.signal,
         });
         latencyMs = res.latencyMs;
         if (!res.ok || !res.text) {
@@ -637,30 +798,54 @@ export async function runGeminiAnalyst(params: {
         const useVertexExpress =
           process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true';
         const fullPrompt = `${OPENAI_SYSTEM_PROMPT}\n\n${userPrompt}`;
-        if (useVertexExpress) {
-          const ai = new GoogleGenAI({ vertexai: true, apiKey });
-          const response = await ai.models.generateContent({
-            model: attempt.model,
-            contents: fullPrompt,
-            config: {
-              responseMimeType: 'application/json',
-              responseJsonSchema: AI_JSON_SCHEMA,
-            },
-          });
-          rawText = response.text ?? null;
-        } else {
-          const ai = new GoogleGenAI({ apiKey });
-          const interaction = await ai.interactions.create({
-            model: attempt.model,
-            input: fullPrompt,
-            response_format: {
-              type: 'text',
-              mime_type: 'application/json',
-              schema: AI_JSON_SCHEMA,
-            },
-          });
-          rawText = interaction.output_text ?? null;
-        }
+        const gemPromise = useVertexExpress
+          ? new GoogleGenAI({
+              vertexai: true,
+              apiKey,
+              httpOptions: { timeout: perAttemptTimeout },
+            })
+              .models.generateContent({
+                model: attempt.model,
+                contents: fullPrompt,
+                config: {
+                  responseMimeType: 'application/json',
+                  responseJsonSchema: AI_JSON_SCHEMA,
+                  ...(params.signal ? { abortSignal: params.signal } : {}),
+                },
+              })
+              .then((r) => r.text ?? null)
+          : new GoogleGenAI({
+              apiKey,
+              httpOptions: { timeout: perAttemptTimeout },
+            })
+              .interactions.create({
+                model: attempt.model,
+                input: fullPrompt,
+                response_format: {
+                  type: 'text',
+                  mime_type: 'application/json',
+                  schema: AI_JSON_SCHEMA,
+                },
+              })
+              .then((r) => r.output_text ?? null);
+
+        rawText = await Promise.race([
+          gemPromise,
+          new Promise<never>((_, reject) => {
+            const t = setTimeout(
+              () => reject(new Error('Gemini timeout')),
+              perAttemptTimeout,
+            );
+            params.signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                reject(new Error('Aborted'));
+              },
+              { once: true },
+            );
+          }),
+        ]);
         latencyMs = Date.now() - start;
         if (!rawText) {
           lastErr = 'Gemini returned empty content';
@@ -683,7 +868,7 @@ export async function runGeminiAnalyst(params: {
           ? `Auto-failover: ${failoverLabel}`
           : undefined,
       };
-      aiCache.set(cacheKey, { response: out, expiresAt: Date.now() + 30_000 });
+      setAiCacheEntry(cacheKey, out);
       return out;
     } catch (err) {
       lastErr = `${attempt.provider}/${attempt.model}: ${err instanceof Error ? err.message : 'failed'}`;

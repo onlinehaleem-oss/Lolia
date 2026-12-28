@@ -1,5 +1,10 @@
 import type { SymbolId, Timeframe } from '@/lib/market/types';
-import type { SetupStatus, SmcAnalysisResult, TradeSetup } from './types';
+import type {
+  SetupStatus,
+  SignalQualitySummary,
+  SmcAnalysisResult,
+  TradeSetup,
+} from './types';
 
 export interface LockedPlanState {
   symbol: SymbolId;
@@ -12,6 +17,14 @@ export interface LockedPlanState {
 }
 
 export const PLAN_MAX_LOCK_BARS = 12;
+
+const TF_SECONDS: Record<Timeframe, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '1h': 3600,
+  '4h': 14400,
+};
 
 function getLatestBreakKey(analysis: SmcAnalysisResult): string {
   const breaks = analysis.structure.breaks;
@@ -31,17 +44,47 @@ function evaluateLivePlanStatus(
     : lastPrice >= setup.stopLoss;
   if (invalidated) return 'INVALIDATED';
 
-  const tp1Dist = Math.abs(setup.tp1 - setup.entry);
+  // Match signalEngine.ts threshold exactly: 0.85R from entry
+  const riskDist = Math.abs(setup.entry - setup.stopLoss);
   const favorableMove = isBuy
     ? lastPrice - setup.entry
     : setup.entry - lastPrice;
-  if (tp1Dist > 0 && favorableMove >= tp1Dist * 0.85) {
+  if (riskDist > 0 && favorableMove >= riskDist * 0.85) {
     return 'MISSED_RAN_AWAY';
   }
 
   return verdict === 'ENTER_BUY' || verdict === 'ENTER_SELL'
     ? 'ACTIVE'
     : 'PENDING_PULLBACK';
+}
+
+function recomputeQualityProximity(
+  quality: SignalQualitySummary | undefined,
+  setup: TradeSetup,
+  lastPrice: number,
+  atr: number,
+): SignalQualitySummary | undefined {
+  if (!quality) return undefined;
+  const safeAtr = Math.max(atr, 0.0001);
+  if (!Number.isFinite(lastPrice) || lastPrice <= 0) return quality;
+  const entryDistanceUsd = Number(Math.abs(lastPrice - setup.entry).toFixed(2));
+  const entryDistancePct = Number(
+    ((entryDistanceUsd / Math.max(setup.entry, 1)) * 100).toFixed(2),
+  );
+  let proximityState: SignalQualitySummary['proximityState'] = 'FAR';
+  if (setup.status === 'MISSED_RAN_AWAY') {
+    proximityState = 'EXTENDED';
+  } else if (entryDistanceUsd <= safeAtr * 0.35) {
+    proximityState = 'AT_ZONE';
+  } else if (entryDistanceUsd <= safeAtr * 1.25) {
+    proximityState = 'APPROACHING';
+  }
+  return {
+    ...quality,
+    entryDistanceUsd,
+    entryDistancePct,
+    proximityState,
+  };
 }
 
 export function stabilizeTradePlan(params: {
@@ -61,7 +104,6 @@ export function stabilizeTradePlan(params: {
   const freshSetup = analysis.setup;
   const latestBreakKey = getLatestBreakKey(analysis);
 
-  // Never keep a stale lock if user reset or no setup exists
   if (!freshSetup) {
     return {
       nextLock: null,
@@ -70,7 +112,6 @@ export function stabilizeTradePlan(params: {
     };
   }
 
-  // Try to preserve previous locked setup across ticks and calm candle closes
   if (
     !forceReset &&
     prev &&
@@ -84,10 +125,14 @@ export function stabilizeTradePlan(params: {
       analysis.verdict,
     );
     const hasNewBreak = latestBreakKey !== prev.latestBreakKey;
-    const isNewClosedBar = latestClosedBarTime > prev.lastSeenClosedBarTime;
-    const nextBarsElapsed = isNewClosedBar
-      ? prev.barsElapsed + 1
-      : prev.barsElapsed;
+    const tfSec = TF_SECONDS[timeframe];
+    const nextBarsElapsed =
+      latestClosedBarTime > prev.lastSeenClosedBarTime
+        ? Math.max(
+            prev.barsElapsed + 1,
+            Math.floor((latestClosedBarTime - prev.lockedAtBarTime) / tfSec),
+          )
+        : prev.barsElapsed;
 
     if (
       liveStatus !== 'INVALIDATED' &&
@@ -99,6 +144,21 @@ export function stabilizeTradePlan(params: {
         ...prev.setup,
         status: liveStatus,
       };
+      const updatedQuality = recomputeQualityProximity(
+        analysis.signalQuality,
+        frozenSetup,
+        analysis.lastPrice,
+        analysis.structure.atr || 1,
+      );
+      const isFar =
+        updatedQuality?.proximityState === 'FAR' ||
+        updatedQuality?.proximityState === 'EXTENDED';
+      const safeVerdict =
+        (analysis.verdict === 'ENTER_BUY' || analysis.verdict === 'ENTER_SELL') &&
+        isFar
+          ? 'WAIT'
+          : analysis.verdict;
+
       return {
         nextLock: {
           ...prev,
@@ -111,14 +171,17 @@ export function stabilizeTradePlan(params: {
         },
         stabilizedAnalysis: {
           ...analysis,
+          verdict: safeVerdict,
           setup: frozenSetup,
+          signalQuality: updatedQuality,
+          invalidationAr: `مراقبة مستوى وقف الخسارة المثبّت: ${frozenSetup.stopLoss.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+          invalidationEn: `Monitoring locked invalidation level: ${frozenSetup.stopLoss.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
         },
         isLocked: true,
       };
     }
   }
 
-  // Otherwise, lock the fresh setup ONLY if it is still valid (not missed/invalidated)
   if (
     freshSetup.status === 'ACTIVE' ||
     freshSetup.status === 'PENDING_PULLBACK'
@@ -139,7 +202,6 @@ export function stabilizeTradePlan(params: {
     };
   }
 
-  // Fresh setup is MISSED_RAN_AWAY or INVALIDATED -> clear lock
   return {
     nextLock: null,
     stabilizedAnalysis: analysis,

@@ -41,7 +41,11 @@ export function selectActiveStrategies(
     .filter((m) => Boolean(m.builtin))
     .sort((a, b) => b.priority - a.priority);
 
-  const customSlots = Math.min(custom.length, Math.max(6, maxCount - 3));
+  const customSlots = Math.min(
+    custom.length,
+    maxCount,
+    Math.max(Math.min(6, maxCount), maxCount - 3),
+  );
   const pickedCustom = custom.slice(0, customSlots);
   const remaining = Math.max(0, maxCount - pickedCustom.length);
   const pickedBuiltins = builtins.slice(0, remaining);

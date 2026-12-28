@@ -1,5 +1,10 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import {
+  findModelOption,
+  shouldDisableNvidiaThinking,
+} from '@/lib/ai/providers';
+import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
 import { BUILTIN_STRATEGIES } from '@/lib/knowledge/builtinStrategies';
 import {
   formatStrategiesForPrompt,
@@ -13,14 +18,14 @@ const messageSchema = z.object({
 });
 
 const customStrategySchema = z.object({
-  id: z.string(),
-  title: z.string(),
-  titleAr: z.string(),
+  id: z.string().max(120),
+  title: z.string().max(200),
+  titleAr: z.string().max(200),
   sourceType: z.enum(['skill', 'book', 'video', 'custom']),
-  sourceRef: z.string(),
+  sourceRef: z.string().max(600),
   assetScope: z.enum(['XAUUSD', 'BTCUSDT', 'ALL']),
   regimeScope: z.enum(['TRENDING', 'RANGING', 'VOLATILITY_SHOCK', 'ALL']),
-  rules: z.string(),
+  rules: z.string().max(4000),
   enabled: z.boolean(),
   priority: z.number().min(1).max(100),
 });
@@ -35,8 +40,9 @@ const bodySchema = z.object({
   symbol: z.enum(['XAUUSD', 'BTCUSDT']).default('XAUUSD'),
   timeframe: z.enum(['1m', '5m', '15m', '1h', '4h']).default('5m'),
   lang: z.enum(['ar', 'en']).default('ar'),
-  marketContext: z.any().optional(),
+  marketContext: z.record(z.string(), z.unknown()).optional(),
   customStrategies: z.array(customStrategySchema).max(20).optional(),
+  disabledBuiltinIds: z.array(z.string().max(120)).max(30).optional(),
   provider: z
     .enum(['groq', 'nvidia', 'gemini', 'opencode', 'custom', 'deterministic'])
     .optional(),
@@ -82,14 +88,13 @@ function buildCandidates(params: {
       baseUrl: 'https://integrate.api.nvidia.com/v1',
       apiKey: nvidiaKey,
       useMaxCompletionTokensField: false,
-      extraBody: model.startsWith('nvidia/')
+      extraBody: shouldDisableNvidiaThinking(model)
         ? { chat_template_kwargs: { enable_thinking: false } }
         : undefined,
     });
   };
 
   if (params.hasImage) {
-    // Verified live Vision order: Groq qwen/qwen3.8-27b (990ms Arabic Vision) -> NVIDIA VL 120B
     pushGroq('qwen/qwen3.8-27b');
     pushNvidia('nvidia/nemotron-3.5-super-vl-120b-a12b');
     return out;
@@ -108,6 +113,9 @@ function buildCandidates(params: {
 }
 
 export async function POST(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const raw = await request.json().catch(() => null);
   const parsed = bodySchema.safeParse(raw);
   if (!parsed.success) {
@@ -125,11 +133,39 @@ export async function POST(request: Request) {
     lang,
     marketContext,
     customStrategies,
+    disabledBuiltinIds,
     provider,
     model,
   } = parsed.data;
 
-  const hasImage = Boolean(imageDataUrl);
+  if (provider === 'deterministic') {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          lang === 'ar'
+            ? 'المحادثة المباشرة (اسأل AI) تتطلب نموذج ذكاء مفعّل (مثل Groq أو NVIDIA).'
+            : 'Ask AI chat requires a live AI model (e.g. Groq or NVIDIA).',
+      },
+      { status: 400 },
+    );
+  }
+
+  if (provider && model && provider !== 'custom' && !findModelOption(provider, model)) {
+    return NextResponse.json(
+      { ok: false, error: 'Selected AI model is not allowed' },
+      { status: 400 },
+    );
+  }
+
+  const lastUserIdx = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') return i;
+    }
+    return -1;
+  })();
+  const hasImage = Boolean(imageDataUrl && lastUserIdx >= 0);
+
   const candidates = buildCandidates({
     hasImage,
     preferredProvider: provider,
@@ -143,8 +179,9 @@ export async function POST(request: Request) {
     );
   }
 
+  const disabledSet = new Set(disabledBuiltinIds ?? []);
   const allModules: StrategyModule[] = [
-    ...BUILTIN_STRATEGIES,
+    ...BUILTIN_STRATEGIES.filter((s) => !disabledSet.has(s.id)),
     ...(customStrategies ?? []),
   ];
   const rawRegime = String(
@@ -191,8 +228,7 @@ export async function POST(request: Request) {
   ];
 
   messages.forEach((m, idx) => {
-    const isLastUser = idx === messages.length - 1 && m.role === 'user';
-    if (isLastUser && imageDataUrl) {
+    if (idx === lastUserIdx && hasImage && imageDataUrl) {
       apiMessages.push({
         role: 'user',
         content: [
@@ -228,7 +264,7 @@ export async function POST(request: Request) {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(25_000),
+        signal: AbortSignal.any([request.signal, AbortSignal.timeout(25_000)]),
         cache: 'no-store',
       });
 
@@ -243,7 +279,10 @@ export async function POST(request: Request) {
         choices?: Array<{ message?: { content?: string | null } }>;
       };
       const rawReply = body.choices?.[0]?.message?.content ?? '';
-      const reply = rawReply.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+      const reply = rawReply
+        .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        .replace(/<think>[\s\S]*$/gi, '')
+        .trim();
       if (!reply) {
         lastErr = `${c.provider}/${c.model} returned empty content`;
         continue;
@@ -262,8 +301,5 @@ export async function POST(request: Request) {
     }
   }
 
-  return NextResponse.json(
-    { ok: false, error: lastErr },
-    { status: 502 },
-  );
+  return NextResponse.json({ ok: false, error: lastErr }, { status: 502 });
 }

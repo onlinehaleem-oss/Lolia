@@ -96,10 +96,8 @@ export function OpportunityRadarBar({
                     ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200 shadow-[0_0_12px_rgba(16,185,129,0.2)]'
                     : isSell
                       ? 'border-red-400/70 bg-red-500/20 text-red-200 shadow-[0_0_12px_rgba(239,68,68,0.2)]'
-                      : isActive
-                        ? 'border-[#F5B82E]/70 bg-[#F5B82E]/15 text-[#F5B82E]'
-                        : 'border-[#24242b] bg-[#0d0d11] text-[#a1a1aa] hover:border-[#3a3a44] hover:text-white'
-                }`}
+                      : 'border-[#24242b] bg-[#0d0d11] text-[#a1a1aa] hover:border-[#3a3a44] hover:text-white'
+                } ${isActive ? 'ring-2 ring-[#F5B82E]' : ''}`}
                 title={isAr ? c.headlineAr : c.headlineEn}
               >
                 <span className="truncate text-white">
@@ -113,7 +111,9 @@ export function OpportunityRadarBar({
                         ? 'text-red-300'
                         : c.side === 'BUY'
                           ? 'text-emerald-400/80'
-                          : 'text-red-400/80'
+                          : c.side === 'SELL'
+                            ? 'text-red-400/80'
+                            : 'text-[#a1a1aa]'
                   }
                 >
                   {c.side === 'BUY' ? '↑' : c.side === 'SELL' ? '↓' : '•'}

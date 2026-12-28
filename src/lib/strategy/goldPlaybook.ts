@@ -14,7 +14,12 @@ export function computeEmaSeries(candles: Candle[], period: number): EmaPoint[] 
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
-    ema = i === 0 ? c.close : c.close * k + ema * (1 - k);
+    if (i < period && i === period - 1) {
+      // Seed EMA with exact SMA once `period` bars are available
+      ema = candles.slice(0, period).reduce((acc, b) => acc + b.close, 0) / period;
+    } else {
+      ema = i === 0 ? c.close : c.close * k + ema * (1 - k);
+    }
     out.push({
       time: c.time,
       value: Number(ema.toFixed(c.close >= 10 ? 2 : 4)),
@@ -25,10 +30,11 @@ export function computeEmaSeries(candles: Candle[], period: number): EmaPoint[] 
 
 export function computeHtfBias(
   htfCandles: Candle[],
-  timeframe: '1h' | '4h' = '1h',
+  timeframe: '1h' | '4h' | '1d' = '1h',
 ): HtfBiasSnapshot {
-  if (htfCandles.length < 10) {
-    const last = htfCandles[htfCandles.length - 1]?.close ?? 0;
+  const closed = htfCandles.length >= 12 ? htfCandles.slice(0, -1) : htfCandles;
+  if (closed.length < 10) {
+    const last = closed[closed.length - 1]?.close ?? 0;
     return {
       timeframe,
       bias: 'RANGING',
@@ -38,9 +44,9 @@ export function computeHtfBias(
     };
   }
 
-  const ema20Arr = computeEmaSeries(htfCandles, 20);
-  const ema50Arr = computeEmaSeries(htfCandles, 50);
-  const lastClose = htfCandles[htfCandles.length - 1].close;
+  const ema20Arr = computeEmaSeries(closed, 20);
+  const ema50Arr = computeEmaSeries(closed, 50);
+  const lastClose = closed[closed.length - 1].close;
   const ema20 = ema20Arr[ema20Arr.length - 1].value;
   const ema50 = ema50Arr[ema50Arr.length - 1].value;
 

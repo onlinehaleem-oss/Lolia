@@ -65,8 +65,8 @@ describe('Institutional Strategy Engine', () => {
 
   it('identifies London Open Killzone via IANA timezone and detects Asian Low sweep', () => {
     const candles: Candle[] = [];
-    // Asian window: 2026-12-26 00:00Z..05:00Z (Tokyo 09:00..14:00)
-    const asiaStart = Math.floor(new Date('2026-12-26T00:00:00Z').getTime() / 1000);
+    // Asian window on a weekday (Mon 2026-12-28 00:00Z..05:00Z = Tokyo 09:00..14:00)
+    const asiaStart = Math.floor(new Date('2026-12-28T00:00:00Z').getTime() / 1000);
     for (let i = 0; i < 6; i++) {
       candles.push({
         time: asiaStart + i * 3600,
@@ -78,7 +78,7 @@ describe('Institutional Strategy Engine', () => {
       });
     }
     // London Open 08:00Z (08:00 Europe/London in winter) sweeps below 3600 and closes back inside!
-    const londonOpen = Math.floor(new Date('2026-12-26T08:00:00Z').getTime() / 1000);
+    const londonOpen = Math.floor(new Date('2026-12-28T08:00:00Z').getTime() / 1000);
     candles.push({
       time: londonOpen,
       open: 3602,
@@ -86,6 +86,24 @@ describe('Institutional Strategy Engine', () => {
       low: 3596, // swept Asian low (3600)
       close: 3604, // closed back above 3600
       volume: 220,
+    });
+    // Closed sweep bar + current live London bar so forming-bar exclusion still evaluates the sweep
+    const londonNext = Math.floor(new Date('2026-12-28T09:00:00Z').getTime() / 1000);
+    candles.push({
+      time: londonNext,
+      open: 3604,
+      high: 3608,
+      low: 3602,
+      close: 3607,
+      volume: 180,
+    });
+    candles.push({
+      time: londonNext + 1800,
+      open: 3607,
+      high: 3609,
+      low: 3605,
+      close: 3608,
+      volume: 140,
     });
 
     const sess = analyzeTradingSession(candles);

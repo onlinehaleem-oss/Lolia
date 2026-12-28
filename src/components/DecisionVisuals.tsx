@@ -56,15 +56,65 @@ export interface KillzoneTimelineInfo {
   countdownAr: string;
   countdownEn: string;
   isKillzoneNow: boolean;
+  bands: Array<{
+    key: string;
+    label: string;
+    leftPct: number;
+    widthPct: number;
+    cls: string;
+    title: string;
+  }>;
+}
+
+function getTzHourFloat(nowMs: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(nowMs));
+  const h = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
+  const m = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
+  return h + m / 60;
+}
+
+function findUtcWindowPct(nowMs: number, timeZone: string, startLocalHour: number, endLocalHour: number): Array<{ leftPct: number; widthPct: number }> {
+  const d = new Date(nowMs);
+  const baseUtcMidnight = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  const activeMins: number[] = [];
+  for (let m = 0; m < 1440; m += 15) {
+    const h = getTzHourFloat(baseUtcMidnight + m * 60_000, timeZone);
+    if (h >= startLocalHour && h < endLocalHour) activeMins.push(m);
+  }
+  if (activeMins.length === 0) return [];
+  const segments: Array<{ leftPct: number; widthPct: number }> = [];
+  let segStart = activeMins[0];
+  let prev = activeMins[0];
+  for (let i = 1; i < activeMins.length; i++) {
+    if (activeMins[i] !== prev + 15) {
+      segments.push({
+        leftPct: (segStart / 1440) * 100,
+        widthPct: ((prev + 15 - segStart) / 1440) * 100,
+      });
+      segStart = activeMins[i];
+    }
+    prev = activeMins[i];
+  }
+  segments.push({
+    leftPct: (segStart / 1440) * 100,
+    widthPct: ((prev + 15 - segStart) / 1440) * 100,
+  });
+  return segments;
 }
 
 export function computeKillzoneTimeline(nowMs = Date.now()): KillzoneTimelineInfo {
   const d = new Date(nowMs);
   const utcHourFloat = d.getUTCHours() + d.getUTCMinutes() / 60;
   const markerPct = Number(((utcHourFloat / 24) * 100).toFixed(2));
+  const londonH = getTzHourFloat(nowMs, 'Europe/London');
+  const nyH = getTzHourFloat(nowMs, 'America/New_York');
+  const tokyoH = getTzHourFloat(nowMs, 'Asia/Tokyo');
 
-  // Windows in UTC hours (institutional approximations aligned with sessions.ts)
-  // Asia: 00:00 - 07:00 | London KZ: 07:00 - 10:00 | Overlap Peak: 13:00 - 16:00 | NY KZ: 16:00 - 17:00
   const fmtMins = (hoursLeft: number) => {
     const total = Math.max(1, Math.round(hoursLeft * 60));
     const h = Math.floor(total / 60);
@@ -74,8 +124,61 @@ export function computeKillzoneTimeline(nowMs = Date.now()): KillzoneTimelineInf
       : { ar: `${m}د`, en: `${m}m` };
   };
 
-  if (utcHourFloat >= 13 && utcHourFloat < 16) {
-    const rem = fmtMins(16 - utcHourFloat);
+  const asiaSegs = findUtcWindowPct(nowMs, 'Asia/Tokyo', 9, 15);
+  const ldnSegs = findUtcWindowPct(nowMs, 'Europe/London', 8, 16);
+  const nySegs = findUtcWindowPct(nowMs, 'America/New_York', 8, 12);
+
+  // Compute overlap segment directly from LDN & NY intersection
+  const dUtcMid = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  const ovMins: number[] = [];
+  for (let m = 0; m < 1440; m += 15) {
+    const t = dUtcMid + m * 60_000;
+    const lh = getTzHourFloat(t, 'Europe/London');
+    const nh = getTzHourFloat(t, 'America/New_York');
+    if (lh >= 8 && lh < 16 && nh >= 8 && nh < 12) ovMins.push(m);
+  }
+  const ovSegs: Array<{ leftPct: number; widthPct: number }> = [];
+  if (ovMins.length > 0) {
+    ovSegs.push({
+      leftPct: (ovMins[0] / 1440) * 100,
+      widthPct: ((ovMins[ovMins.length - 1] + 15 - ovMins[0]) / 1440) * 100,
+    });
+  }
+
+  const bands: KillzoneTimelineInfo['bands'] = [
+    ...asiaSegs.map((s, i) => ({
+      key: `asia-${i}`,
+      label: 'ASIA',
+      ...s,
+      cls: 'bg-violet-500/35',
+      title: 'Asian Session (09:00–15:00 Tokyo)',
+    })),
+    ...ldnSegs.map((s, i) => ({
+      key: `ldn-${i}`,
+      label: 'LDN',
+      ...s,
+      cls: 'bg-emerald-500/45',
+      title: 'London Session (08:00–16:00 London)',
+    })),
+    ...nySegs.map((s, i) => ({
+      key: `ny-${i}`,
+      label: 'NY',
+      ...s,
+      cls: 'bg-sky-400/50',
+      title: 'NY Killzone (08:00–12:00 NY)',
+    })),
+    ...ovSegs.map((s, i) => ({
+      key: `ov-${i}`,
+      label: 'LDN×NY',
+      ...s,
+      cls: 'bg-[#F5B82E]/80',
+      title: 'London × NY Peak Overlap',
+    })),
+  ];
+
+  // DST-safe active window labels aligned with sessions.ts
+  if (londonH >= 8 && londonH < 16 && nyH >= 8 && nyH < 12) {
+    const rem = fmtMins(Math.min(16 - londonH, 12 - nyH));
     return {
       utcHourFloat,
       markerPct,
@@ -84,34 +187,38 @@ export function computeKillzoneTimeline(nowMs = Date.now()): KillzoneTimelineInf
       countdownAr: `متبقي ${rem.ar}`,
       countdownEn: `${rem.en} left`,
       isKillzoneNow: true,
+      bands,
     };
   }
-  if (utcHourFloat >= 7 && utcHourFloat < 10) {
-    const rem = fmtMins(10 - utcHourFloat);
+  if (londonH >= 8 && londonH < 16) {
+    const rem = fmtMins(16 - londonH);
     return {
       utcHourFloat,
       markerPct,
       activeLabelAr: 'افتتاح لندن (Killzone)',
-      activeLabelEn: 'London Open Killzone',
+      activeLabelEn: 'London Killzone',
       countdownAr: `متبقي ${rem.ar}`,
       countdownEn: `${rem.en} left`,
       isKillzoneNow: true,
+      bands,
     };
   }
-  if (utcHourFloat >= 12 && utcHourFloat < 13) {
-    const rem = fmtMins(13 - utcHourFloat);
+  if (nyH >= 8 && nyH < 12) {
+    const rem = fmtMins(12 - nyH);
     return {
       utcHourFloat,
       markerPct,
-      activeLabelAr: 'افتتاح نيويورك (Killzone)',
-      activeLabelEn: 'NY Open Killzone',
-      countdownAr: `التداخل بعد ${rem.ar}`,
-      countdownEn: `Overlap in ${rem.en}`,
+      activeLabelAr: 'جلسة نيويورك (Killzone)',
+      activeLabelEn: 'NY Killzone',
+      countdownAr: `متبقي ${rem.ar}`,
+      countdownEn: `${rem.en} left`,
       isKillzoneNow: true,
+      bands,
     };
   }
-  if (utcHourFloat >= 0 && utcHourFloat < 7) {
-    const rem = fmtMins(7 - utcHourFloat);
+  if (tokyoH >= 9 && tokyoH < 15) {
+    const hoursToLdn = londonH < 8 ? 8 - londonH : 24 - londonH + 8;
+    const rem = fmtMins(hoursToLdn);
     return {
       utcHourFloat,
       markerPct,
@@ -120,22 +227,11 @@ export function computeKillzoneTimeline(nowMs = Date.now()): KillzoneTimelineInf
       countdownAr: `لندن بعد ${rem.ar}`,
       countdownEn: `London in ${rem.en}`,
       isKillzoneNow: false,
-    };
-  }
-  if (utcHourFloat >= 10 && utcHourFloat < 12) {
-    const rem = fmtMins(13 - utcHourFloat);
-    return {
-      utcHourFloat,
-      markerPct,
-      activeLabelAr: 'هدوء منتصف أوروبا',
-      activeLabelEn: 'EU Mid-Session Calm',
-      countdownAr: `التداخل بعد ${rem.ar}`,
-      countdownEn: `Overlap in ${rem.en}`,
-      isKillzoneNow: false,
+      bands,
     };
   }
 
-  const nextLondon = utcHourFloat < 7 ? 7 - utcHourFloat : 24 - utcHourFloat + 7;
+  const nextLondon = londonH < 8 ? 8 - londonH : 24 - londonH + 8;
   const rem = fmtMins(nextLondon);
   return {
     utcHourFloat,
@@ -145,6 +241,7 @@ export function computeKillzoneTimeline(nowMs = Date.now()): KillzoneTimelineInf
     countdownAr: `لندن بعد ${rem.ar}`,
     countdownEn: `London in ${rem.en}`,
     isKillzoneNow: false,
+    bands,
   };
 }
 
@@ -171,11 +268,14 @@ export function ConfluenceRadialGauge({
   value,
   verdict,
   label,
+  lang = 'ar',
 }: {
   value: number;
   verdict: SignalVerdict;
   label: string;
+  lang?: Lang;
 }) {
+  const isAr = lang === 'ar';
   const clamped = Math.max(0, Math.min(100, Math.round(value)));
   const r = 24;
   const c = 2 * Math.PI * r;
@@ -183,7 +283,7 @@ export function ConfluenceRadialGauge({
   const color = verdictStroke(verdict);
 
   return (
-    <div className="flex items-center gap-2.5">
+    <div className="flex flex-wrap items-center gap-2.5">
       <div className="relative h-14 w-14 shrink-0" dir="ltr">
         <svg viewBox="0 0 60 60" className="h-full w-full -rotate-90">
           <circle
@@ -216,7 +316,11 @@ export function ConfluenceRadialGauge({
       <div className="min-w-0 leading-tight">
         <div className="text-[11px] font-bold text-white">{label}</div>
         <div className="mt-0.5 font-mono text-[10px] text-[#a1a1aa]">
-          {clamped >= 75 ? 'HIGH CONFLUENCE' : clamped >= 50 ? 'DEVELOPING' : 'EARLY'}
+          {clamped >= 75
+            ? isAr ? 'توافق عالٍ' : 'HIGH CONFLUENCE'
+            : clamped >= 50
+              ? isAr ? 'قيد التشكّل' : 'DEVELOPING'
+              : isAr ? 'مبكر' : 'EARLY'}
         </div>
       </div>
     </div>
@@ -351,8 +455,12 @@ export function VisualPriceLadder({
         <span className={pos.isBuy ? 'text-red-300' : 'text-emerald-300'}>
           {pos.isBuy ? 'SL' : 'TP2'}
         </span>
-        <span className="text-[#F5B82E]">ENTRY</span>
-        <span className="text-emerald-300/80">TP1</span>
+        <span className={pos.isBuy ? 'text-[#F5B82E]' : 'text-emerald-300/80'}>
+          {pos.isBuy ? 'ENTRY' : 'TP1'}
+        </span>
+        <span className={pos.isBuy ? 'text-emerald-300/80' : 'text-[#F5B82E]'}>
+          {pos.isBuy ? 'TP1' : 'ENTRY'}
+        </span>
         <span className={pos.isBuy ? 'text-emerald-300' : 'text-red-300'}>
           {pos.isBuy ? 'TP2' : 'SL'}
         </span>
@@ -369,7 +477,15 @@ export function KillzoneTimelineBar({
   session: SessionSnapshot;
 }) {
   const isAr = lang === 'ar';
-  const info = computeKillzoneTimeline();
+  const [nowMs, setNowMs] = React.useState<number | null>(null);
+
+  React.useEffect(() => {
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const info = nowMs !== null ? computeKillzoneTimeline(nowMs) : null;
 
   return (
     <div className="card-luxury rounded-xl px-3 py-2" dir="ltr">
@@ -377,63 +493,61 @@ export function KillzoneTimelineBar({
         <div className="flex items-center gap-2">
           <span
             className={`h-1.5 w-1.5 rounded-full ${
-              info.isKillzoneNow
+              info?.isKillzoneNow
                 ? 'bg-emerald-400 animate-pulse-soft'
                 : 'bg-[#F5B82E]'
             }`}
           />
           <span className="font-bold text-white" dir={isAr ? 'rtl' : 'ltr'}>
-            {isAr ? info.activeLabelAr : info.activeLabelEn}
+            {info
+              ? isAr
+                ? info.activeLabelAr
+                : info.activeLabelEn
+              : isAr
+                ? session.labelAr
+                : session.labelEn}
           </span>
         </div>
         <div className="flex items-center gap-2.5 font-mono text-[10px] text-[#a1a1aa]">
-          <span className={info.isKillzoneNow ? 'font-bold text-emerald-300' : 'text-[#F5B82E]'} dir={isAr ? 'rtl' : 'ltr'}>
-            {isAr ? info.countdownAr : info.countdownEn}
-          </span>
+          {info && (
+            <span
+              className={info.isKillzoneNow ? 'font-bold text-emerald-300' : 'text-[#F5B82E]'}
+              dir={isAr ? 'rtl' : 'ltr'}
+            >
+              {isAr ? info.countdownAr : info.countdownEn}
+            </span>
+          )}
           <span>CAIRO {session.cairoTime}</span>
         </div>
       </div>
 
-      {/* 24h UTC Session Track */}
+      {/* 24h UTC DST-Safe Session Track */}
       <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-[#16161d]">
-        {/* Asia 00-07 (0% -> 29.17%) */}
-        <div
-          className="absolute inset-y-0 bg-violet-500/35"
-          style={{ left: '0%', width: '29.17%' }}
-          title="Asia 00:00–07:00 UTC"
-        />
-        {/* London KZ 07-10 (29.17% -> 41.67%) */}
-        <div
-          className="absolute inset-y-0 bg-emerald-500/55"
-          style={{ left: '29.17%', width: '12.5%' }}
-          title="London Killzone 07:00–10:00 UTC"
-        />
-        {/* NY Open 12-13 (50% -> 54.17%) */}
-        <div
-          className="absolute inset-y-0 bg-sky-400/50"
-          style={{ left: '50%', width: '4.17%' }}
-          title="NY Open 12:00–13:00 UTC"
-        />
-        {/* Overlap Peak 13-16 (54.17% -> 66.67%) */}
-        <div
-          className="absolute inset-y-0 bg-[#F5B82E]/75"
-          style={{ left: '54.17%', width: '12.5%' }}
-          title="London × NY Overlap 13:00–16:00 UTC"
-        />
+        {info?.bands.map((b) => (
+          <div
+            key={b.key}
+            className={`absolute inset-y-0 ${b.cls}`}
+            style={{ left: `${b.leftPct.toFixed(2)}%`, width: `${b.widthPct.toFixed(2)}%` }}
+            title={b.title}
+          />
+        ))}
 
         {/* Live Marker */}
-        <span
-          className="absolute -top-0.5 h-3.5 w-[2.5px] rounded-full bg-white shadow-[0_0_8px_#fff]"
-          style={{ left: `${info.markerPct}%`, transform: 'translateX(-50%)' }}
-        />
+        {info && (
+          <span
+            className="absolute -top-0.5 h-3.5 w-[2.5px] rounded-full bg-white shadow-[0_0_8px_#fff]"
+            style={{ left: `${info.markerPct}%`, transform: 'translateX(-50%)' }}
+          />
+        )}
       </div>
 
-      <div className="mt-1 flex justify-between font-mono text-[8.5px] text-[#71717a]">
-        <span>00Z</span>
-        <span className="text-violet-300/80">ASIA</span>
-        <span className="text-emerald-300/90">LDN</span>
-        <span className="text-[#F5B82E]">LDN×NY</span>
-        <span>24Z</span>
+      <div className="relative mt-1 h-3 font-mono text-[8.5px] text-[#71717a]">
+        <span className="absolute left-0">00Z</span>
+        <span className="absolute left-[12.5%] -translate-x-1/2 text-violet-300/80">ASIA</span>
+        <span className="absolute left-[38%] -translate-x-1/2 text-emerald-300/90">LDN</span>
+        <span className="absolute left-[58%] -translate-x-1/2 text-[#F5B82E]">LDN×NY</span>
+        <span className="absolute left-[72%] -translate-x-1/2 text-sky-300/85">NY</span>
+        <span className="absolute right-0">24Z</span>
       </div>
     </div>
   );

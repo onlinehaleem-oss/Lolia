@@ -1,9 +1,11 @@
 import { GoogleGenAI } from '@google/genai';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
+import { requireAuthorizedUser } from '@/lib/auth/routeGuard';
 import {
   callOpenAiCompatibleChat,
   extractJsonObject,
+  findModelOption,
   type AiProviderId,
 } from '@/lib/ai/providers';
 import {
@@ -98,9 +100,7 @@ function buildCandidates(
       apiKey: nvidiaKey,
       expectJson: false,
       useMaxCompletionTokensField: false,
-      extraBody: model.startsWith('nvidia/')
-        ? { chat_template_kwargs: { enable_thinking: false } }
-        : undefined,
+      extraBody: { chat_template_kwargs: { enable_thinking: false } },
     });
   };
 
@@ -116,6 +116,9 @@ function buildCandidates(
 }
 
 export async function POST(request: Request) {
+  const auth = await requireAuthorizedUser();
+  if (!auth.ok) return auth.response;
+
   const raw = await request.json().catch(() => null);
   const parsed = requestSchema.safeParse(raw);
   if (!parsed.success) {
@@ -130,6 +133,26 @@ export async function POST(request: Request) {
   }
 
   const { url, extraNotes, provider, model } = parsed.data;
+  if (provider === 'deterministic') {
+    return NextResponse.json(
+      {
+        ok: false,
+        errorAr: 'تحليل الروابط يتطلب نموذج ذكاء اصطناعي فعّال (وليس المحرك المحلي).',
+        errorEn: 'URL distillation requires a live AI model (not deterministic mode).',
+      },
+      { status: 400 },
+    );
+  }
+  if (provider && model && provider !== 'custom' && !findModelOption(provider, model)) {
+    return NextResponse.json(
+      {
+        ok: false,
+        errorAr: 'النموذج المختار غير مدعوم.',
+        errorEn: 'Selected AI model is not in the allowed catalog.',
+      },
+      { status: 400 },
+    );
+  }
   const platform = detectVideoPlatform(url);
   if (!platform) {
     return NextResponse.json(
@@ -162,13 +185,18 @@ export async function POST(request: Request) {
           .filter(Boolean)
           .join('\n\n');
 
-        const interaction = await ai.interactions.create({
-          model: 'gemini-helium',
-          input: [
-            { type: 'text', text: promptParts },
-            { type: 'video', uri: video.canonicalUrl },
-          ],
-        });
+        const interaction = await Promise.race([
+          ai.interactions.create({
+            model: 'gemini-helium',
+            input: [
+              { type: 'text', text: promptParts },
+              { type: 'video', uri: video.canonicalUrl },
+            ],
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Gemini video timeout')), 25_000),
+          ),
+        ]);
         const rawText = interaction.output_text ?? '';
         if (rawText.trim()) {
           const obj = JSON.parse(extractJsonObject(rawText));
@@ -182,10 +210,10 @@ export async function POST(request: Request) {
               latencyMs: Date.now() - gemStart,
               video: { ...video, quality: 'full_video_multimodal' as const },
               strategy: {
-                title: validated.data.title.trim(),
-                titleAr: validated.data.titleAr.trim(),
+                title: validated.data.title.trim().slice(0, 160),
+                titleAr: validated.data.titleAr.trim().slice(0, 160),
                 sourceType: 'video' as const,
-                sourceRef: video.canonicalUrl,
+                sourceRef: video.canonicalUrl.slice(0, 600),
                 assetScope: validated.data.assetScope,
                 regimeScope: validated.data.regimeScope,
                 priority: Math.round(
@@ -295,10 +323,10 @@ export async function POST(request: Request) {
           latencyMs: res.latencyMs,
           video,
           strategy: {
-            title: validated.data.title.trim(),
-            titleAr: validated.data.titleAr.trim(),
+            title: validated.data.title.trim().slice(0, 160),
+            titleAr: validated.data.titleAr.trim().slice(0, 160),
             sourceType: 'video' as const,
-            sourceRef: video.canonicalUrl,
+            sourceRef: video.canonicalUrl.slice(0, 600),
             assetScope: validated.data.assetScope,
             regimeScope: validated.data.regimeScope,
             priority: Math.round(

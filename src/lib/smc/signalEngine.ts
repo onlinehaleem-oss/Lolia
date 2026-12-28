@@ -329,16 +329,18 @@ export function analyzeMarketSmc(
     dailyLossLocked?: boolean;
     macroIntel?: MacroIntelResponse | null;
     customStrategies?: StrategyModule[];
+    excludeFormingBar?: boolean;
   },
 ): SmcAnalysisResult {
   const symbol: SymbolId = options?.symbol ?? activePosition?.symbol ?? 'XAUUSD';
   const htfBias = options?.htfBias ?? null;
+  const excludeForming = options?.excludeFormingBar !== false;
 
   const structure = detectSmcStructure(candles, {
-    excludeFormingBar: candles.length >= 9,
+    excludeFormingBar: excludeForming && candles.length >= 9,
   });
-  const regime = detectMarketRegime(candles, true);
-  const session = analyzeTradingSession(candles);
+  const regime = detectMarketRegime(candles, excludeForming);
+  const session = analyzeTradingSession(candles, { excludeFormingBar: excludeForming });
   const ema20 = computeEmaSeries(candles, 20);
   const ema50 = computeEmaSeries(candles, 50);
   const vwapData = computeSessionVwap(candles);
@@ -348,7 +350,8 @@ export function analyzeMarketSmc(
   const lastCandleTime = lastCandle ? lastCandle.time : 0;
   const atr = structure.atr || 1;
 
-  const closedCandles = candles.length >= 9 ? candles.slice(0, -1) : candles;
+  const closedCandles =
+    excludeForming && candles.length >= 9 ? candles.slice(0, -1) : candles;
   const closedLen = closedCandles.length;
   const lastClosedBar = closedCandles[closedCandles.length - 1];
   const refPrice = lastClosedBar ? lastClosedBar.close : lastPrice;
@@ -390,9 +393,9 @@ export function analyzeMarketSmc(
         : null;
 
   const direction: 'BUY' | 'SELL' =
-    hasDoubleBottom && (!hasDoubleTop || lastChoch?.direction !== 'BEARISH')
+    hasDoubleBottom && lastChoch?.direction !== 'BEARISH'
       ? 'BUY'
-      : hasDoubleTop && (!hasDoubleBottom || lastChoch?.direction !== 'BULLISH')
+      : hasDoubleTop && lastChoch?.direction !== 'BULLISH'
         ? 'SELL'
         : sweepDir
           ? sweepDir
@@ -638,7 +641,11 @@ export function analyzeMarketSmc(
     revMissing.push(direction === 'BUY' ? 'DOUBLE_BOTTOM' : 'DOUBLE_TOP');
   }
 
-  if (freshTrendBroken) {
+  const trendBreakMatchesDir = Boolean(
+    freshTrendBroken &&
+      structure.trendline?.direction === (direction === 'BUY' ? 'DOWN' : 'UP'),
+  );
+  if (trendBreakMatchesDir) {
     reversalConfluence += 25;
     revCompleted.push('TREND_BREAK');
   } else {
@@ -922,7 +929,7 @@ export function analyzeMarketSmc(
       eyebrowEn: 'STEP 06 · RISK & GATE · THE TRADE',
       eyebrowAr: 'الخطوة 06 · المخاطر والبوابة · الصفقة',
       titleEn: setup
-        ? `${setup.side} @ ${fmt(setup.entry)} · R:R 1 : ${setup.riskReward} (${disciplineGate.score}/6)`
+        ? `${setup.side} @ ${fmt(setup.entry)} · R:R 1 : ${setup.riskReward} (${disciplineGate.score}/${disciplineGate.maxScore})`
         : 'Risk plan pending confirmed setup',
       titleAr: setup
         ? `الستوب ${setup.side === 'BUY' ? 'تحت القاع' : 'فوق القمة'} · R:R 1 : ${setup.riskReward}`
@@ -930,13 +937,13 @@ export function analyzeMarketSmc(
       bulletsEn: setup
         ? [
             `Entry ${fmt(setup.entry)} · Stop ${fmt(setup.stopLoss)}`,
-            `Gate Score: ${disciplineGate.score}/6 · TP2 ${fmt(setup.tp2)}`,
+            `Gate Score: ${disciplineGate.score}/${disciplineGate.maxScore} · TP2 ${fmt(setup.tp2)}`,
           ]
         : ['Risk max 1% per trade.'],
       bulletsAr: setup
         ? [
             `دخول ${fmt(setup.entry)} · وقف خسارة ${fmt(setup.stopLoss)}`,
-            `بوابة الانضباط: ${disciplineGate.score}/6 · هدف ثاني ${fmt(setup.tp2)}`,
+            `بوابة الانضباط: ${disciplineGate.score}/${disciplineGate.maxScore} · هدف ثاني ${fmt(setup.tp2)}`,
           ]
         : ['لا تخاطر بأكثر من 1% في الصفقة الواحدة.'],
       completed: disciplineGate.approved && confluence >= 75,
@@ -1005,6 +1012,7 @@ export function analyzeMarketSmc(
     structure: dirStructure,
     session,
     htfBias,
+    regime: regime.regime,
     macroIntel: options?.macroIntel ?? null,
     baseSetup: setup,
     fvgNearOrRetested,
@@ -1033,11 +1041,13 @@ export function analyzeMarketSmc(
   };
 
   // Active Position Monitoring -> EXIT / HOLD decisions take priority!
+  const isBuyPos = activePosition ? activePosition.side === 'BUY' : true;
   if (activePosition) {
-    const isBuy = activePosition.side === 'BUY';
+    const isBuy = isBuyPos;
+    const safeEntry = activePosition.entryPrice > 0 ? activePosition.entryPrice : 1;
     const rawPnlPct = isBuy
-      ? ((lastPrice - activePosition.entryPrice) / activePosition.entryPrice) * 100
-      : ((activePosition.entryPrice - lastPrice) / activePosition.entryPrice) * 100;
+      ? ((lastPrice - safeEntry) / safeEntry) * 100
+      : ((safeEntry - lastPrice) / safeEntry) * 100;
     const tp1Hit = isBuy
       ? lastPrice >= activePosition.tp1
       : lastPrice <= activePosition.tp1;
@@ -1142,19 +1152,19 @@ export function analyzeMarketSmc(
       exitGuidance,
       headlineAr:
         exitGuidance.action === 'TAKE_PARTIAL'
-          ? 'صدمة تقلب — احجز جزء من الربح'
+          ? (rawPnlPct > 0 ? 'صدمة تقلب — احجز جزء من الربح' : 'صدمة تقلب — خفّف المخاطرة فوراً')
           : tp1Hit
             ? 'الهدف الأول تحقق — انقل الستوب للدخول'
             : 'صفقتك مفتوحة — احتفظ والتزم بالخطة',
       headlineHighlightAr:
         exitGuidance.action === 'TAKE_PARTIAL'
-          ? 'احجز جزء من الربح'
+          ? (rawPnlPct > 0 ? 'احجز جزء من الربح' : 'خفّف المخاطرة فوراً')
           : tp1Hit
             ? 'انقل الستوب للدخول'
             : 'احتفظ والتزم بالخطة',
       headlineEn:
         exitGuidance.action === 'TAKE_PARTIAL'
-          ? 'Volatility spike — Secure partial profits'
+          ? (rawPnlPct > 0 ? 'Volatility spike — Secure partial profits' : 'Volatility spike — Trim risk exposure')
           : tp1Hit
             ? 'TP1 hit — Move SL to breakeven'
             : 'Position active — Hold with plan',
@@ -1257,26 +1267,50 @@ export function analyzeMarketSmc(
     verdict = setup.side === 'BUY' ? 'ENTER_BUY' : 'ENTER_SELL';
   }
 
-  // Executable User-Learned Strategy Override: when ALL compiled rules of the user's
-  // top active strategy are met on live closed candles (+ Gate & Trap Guards clear),
-  // apply its custom SL/TP geometry and trigger ENTER directly on the chart!
+  // Executable User-Learned Strategy Override: validate invalidation, missed run-away,
+  // and R:R against activeCustomStrategy.customSetup itself (never baseSetup!).
   let matchedUserStrategyTriggered = false;
   if (
     activeCustomStrategy?.triggered &&
     activeCustomStrategy.customSetup &&
-    !setupIsInvalidated &&
-    !setupIsMissed &&
     !opposingSweepTrap &&
-    disciplineGate.approved
+    !options?.dailyLossLocked &&
+    !(symbol === 'XAUUSD' && options?.newsBlackout?.active)
   ) {
-    setup = { ...activeCustomStrategy.customSetup, status: 'ACTIVE' };
-    verdict = setup.side === 'BUY' ? 'ENTER_BUY' : 'ENTER_SELL';
-    matchedUserStrategyTriggered = true;
-    if (!citedStrategies.includes(activeCustomStrategy.strategyId)) {
-      citedStrategies.unshift(activeCustomStrategy.strategyId);
+    const cs = activeCustomStrategy.customSetup;
+    const csIsBuy = cs.side === 'BUY';
+    const csInvalidated = csIsBuy
+      ? lastPrice <= cs.stopLoss
+      : lastPrice >= cs.stopLoss;
+    const csRisk = Math.abs(cs.entry - cs.stopLoss);
+    const csFav = csIsBuy ? lastPrice - cs.entry : cs.entry - lastPrice;
+    const csMissed =
+      !csInvalidated && csRisk > 0 && csFav >= csRisk * 0.85;
+    const csGateOk =
+      cs.riskReward >= 1.5 &&
+      evaluateDisciplineGate({
+        symbol,
+        setup: cs,
+        regime,
+        session,
+        htfBias,
+        confluence: 100,
+        hasDoublePattern: Boolean(structure.doublePattern),
+        newsBlackout: options?.newsBlackout ?? null,
+        dailyLossLocked: Boolean(options?.dailyLossLocked),
+        macroAlignment,
+      }).approved;
+
+    if (!csInvalidated && !csMissed && csGateOk) {
+      setup = { ...cs, status: 'ACTIVE' };
+      verdict = setup.side === 'BUY' ? 'ENTER_BUY' : 'ENTER_SELL';
+      matchedUserStrategyTriggered = true;
+      if (!citedStrategies.includes(activeCustomStrategy.strategyId)) {
+        citedStrategies.unshift(activeCustomStrategy.strategyId);
+      }
+      baseIntel.activeStrategyAr = activeCustomStrategy.titleAr;
+      baseIntel.activeStrategyEn = activeCustomStrategy.title;
     }
-    baseIntel.activeStrategyAr = activeCustomStrategy.titleAr;
-    baseIntel.activeStrategyEn = activeCustomStrategy.title;
   }
 
   if (setup) {
@@ -1320,7 +1354,7 @@ export function analyzeMarketSmc(
     return {
       lastPrice,
       lastCandleTime,
-      structure,
+      structure: dirStructure,
       verdict: 'WAIT',
       confidence: Math.max(30, confluence),
       setup,
@@ -1350,7 +1384,7 @@ export function analyzeMarketSmc(
     return {
       lastPrice,
       lastCandleTime,
-      structure,
+      structure: dirStructure,
       verdict: 'WAIT',
       confidence: Math.max(25, Math.min(confluence, 45)),
       setup,
@@ -1381,7 +1415,7 @@ export function analyzeMarketSmc(
     return {
       lastPrice,
       lastCandleTime,
-      structure,
+      structure: dirStructure,
       verdict,
       confidence: Math.max(15, Math.min(95, confluence)),
       setup,
@@ -1397,8 +1431,8 @@ export function analyzeMarketSmc(
       headlineHighlightEn: isTrend ? 'Confirmed Buy' : 'Buy on FVG retest',
       actionTitleAr: 'ادخل شراء الآن (ENTER BUY)',
       actionTitleEn: 'ENTER BUY',
-      instructionAr: `اكتملت التأكيدات (${isTrend ? 'استمرار اتجاه' : 'انعكاس SMC'}): دخول عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
-      instructionEn: `All SMC signals aligned (${isTrend ? 'Trend Continuation' : 'Reversal'}): Enter BUY at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionAr: `اكتملت التأكيدات (${isTrend ? 'استمرار اتجاه' : 'انعكاس SMC'}): دخول عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1.2)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionEn: `All SMC signals aligned (${isTrend ? 'Trend Continuation' : 'Reversal'}): Enter BUY at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1.2), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
       invalidationAr: `تُلغى الفكرة فوراً بإغلاق شمعة أسفل ${fmt(setup.stopLoss)}.`,
       invalidationEn: `Setup invalidated on candle close below ${fmt(setup.stopLoss)}.`,
       steps,
@@ -1414,7 +1448,7 @@ export function analyzeMarketSmc(
     return {
       lastPrice,
       lastCandleTime,
-      structure,
+      structure: dirStructure,
       verdict,
       confidence: Math.max(15, Math.min(95, confluence)),
       setup,
@@ -1430,8 +1464,8 @@ export function analyzeMarketSmc(
       headlineHighlightEn: isTrend ? 'Confirmed Sell' : 'Sell on FVG retest',
       actionTitleAr: 'ادخل بيع الآن (ENTER SELL)',
       actionTitleEn: 'ENTER SELL',
-      instructionAr: `اكتملت التأكيدات (${isTrend ? 'استمرار اتجاه' : 'انعكاس SMC'}): دخول بيع عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
-      instructionEn: `All SMC signals aligned (${isTrend ? 'Trend Continuation' : 'Reversal'}): Enter SELL at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionAr: `اكتملت التأكيدات (${isTrend ? 'استمرار اتجاه' : 'انعكاس SMC'}): دخول بيع عند ${fmt(setup.entry)}، وقف الخسارة عند ${fmt(setup.stopLoss)}، هدف أول ${fmt(setup.tp1)} (1:1.2)، هدف ثاني ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
+      instructionEn: `All SMC signals aligned (${isTrend ? 'Trend Continuation' : 'Reversal'}): Enter SELL at ${fmt(setup.entry)}, SL ${fmt(setup.stopLoss)}, TP1 ${fmt(setup.tp1)} (1:1.2), TP2 ${fmt(setup.tp2)} (R:R 1:${setup.riskReward}).`,
       invalidationAr: `تُلغى الفكرة فوراً بإغلاق شمعة أعلى ${fmt(setup.stopLoss)}.`,
       invalidationEn: `Setup invalidated on candle close above ${fmt(setup.stopLoss)}.`,
       steps,

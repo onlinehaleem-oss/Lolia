@@ -42,7 +42,7 @@ function strategyForRegime(regime: MarketRegime): { en: string; ar: string } {
  *
  * Uses CLOSED bars only when `excludeFormingBar` is true and history allows.
  * Fast volatility shock detector is un-hysteresed for capital protection.
- * Trend vs Range transitions apply 3-bar hysteresis (ADX >= 25 enter / < 20 exit).
+ * Trend vs Range transitions apply true causal 3-bar hysteresis (ADX >= 25 enter / < 20 exit).
  */
 export function detectMarketRegime(
   candles: Candle[],
@@ -51,7 +51,7 @@ export function detectMarketRegime(
   hysteresisBars = 3,
 ): RegimeSnapshot {
   const closed =
-    excludeFormingBar && candles.length > period * 2 + 4
+    excludeFormingBar && candles.length >= 9
       ? candles.slice(0, -1)
       : candles;
 
@@ -71,7 +71,6 @@ export function detectMarketRegime(
     };
   }
 
-  // Compute True Range, +DM, -DM
   const trs: number[] = [];
   const plusDms: number[] = [];
   const minusDms: number[] = [];
@@ -91,7 +90,6 @@ export function detectMarketRegime(
     minusDms.push(downMove > upMove && downMove > 0 ? downMove : 0);
   }
 
-  // If fewer than 2 * period bars, compute simple fallback ATR + range state
   if (trs.length < period) {
     const simpleAtr = trs.reduce((a, b) => a + b, 0) / Math.max(trs.length, 1);
     const strat = strategyForRegime('RANGING');
@@ -109,33 +107,29 @@ export function detectMarketRegime(
     };
   }
 
-  // Wilder smoothing
+  // Wilder smoothing — include initial period-bar DX (fixes off-by-one)
   let smoothTr = trs.slice(0, period).reduce((a, b) => a + b, 0);
   let smoothPlusDm = plusDms.slice(0, period).reduce((a, b) => a + b, 0);
   let smoothMinusDm = minusDms.slice(0, period).reduce((a, b) => a + b, 0);
 
-  const dxSeries: number[] = [];
   let lastAtr = smoothTr / period;
-  let lastPlusDi = 0;
-  let lastMinusDi = 0;
-  const atrSeries: number[] = [lastAtr];
+  let lastPlusDi = smoothTr > 0 ? (smoothPlusDm / smoothTr) * 100 : 0;
+  let lastMinusDi = smoothTr > 0 ? (smoothMinusDm / smoothTr) * 100 : 0;
+  const initSum = lastPlusDi + lastMinusDi;
+  const dxSeries: number[] = [
+    initSum > 0 ? (Math.abs(lastPlusDi - lastMinusDi) / initSum) * 100 : 0,
+  ];
 
   for (let i = period; i < trs.length; i++) {
     smoothTr = smoothTr - smoothTr / period + trs[i];
     smoothPlusDm = smoothPlusDm - smoothPlusDm / period + plusDms[i];
     smoothMinusDm = smoothMinusDm - smoothMinusDm / period + minusDms[i];
 
-    const atrVal = smoothTr / period;
-    const pDi = smoothTr > 0 ? (smoothPlusDm / smoothTr) * 100 : 0;
-    const mDi = smoothTr > 0 ? (smoothMinusDm / smoothTr) * 100 : 0;
-    const diSum = pDi + mDi;
-    const dx = diSum > 0 ? (Math.abs(pDi - mDi) / diSum) * 100 : 0;
-
-    lastAtr = atrVal;
-    lastPlusDi = pDi;
-    lastMinusDi = mDi;
-    atrSeries.push(atrVal);
-    dxSeries.push(dx);
+    lastAtr = smoothTr / period;
+    lastPlusDi = smoothTr > 0 ? (smoothPlusDm / smoothTr) * 100 : 0;
+    lastMinusDi = smoothTr > 0 ? (smoothMinusDm / smoothTr) * 100 : 0;
+    const diSum = lastPlusDi + lastMinusDi;
+    dxSeries.push(diSum > 0 ? (Math.abs(lastPlusDi - lastMinusDi) / diSum) * 100 : 0);
   }
 
   // Smooth DX into ADX series
@@ -147,10 +141,8 @@ export function detectMarketRegime(
       adx = (adx * (period - 1) + dxSeries[i]) / period;
       adxSeries.push(adx);
     }
-  } else if (dxSeries.length > 0) {
-    adxSeries = [dxSeries.reduce((a, b) => a + b, 0) / dxSeries.length];
   } else {
-    adxSeries = [0];
+    adxSeries = [dxSeries.reduce((a, b) => a + b, 0) / Math.max(dxSeries.length, 1)];
   }
 
   const lastAdx = adxSeries[adxSeries.length - 1] ?? 0;
@@ -170,7 +162,6 @@ export function detectMarketRegime(
 
   const volatilityState = classifyVolatilityState(atrZScore);
 
-  // Hysteresis-based regime classification (un-hysteresed for CRITICAL_SHOCK)
   let confirmedRegime: MarketRegime = 'RANGING';
   let barsConfirmed = 1;
 
@@ -178,25 +169,54 @@ export function detectMarketRegime(
     confirmedRegime = 'VOLATILITY_SHOCK';
     barsConfirmed = 1;
   } else {
-    const recentAdx = adxSeries.slice(-hysteresisBars);
-    const allTrending =
-      recentAdx.length >= Math.min(hysteresisBars, adxSeries.length) &&
-      recentAdx.every((v) => v >= 25);
-    const allRanging = recentAdx.every((v) => v < 20);
+    // True causal hysteresis walk:
+    // - RANGING -> TRENDING requires `hysteresisBars` consecutive bars >= 25
+    // - TRENDING -> RANGING requires `hysteresisBars` consecutive bars < 20
+    // - Deadband [20, 25) preserves the prior confirmed state
+    let isTrending = false;
+    let streak = 0;
+    let trendBars = 0;
+    let rangeBars = 0;
 
-    if (allTrending || (lastAdx >= 25 && adxSeries.length < hysteresisBars)) {
+    for (let k = 0; k < adxSeries.length; k++) {
+      const v = adxSeries[k];
+      if (!isTrending) {
+        if (v >= 25) {
+          trendBars++;
+          if (trendBars >= hysteresisBars) {
+            isTrending = true;
+            streak = trendBars;
+            rangeBars = 0;
+          } else {
+            streak++;
+          }
+        } else {
+          trendBars = 0;
+          streak++;
+        }
+      } else {
+        if (v < 20) {
+          rangeBars++;
+          if (rangeBars >= hysteresisBars) {
+            isTrending = false;
+            streak = rangeBars;
+            trendBars = 0;
+          } else {
+            streak++;
+          }
+        } else {
+          rangeBars = 0;
+          streak++;
+        }
+      }
+    }
+
+    if (isTrending) {
       confirmedRegime = lastPlusDi >= lastMinusDi ? 'TRENDING_BULL' : 'TRENDING_BEAR';
-      barsConfirmed = recentAdx.length;
-    } else if (allRanging) {
-      confirmedRegime = 'RANGING';
-      barsConfirmed = recentAdx.length;
-    } else if (lastAdx >= 22) {
-      confirmedRegime = lastPlusDi >= lastMinusDi ? 'TRENDING_BULL' : 'TRENDING_BEAR';
-      barsConfirmed = 1;
     } else {
       confirmedRegime = 'RANGING';
-      barsConfirmed = 1;
     }
+    barsConfirmed = Math.max(1, streak);
   }
 
   const strat = strategyForRegime(confirmedRegime);

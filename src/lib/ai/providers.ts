@@ -331,25 +331,84 @@ export function getDefaultSelection(): {
   if (process.env.OPENCODE_API_KEY) {
     return { provider: 'opencode', model: 'deepseek-v4.1-flash-free' };
   }
+  if (process.env.AI_CUSTOM_BASE_URL && process.env.AI_CUSTOM_API_KEY) {
+    return {
+      provider: 'custom',
+      model: process.env.AI_CUSTOM_MODEL || 'custom-model',
+    };
+  }
   return { provider: 'deterministic', model: 'smc-v2' };
 }
 
 /**
- * Strips `<think>...</think>` blocks, markdown fences, and leading/trailing prose
+ * Checks whether a model ID is known to use `<think>`/reasoning tokens on NVIDIA NIM.
+ */
+export function shouldDisableNvidiaThinking(model: string): boolean {
+  return /^(nvidia|qwen|z-ai|moonshotai|stepfun-ai)\//i.test(model);
+}
+
+/**
+ * Finds the first balanced top-level JSON object substring inside arbitrary text.
+ */
+function findBalancedJsonObject(input: string): string | null {
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}' && depth > 0) {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        const candidate = input.slice(start, i + 1);
+        try {
+          JSON.parse(candidate);
+          return candidate;
+        } catch {
+          start = -1;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Strips closed AND unclosed `<think>` blocks, markdown fences, and leading/trailing prose
  * so strict JSON parsing works across reasoning models (GPT-OSS, Qwen, DeepSeek).
  */
 export function extractJsonObject(raw: string): string {
-  let cleaned = raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+  const withoutClosedThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '');
+  const withoutAnyThink = withoutClosedThink.replace(/<think>[\s\S]*$/gi, '');
+  const cleaned = withoutAnyThink
     .trim()
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/, '')
     .trim();
 
+  const balanced = findBalancedJsonObject(cleaned);
+  if (balanced) return balanced;
+
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
   if (firstBrace !== -1 && lastBrace > firstBrace) {
-    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+    return cleaned.slice(firstBrace, lastBrace + 1);
   }
   return cleaned;
 }
@@ -373,6 +432,7 @@ export async function callOpenAiCompatibleChat(params: {
   useMaxCompletionTokensField?: boolean;
   extraBody?: Record<string, unknown>;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<OpenAiChatResult> {
   const start = Date.now();
   const endpoint = `${params.baseUrl.replace(/\/+$/, '')}/chat/completions`;
@@ -398,6 +458,11 @@ export async function callOpenAiCompatibleChat(params: {
     payload.response_format = { type: 'json_object' };
   }
 
+  const timeoutSignal = AbortSignal.timeout(params.timeoutMs ?? 25_000);
+  const combinedSignal = params.signal
+    ? AbortSignal.any([params.signal, timeoutSignal])
+    : timeoutSignal;
+
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
@@ -406,7 +471,7 @@ export async function callOpenAiCompatibleChat(params: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(params.timeoutMs ?? 25_000),
+      signal: combinedSignal,
       cache: 'no-store',
     });
 
@@ -434,16 +499,41 @@ export async function callOpenAiCompatibleChat(params: {
       };
     }
 
-    const body = (await res.json()) as {
+    let body: {
       choices?: Array<{
+        finish_reason?: string | null;
         message?: { content?: string | null; reasoning_content?: string | null };
       }>;
     };
-    const msg = body.choices?.[0]?.message;
+    try {
+      body = (await res.json()) as typeof body;
+    } catch {
+      return {
+        ok: false,
+        statusCode: res.status,
+        latencyMs,
+        text: null,
+        errorMessage: `HTTP ${res.status}: Provider returned non-JSON response`,
+      };
+    }
+
+    const choice = body.choices?.[0];
+    if (choice?.finish_reason === 'length') {
+      return {
+        ok: false,
+        statusCode: res.status,
+        latencyMs,
+        text: null,
+        errorMessage: 'Response truncated at max_tokens limit',
+      };
+    }
+
+    const msg = choice?.message;
     const rawContent = msg?.content?.trim() ?? '';
-    const reasoningFallback = msg?.reasoning_content?.trim() ?? '';
-    const content =
-      rawContent || (reasoningFallback.includes('{') ? reasoningFallback : null);
+    const reasoningRaw = msg?.reasoning_content?.trim() ?? '';
+    const reasoningJson =
+      !rawContent && reasoningRaw ? findBalancedJsonObject(reasoningRaw) : null;
+    const content = rawContent || reasoningJson || null;
 
     if (!content) {
       return {

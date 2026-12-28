@@ -1,40 +1,53 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_CHART_LAYER_PREFS,
+  DEFAULT_UI_TABS,
   DEFAULT_VIEW_PREFS,
   extractCookieValue,
+  parseBacktestStudioPrefs,
+  parseChartCustomLines,
+  parseChartLayerPrefs,
+  parseUiTabs,
   parseViewPrefs,
   serializeViewPrefs,
   type PersistedViewPrefs,
 } from '../viewPrefs';
 
 describe('viewPrefs', () => {
-  it('parses valid plain JSON', () => {
-    const raw = JSON.stringify({
+  it('parses valid full JSON', () => {
+    const full: PersistedViewPrefs = {
       symbol: 'BTCUSDT',
       timeframe: '15m',
       lang: 'en',
       chartMode: 'tv',
       chartStyle: 'ha',
-    });
-    expect(parseViewPrefs(raw)).toEqual({
-      symbol: 'BTCUSDT',
-      timeframe: '15m',
-      lang: 'en',
-      chartMode: 'tv',
-      chartStyle: 'ha',
-    });
+      goldSource: 'paxg',
+      zenMode: true,
+      chartTheme: 'ice',
+      aiProvider: 'nvidia',
+      aiModel: 'z-ai/glm-5.3-flash',
+      alertsEnabled: true,
+      sniperAlertsOnly: false,
+    };
+    expect(parseViewPrefs(JSON.stringify(full))).toEqual(full);
   });
 
-  it('parses URI-encoded JSON from cookies', () => {
-    const prefs: PersistedViewPrefs = {
+  it('stays backward compatible with legacy 5-field cookies', () => {
+    const legacy = JSON.stringify({
       symbol: 'BTCUSDT',
       timeframe: '1h',
-      lang: 'ar',
-      chartMode: 'lolia',
+      lang: 'en',
+      chartMode: 'tv',
       chartStyle: 'area',
-    };
-    const encoded = encodeURIComponent(serializeViewPrefs(prefs));
-    expect(parseViewPrefs(encoded)).toEqual(prefs);
+    });
+    expect(parseViewPrefs(encodeURIComponent(legacy))).toEqual({
+      ...DEFAULT_VIEW_PREFS,
+      symbol: 'BTCUSDT',
+      timeframe: '1h',
+      lang: 'en',
+      chartMode: 'tv',
+      chartStyle: 'area',
+    });
   });
 
   it('falls back to defaults on invalid JSON or missing input', () => {
@@ -51,13 +64,19 @@ describe('viewPrefs', () => {
       lang: 'fr',
       chartMode: 'replay',
       chartStyle: 'area',
+      goldSource: 'invalid',
+      chartTheme: 'neon',
+      aiProvider: 'unknown',
+      aiModel: '   ',
+      zenMode: 'yes',
+      alertsEnabled: true,
+      sniperAlertsOnly: false,
     });
     expect(parseViewPrefs(raw)).toEqual({
-      symbol: 'XAUUSD',
-      timeframe: '5m',
-      lang: 'ar',
-      chartMode: 'lolia',
+      ...DEFAULT_VIEW_PREFS,
       chartStyle: 'area',
+      alertsEnabled: true,
+      sniperAlertsOnly: false,
     });
   });
 
@@ -77,7 +96,106 @@ describe('viewPrefs', () => {
       lang: 'en',
       chartMode: 'tv',
       chartStyle: 'candles',
+      goldSource: 'paxg',
+      zenMode: true,
+      chartTheme: 'pro',
+      aiProvider: 'groq',
+      aiModel: 'openai/gpt-oss-120b',
+      alertsEnabled: true,
+      sniperAlertsOnly: true,
     };
     expect(parseViewPrefs(encodeURIComponent(serializeViewPrefs(prefs)))).toEqual(prefs);
+  });
+
+  it('parses and validates chart layer prefs including per-symbol ASIA', () => {
+    expect(parseChartLayerPrefs(null)).toEqual(DEFAULT_CHART_LAYER_PREFS);
+    const custom = {
+      showTrend: false,
+      showMarkers: true,
+      showFvg: false,
+      showLevels: true,
+      showEma: false,
+      showVwap: false,
+      showVol: false,
+      showKeyLevels: true,
+      showAsianBySymbol: { XAUUSD: false, BTCUSDT: true },
+    };
+    expect(parseChartLayerPrefs(JSON.stringify(custom))).toEqual(custom);
+  });
+
+  it('sanitizes and caps drawn chart H-lines per symbol', () => {
+    const many = Array.from({ length: 65 }, (_, i) => 3600 + i);
+    const parsed = parseChartCustomLines(
+      JSON.stringify({
+        XAUUSD: [3645.12349, -10, NaN, 'bad', 3650.5],
+        BTCUSDT: many,
+      }),
+    );
+    expect(parsed.XAUUSD).toEqual([3645.1235, 3650.5]);
+    expect(parsed.BTCUSDT.length).toBe(50);
+    expect(parseChartCustomLines('invalid')).toEqual({ XAUUSD: [], BTCUSDT: [] });
+  });
+
+  it('round-trips full Backtest Studio prefs and rejects missing config', () => {
+    expect(parseBacktestStudioPrefs(null)).toBeNull();
+    expect(parseBacktestStudioPrefs('{}')).toBeNull();
+
+    const saved = {
+      config: {
+        symbol: 'BTCUSDT',
+        timeframe: '1h',
+        bars: 1000,
+        requireKillzone: false,
+        excludeDeadZone: false,
+        requireHtfAlignment: true,
+        requireDisciplineGate: true,
+        minGateScore: 5,
+        requireOrderBlock: true,
+        requireFvg: true,
+        requirePremiumDiscount: true,
+        requireLiquiditySweep: true,
+        requireRejectionConfirm: true,
+        poiMatchMode: 'OR',
+        requireActionableVerdict: true,
+        executionMode: 'NEXT_BAR_OPEN',
+        maxFillWaitBars: 8,
+        minRiskReward: 2,
+        maxRiskRewardCap: 3.5,
+        breakevenAtTp1: true,
+        slippageBps: 5,
+        maxHoldBars: 48,
+        directionFilter: 'BUY_ONLY',
+        strategyId: 'yt-1',
+        strategyTitle: 'Gold Sweep',
+      },
+      compareMode: 'timeframes',
+      selectedStrategyId: 'yt-1',
+    };
+    expect(parseBacktestStudioPrefs(JSON.stringify(saved))).toEqual(saved);
+  });
+
+  it('parses UI tabs safely with defaults for invalid values', () => {
+    expect(parseUiTabs(null)).toEqual(DEFAULT_UI_TABS);
+    const parsed = parseUiTabs(
+      JSON.stringify({
+        decisionTab: 'ai',
+        journalTab: 'signals',
+        ingestMode: 'file',
+        replaySource: 'live',
+        replaySpeed: 2,
+        killSwitchBypassed: true,
+      }),
+    );
+    expect(parsed).toEqual({
+      decisionTab: 'ai',
+      journalTab: 'signals',
+      ingestMode: 'file',
+      replaySource: 'live',
+      replaySpeed: 2,
+      killSwitchBypassed: true,
+    });
+    expect(parseUiTabs(JSON.stringify({ decisionTab: 'nope', replaySpeed: 9 }))).toEqual(
+      DEFAULT_UI_TABS,
+    );
   });
 });
