@@ -10,6 +10,7 @@ import {
   Calculator,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
   Lock,
@@ -30,11 +31,7 @@ import type { SymbolId, Timeframe } from '@/lib/market/types';
 import type { ActivePosition, SignalVerdict, SmcAnalysisResult } from '@/lib/smc/types';
 import { calculatePositionSize } from '@/lib/strategy/positionSizer';
 import { loadUiTabs, updateUiTabsClient } from '@/lib/prefs/viewPrefs';
-import {
-  ConfluenceRadialGauge,
-  GateSixPips,
-  VisualPriceLadder,
-} from './DecisionVisuals';
+import { GateSixPips, VisualPriceLadder } from './DecisionVisuals';
 
 interface AiTestResult {
   ok: boolean;
@@ -532,24 +529,40 @@ export function DecisionRail({
 
   return (
     <aside
-      className="card-luxury overflow-hidden rounded-2xl lg:sticky lg:top-[76px]"
-      style={{ borderInlineStart: '3px solid #F5B82E' }}
+      className="card-luxury overflow-hidden rounded-2xl lg:sticky lg:top-[68px]"
+      style={{ borderInlineStart: '2px solid rgba(245, 184, 46, 0.7)' }}
     >
-      {/* Hero Decision Header */}
-      <div className="border-b border-[#1e1e22] p-4">
+      {/* Streamlined 4-Block Obsidian Hero (tabs + ladder + prices fit above the fold) */}
+      <div className="border-b border-white/[0.07] p-3.5">
+        {/* Block 1: Verdict Badge + Grade Pill + Model Selector & Refresh */}
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-extrabold ${style.badge}`}
-          >
-            <VerdictIcon className="h-3.5 w-3.5" />
-            <span>{isAr ? analysis.actionTitleAr : analysis.actionTitleEn}</span>
-          </span>
+          <div className="flex items-center gap-1.5">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-extrabold ${style.badge}`}
+            >
+              <VerdictIcon className="h-3.5 w-3.5" />
+              <span>{isAr ? analysis.actionTitleAr : analysis.actionTitleEn}</span>
+            </span>
+            {analysis.signalQuality && analysis.signalQuality.grade !== 'WAIT' && (
+              <span
+                className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
+                  analysis.signalQuality.grade === 'A+'
+                    ? 'border-[#F5B82E]/80 bg-[#F5B82E]/15 text-[#F5B82E]'
+                    : analysis.signalQuality.grade === 'A'
+                      ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-300'
+                      : 'border-sky-400/50 bg-sky-500/15 text-sky-300'
+                }`}
+              >
+                {analysis.signalQuality.grade}
+              </span>
+            )}
+          </div>
 
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => handleSelectTab('ai')}
-              className="inline-flex items-center gap-1 rounded-md border border-[#26262b] bg-[#141416] px-2 py-0.5 font-mono text-[10px] text-[#d4d4d8] transition hover:border-[#F5B82E]/60 hover:text-[#F5B82E] cursor-pointer"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.08] bg-[#12141a] px-2 font-mono text-[10px] text-zinc-300 transition hover:border-white/20 hover:text-white cursor-pointer"
               title={isAr ? 'تبديل أو اختبار نموذج الذكاء' : 'Switch or test AI model'}
             >
               <Bot className="h-3 w-3 text-[#F5B82E]" />
@@ -560,137 +573,64 @@ export function DecisionRail({
               type="button"
               onClick={onRefreshAi}
               disabled={aiLoading}
-              className="rounded-lg border border-[#2c2c32] bg-[#141416] p-1.5 text-white transition hover:border-[#F5B82E]/60 hover:text-[#F5B82E] disabled:opacity-50 cursor-pointer"
+              className="flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.08] bg-[#12141a] text-zinc-300 transition hover:border-white/20 hover:text-white disabled:opacity-50 cursor-pointer"
               title={isAr ? 'تحديث تحليل الذكاء الاصطناعي' : 'Refresh AI Analysis'}
-              aria-label="Refresh AI Analysis"
+              aria-label={isAr ? 'تحديث تحليل الذكاء الاصطناعي' : 'Refresh AI Analysis'}
             >
               <RefreshCw className={`h-3.5 w-3.5 ${aiLoading ? 'animate-spin' : ''}`} />
             </button>
           </div>
         </div>
 
-        {/* Active Strategy Pill + Grade Badge + Playbook Tag */}
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          {analysis.signalQuality && (
-            <span
-              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-extrabold ${
-                analysis.signalQuality.grade === 'A+'
-                  ? 'border-[#F5B82E] bg-[#F5B82E]/20 text-[#F5B82E] shadow-[0_0_12px_rgba(245,184,46,0.28)]'
-                  : analysis.signalQuality.grade === 'A'
-                    ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-300'
-                    : analysis.signalQuality.grade === 'B'
-                      ? 'border-sky-400/50 bg-sky-500/15 text-sky-300'
-                      : 'border-[#2c2c34] bg-[#141418] text-[#a1a1aa]'
-              }`}
-            >
-              {analysis.signalQuality.grade === 'A+'
-                ? isAr ? 'A+ قناص' : 'A+ SNIPER'
-                : analysis.signalQuality.grade === 'A'
-                  ? isAr ? 'A قوي' : 'A STRONG'
-                  : analysis.signalQuality.grade === 'B'
-                    ? isAr ? 'B قيد التشكّل' : 'B BUILDING'
-                    : 'WAIT'}
-            </span>
-          )}
+        {/* Block 2: Strategy Caption + Headline + Crisp Instruction */}
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+          <span className="inline-flex items-center gap-1 font-semibold text-[#F5B82E]/90">
+            <Sparkles className="h-3 w-3" />
+            <span>{isAr ? analysis.activeStrategyAr : analysis.activeStrategyEn}</span>
+          </span>
           {analysis.playbookMode && (
-            <span className="rounded-md border border-[#26262e] bg-[#101014] px-1.5 py-0.5 text-[10px] font-semibold text-[#d4d4d8]">
+            <span className="rounded border border-white/[0.08] bg-[#12141a] px-1.5 py-0.5 text-zinc-400">
               {analysis.playbookMode === 'TREND_CONTINUATION'
                 ? isAr ? 'استمرار اتجاه' : 'Trend Cont.'
                 : isAr ? 'انعكاس SMC' : 'SMC Reversal'}
             </span>
           )}
-          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#F5B82E]/90">
-            <Sparkles className="h-3 w-3" />
-            <span>{isAr ? analysis.activeStrategyAr : analysis.activeStrategyEn}</span>
-          </span>
         </div>
 
-        <h2 className="mt-1 text-lg font-extrabold leading-snug text-white">
+        <h2 className="mt-1 text-base font-extrabold leading-snug text-white">
           {renderHeadline()}
         </h2>
 
-        <p className="mt-1.5 text-[13px] leading-relaxed text-[#e4e4e7]">
+        <p className="mt-1 line-clamp-2 text-[12.5px] leading-relaxed text-zinc-300">
           {isAr ? analysis.instructionAr : analysis.instructionEn}
         </p>
 
-        {/* Compact Signal Proof ("لماذا هذه الإشارة؟") */}
-        {analysis.signalQuality && analysis.signalQuality.reasonsAr.length > 0 && (
-          <div className="mt-2.5 rounded-xl border border-[#1f1f26] bg-[#0a0a0d] px-2.5 py-2">
-            <div className="mb-1 flex items-center justify-between text-[10px] font-bold text-[#a1a1aa]">
-              <span>{isAr ? 'لماذا هذه الإشارة؟' : 'Signal Proof'}</span>
-              <span className="font-mono text-[#F5B82E]" dir="ltr">
-                {analysis.signalQuality.score}/100
-              </span>
-            </div>
-            <ul className="space-y-0.5 text-[11px] text-[#e4e4e7]">
-              {(isAr
-                ? analysis.signalQuality.reasonsAr
-                : analysis.signalQuality.reasonsEn
-              ).map((r, i) => (
-                <li key={i} className="flex items-start gap-1.5">
-                  <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
-                  <span>{r}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {/* 3-Second Quick Summary Strip */}
+        {/* Block 3: Single Symmetrical 3-Column Metrics Bar (No Duplication) */}
         <div className="mt-3 grid grid-cols-3 gap-1.5 text-center">
-          <div className="rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-2 py-1.5">
-            <div className="text-[10px] text-[#a1a1aa]">
-              {isAr ? 'الاتجاه المقترح' : 'Bias'}
+          {/* Confidence */}
+          <div className="rounded-lg border border-white/[0.07] bg-[#0a0b0f] px-2 py-1.5">
+            <div className="text-[10px] text-zinc-400">
+              {isAr ? 'الثقة' : 'Confidence'}
             </div>
-            <div
-              className={`mt-0.5 font-mono text-xs font-extrabold ${
-                analysis.setup?.side === 'BUY'
-                  ? 'text-emerald-300'
-                  : analysis.setup?.side === 'SELL'
-                    ? 'text-red-300'
-                    : 'text-zinc-200'
-              }`}
-            >
-              {analysis.setup
-                ? analysis.setup.side === 'BUY'
-                  ? isAr ? 'شراء BUY' : 'BUY'
-                  : isAr ? 'بيع SELL' : 'SELL'
-                : isAr ? 'محايد' : 'NEUTRAL'}
+            <div className="mt-0.5 font-mono text-xs font-extrabold text-white tabular-nums" dir="ltr">
+              {Math.max(0, Math.min(100, Math.round(analysis.confidence)))}%
+            </div>
+            <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-white/[0.08]">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${style.bar}`}
+                style={{ width: `${Math.max(0, Math.min(100, Math.round(analysis.confidence)))}%` }}
+              />
             </div>
           </div>
-          <div className="rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-2 py-1.5">
-            <div className="text-[10px] text-[#a1a1aa]">
-              {isAr ? 'الشرط القادم' : 'Next'}
-            </div>
-            <div className="mt-0.5 truncate text-[11px] font-bold text-[#F5B82E]">
-              {analysis.verdict === 'ENTER_BUY' || analysis.verdict === 'ENTER_SELL'
-                ? isAr ? 'مكتمل ✓' : 'Ready ✓'
-                : analysis.missingChecks[0] === 'TREND_BREAK'
-                  ? isAr ? 'كسر ترند' : 'Trend Break'
-                  : analysis.missingChecks[0] === 'CHoCH'
-                    ? 'CHoCH'
-                    : analysis.missingChecks[0] === 'FVG_RETEST' || analysis.missingChecks[0] === 'FVG'
-                      ? isAr ? 'اختبار FVG' : 'FVG Retest'
-                      : analysis.missingChecks[0] === 'DOUBLE_BOTTOM'
-                        ? isAr ? 'قاع مزدوج' : 'Double Btm'
-                        : analysis.missingChecks[0] === 'DOUBLE_TOP'
-                          ? isAr ? 'قمة مزدوجة' : 'Double Top'
-                          : analysis.missingChecks[0] === 'HTF_BIAS'
-                            ? isAr ? 'اتجاه HTF' : 'HTF Bias'
-                            : analysis.missingChecks[0] === 'BOS_TREND'
-                              ? isAr ? 'كسر BOS' : 'BOS Break'
-                              : analysis.missingChecks[0] === 'ZONE_RETEST' ||
-                                  analysis.missingChecks[0] === 'FVG_OR_OB'
-                                ? isAr ? 'اختبار FVG/OB' : 'Zone Retest'
-                                : analysis.missingChecks[0] === 'REJECTION_TRIGGER'
-                                  ? isAr ? 'شمعة رفض' : 'Rejection'
-                                  : analysis.missingChecks[0] === 'ADX_TREND'
-                                    ? isAr ? 'زخم ADX' : 'ADX Trend'
-                                    : isAr ? 'البوابة' : 'Gate'}
-            </div>
-          </div>
-          <div className="rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-2 py-1.5">
-            <div className="text-[10px] text-[#a1a1aa]">
+
+          {/* Gate (clickable jump to Gate tab with compact 6-pip strip) */}
+          <button
+            type="button"
+            onClick={() => handleSelectTab('gate')}
+            className="rounded-lg border border-white/[0.07] bg-[#0a0b0f] px-2 py-1.5 transition hover:border-[#F5B82E]/40 cursor-pointer"
+            title={isAr ? 'عرض تفاصيل بوابة الانضباط' : 'View Discipline Gate details'}
+          >
+            <div className="text-[10px] text-zinc-400">
               {isAr ? 'البوابة' : 'Gate'}
             </div>
             <div
@@ -701,35 +641,126 @@ export function DecisionRail({
             >
               {analysis.disciplineGate.score}/{analysis.disciplineGate.maxScore}
             </div>
+            <div className="mt-1 flex items-center justify-center gap-0.5" dir="ltr">
+              {analysis.disciplineGate.checks.map((chk) => (
+                <span
+                  key={chk.id}
+                  className={`h-1 w-2.5 rounded-full ${
+                    chk.passed
+                      ? 'bg-emerald-400'
+                      : chk.critical
+                        ? 'bg-red-500/80'
+                        : 'bg-[#F5B82E]/40'
+                  }`}
+                />
+              ))}
+            </div>
+          </button>
+
+          {/* Bias / Next Missing Condition */}
+          <div className="rounded-lg border border-white/[0.07] bg-[#0a0b0f] px-2 py-1.5">
+            <div className="text-[10px] text-zinc-400">
+              {analysis.verdict === 'ENTER_BUY' || analysis.verdict === 'ENTER_SELL'
+                ? isAr ? 'الاتجاه' : 'Bias'
+                : isAr ? 'الشرط القادم' : 'Next'}
+            </div>
+            <div
+              className={`mt-0.5 truncate text-[11px] font-extrabold ${
+                analysis.verdict === 'ENTER_BUY'
+                  ? 'text-emerald-300'
+                  : analysis.verdict === 'ENTER_SELL'
+                    ? 'text-red-300'
+                    : 'text-[#F5B82E]'
+              }`}
+            >
+              {analysis.verdict === 'ENTER_BUY'
+                ? isAr ? 'شراء BUY' : 'BUY'
+                : analysis.verdict === 'ENTER_SELL'
+                  ? isAr ? 'بيع SELL' : 'SELL'
+                  : analysis.missingChecks[0] === 'TREND_BREAK'
+                    ? isAr ? 'كسر ترند' : 'Trend Break'
+                    : analysis.missingChecks[0] === 'CHoCH'
+                      ? 'CHoCH'
+                      : analysis.missingChecks[0] === 'FVG_RETEST' || analysis.missingChecks[0] === 'FVG'
+                        ? isAr ? 'اختبار FVG' : 'FVG Retest'
+                        : analysis.missingChecks[0] === 'DOUBLE_BOTTOM'
+                          ? isAr ? 'قاع مزدوج' : 'Double Btm'
+                          : analysis.missingChecks[0] === 'DOUBLE_TOP'
+                            ? isAr ? 'قمة مزدوجة' : 'Double Top'
+                            : analysis.missingChecks[0] === 'HTF_BIAS'
+                              ? isAr ? 'اتجاه HTF' : 'HTF Bias'
+                              : analysis.missingChecks[0] === 'BOS_TREND'
+                                ? isAr ? 'كسر BOS' : 'BOS Break'
+                                : analysis.missingChecks[0] === 'ZONE_RETEST' ||
+                                    analysis.missingChecks[0] === 'FVG_OR_OB'
+                                  ? isAr ? 'اختبار FVG/OB' : 'Zone Retest'
+                                  : analysis.missingChecks[0] === 'REJECTION_TRIGGER'
+                                    ? isAr ? 'شمعة رفض' : 'Rejection'
+                                    : analysis.missingChecks[0] === 'ADX_TREND'
+                                      ? isAr ? 'زخم ADX' : 'ADX Trend'
+                                      : isAr ? 'البوابة' : 'Gate'}
+            </div>
+            <div className="mt-0.5 font-mono text-[9px] text-zinc-500" dir="ltr">
+              {analysis.setup ? analysis.setup.side : '—'}
+            </div>
           </div>
         </div>
 
-        {/* Visual Confidence Radial Gauge + 6-Pip Gate Glance */}
-        <div className="mt-3 flex items-center justify-between gap-2">
-          <ConfluenceRadialGauge
-            value={analysis.confidence}
-            verdict={analysis.verdict}
-            label={isAr ? 'درجة الثقة' : 'Confidence'}
-            lang={lang}
-          />
-          <GateSixPips
-            checks={analysis.disciplineGate.checks}
-            lang={lang}
-            onClick={() => handleSelectTab('gate')}
-          />
-        </div>
+        {/* Block 4: Collapsible Signal Proof & Invalidation (<details>) */}
+        <details
+          open={analysis.verdict === 'EXIT_INVALIDATED' || activePosition !== null}
+          className="group mt-2.5 rounded-lg border border-white/[0.07] bg-[#0a0b0f]"
+        >
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] font-semibold text-zinc-300 select-none [&::-webkit-details-marker]:hidden">
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle
+                className={`h-3 w-3 shrink-0 ${
+                  analysis.verdict === 'EXIT_INVALIDATED'
+                    ? 'text-red-400'
+                    : 'text-[#F5B82E]'
+                }`}
+              />
+              <span>
+                {isAr ? 'لماذا هذه الإشارة؟ · الإبطال' : 'Signal Proof · Invalidation'}
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-mono text-[10px]">
+              {analysis.signalQuality && (
+                <span className="text-[#F5B82E]" dir="ltr">
+                  {analysis.signalQuality.score}/100
+                </span>
+              )}
+              <ChevronDown className="h-3.5 w-3.5 text-zinc-400 transition-transform duration-150 group-open:rotate-180" />
+            </span>
+          </summary>
 
-        <div className="mt-2.5 flex items-start gap-1.5 rounded-lg border border-[#1e1e22] bg-[#0a0a0c] px-2.5 py-2 text-xs text-[#d4d4d8]">
-          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#F5B82E]" />
-          <span>{isAr ? analysis.invalidationAr : analysis.invalidationEn}</span>
-        </div>
+          <div className="space-y-2 border-t border-white/[0.06] px-2.5 py-2 text-[11px]">
+            {analysis.signalQuality && analysis.signalQuality.reasonsAr.length > 0 && (
+              <ul className="space-y-1 text-zinc-200">
+                {(isAr
+                  ? analysis.signalQuality.reasonsAr
+                  : analysis.signalQuality.reasonsEn
+                ).map((r, i) => (
+                  <li key={i} className="flex items-start gap-1.5">
+                    <CheckCircle2 className="mt-0.5 h-3 w-3 shrink-0 text-emerald-400" />
+                    <span>{r}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="flex items-start gap-1.5 rounded-md border border-white/[0.06] bg-[#12141a] px-2 py-1.5 text-zinc-300">
+              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-[#F5B82E]" />
+              <span>{isAr ? analysis.invalidationAr : analysis.invalidationEn}</span>
+            </div>
+          </div>
+        </details>
       </div>
 
       {/* 4 Clean Cockpit Tabs */}
       <div
         role="tablist"
         aria-label={isAr ? 'أقسام لوحة القرار' : 'Decision panel tabs'}
-        className="grid grid-cols-4 border-b border-[#1e1e22] bg-[#09090b] text-xs font-bold"
+        className="grid grid-cols-4 border-b border-white/[0.07] bg-[#08090c] text-xs font-bold"
       >
         {[
           { id: 'setup' as RailTab, label: isAr ? 'الصفقة' : 'Setup' },
@@ -743,10 +774,10 @@ export function DecisionRail({
             role="tab"
             aria-selected={tab === t.id}
             onClick={() => handleSelectTab(t.id)}
-            className={`relative min-h-[40px] px-1 py-2.5 text-center transition cursor-pointer ${
+            className={`relative min-h-[38px] px-1 py-2 text-center transition cursor-pointer ${
               tab === t.id
-                ? 'bg-[#121215] text-[#F5B82E]'
-                : 'text-[#a1a1aa] hover:text-white'
+                ? 'bg-[#111319] text-[#F5B82E]'
+                : 'text-zinc-400 hover:text-white'
             }`}
           >
             {t.label}
@@ -914,7 +945,7 @@ export function DecisionRail({
                       className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold transition cursor-pointer ${
                         copiedTicket
                           ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
-                          : 'border-[#2c2c34] bg-[#141418] text-[#d4d4d8] hover:border-[#F5B82E]/60 hover:text-[#F5B82E]'
+                          : 'border-white/[0.08] bg-[#12141a] text-zinc-300 hover:border-white/20 hover:text-white'
                       }`}
                       title={isAr ? 'نسخ تذكرة الصفقة لـ MT5' : 'Copy MT5 order ticket'}
                     >
@@ -1172,7 +1203,7 @@ export function DecisionRail({
                     <button
                       type="button"
                       onClick={openCustomForm}
-                      className="rounded-xl border border-[#2c2c32] bg-[#141416] px-3 py-2.5 text-xs font-semibold text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-white cursor-pointer"
+                      className="rounded-xl border border-white/[0.08] bg-[#12141a] px-3 py-2.5 text-xs font-semibold text-zinc-200 transition hover:border-white/20 hover:text-white cursor-pointer"
                     >
                       {isAr ? 'يدوي' : 'Custom'}
                     </button>
@@ -1297,11 +1328,20 @@ export function DecisionRail({
 
         {/* TAB 2: 6-POINT PRE-TRADE DISCIPLINE GATE */}
         {tab === 'gate' && (
-          <div className="space-y-2">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-bold text-zinc-300">
+                {isAr ? 'حالة فلاتر الانضباط' : 'Discipline Gate Overview'}
+              </span>
+              <GateSixPips
+                checks={analysis.disciplineGate.checks}
+                lang={lang}
+              />
+            </div>
             {analysis.disciplineGate.checks.map((chk) => (
               <div
                 key={chk.id}
-                className="flex items-start gap-2.5 rounded-xl border border-[#1e1e22] bg-[#0a0a0c] p-2.5"
+                className="flex items-start gap-2.5 rounded-xl border border-white/[0.07] bg-[#0a0b0f] p-2.5"
               >
                 {chk.passed ? (
                   <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
@@ -1705,9 +1745,9 @@ export function DecisionRail({
                 <button
                   type="button"
                   onClick={onOpenCopilot}
-                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-sky-400/50 bg-sky-400/10 py-2.5 text-xs font-bold text-sky-300 transition hover:bg-sky-400/20 cursor-pointer"
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/[0.1] bg-[#12141a] py-2.5 text-xs font-bold text-zinc-200 transition hover:border-white/20 hover:text-white cursor-pointer"
                 >
-                  <Bot className="h-4 w-4" />
+                  <Bot className="h-4 w-4 text-zinc-400" />
                   <span>
                     {isAr
                       ? 'فتح المحادثة وتحليل صور الشارت (Vision)'
@@ -1718,7 +1758,7 @@ export function DecisionRail({
               <button
                 type="button"
                 onClick={onOpenBrain}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#F5B82E]/50 bg-[#F5B82E]/10 py-2.5 text-xs font-bold text-[#F5B82E] transition hover:bg-[#F5B82E]/20 cursor-pointer"
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#F5B82E]/40 bg-[#F5B82E]/10 py-2.5 text-xs font-bold text-[#F5B82E] transition hover:bg-[#F5B82E]/20 cursor-pointer"
               >
                 <Brain className="h-4 w-4" />
                 <span>

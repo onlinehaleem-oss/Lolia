@@ -1,11 +1,11 @@
 @import "tailwindcss";
 
 @theme inline {
-  --color-obsidian: #060606;
-  --color-surface: #0d0d0d;
-  --color-surface-elevated: #141416;
-  --color-border-subtle: #1e1e22;
-  --color-border-strong: #2c2c32;
+  --color-obsidian: #060608;
+  --color-surface: #0c0d11;
+  --color-surface-elevated: #14161d;
+  --color-border-subtle: rgba(255, 255, 255, 0.08);
+  --color-border-strong: rgba(255, 255, 255, 0.14);
   --color-gold: #f5b82e;
   --color-gold-bright: #ffd059;
   --color-gold-muted: #c9921c;
@@ -18,9 +18,10 @@
 
 :root {
   color-scheme: dark;
-  --bg-canvas: #060606;
-  --bg-card: #0d0d0d;
-  --border-subtle: #1e1e22;
+  --bg-canvas: #060608;
+  --bg-card: #0c0d11;
+  --bg-elevated: #14161d;
+  --border-subtle: rgba(255, 255, 255, 0.08);
   --accent-gold: #f5b82e;
 }
 
@@ -53,27 +54,48 @@ p {
 }
 
 .card-luxury {
-  background: linear-gradient(180deg, rgba(16, 17, 21, 0.96) 0%, rgba(9, 10, 12, 0.98) 100%);
-  border: 1px solid #202128;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 14px 36px -22px rgba(0, 0, 0, 0.9);
+  background: linear-gradient(180deg, rgba(14, 16, 21, 0.96) 0%, rgba(9, 10, 13, 0.98) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 16px 38px -24px rgba(0, 0, 0, 0.92);
   transition: border-color 180ms ease;
 }
 
 .ambient-shell {
-  background-color: #060606;
+  background-color: var(--bg-canvas);
   transition: background 600ms ease;
 }
 
 .ambient-buy {
-  background-image: radial-gradient(ellipse 68% 42% at 50% 0%, rgba(16, 185, 129, 0.11) 0%, transparent 70%);
+  background-image: radial-gradient(ellipse 68% 40% at 50% 0%, rgba(16, 185, 129, 0.075) 0%, transparent 72%);
 }
 
 .ambient-sell {
-  background-image: radial-gradient(ellipse 68% 42% at 50% 0%, rgba(239, 68, 68, 0.11) 0%, transparent 70%);
+  background-image: radial-gradient(ellipse 68% 40% at 50% 0%, rgba(239, 68, 68, 0.075) 0%, transparent 72%);
 }
 
 .ambient-wait {
-  background-image: radial-gradient(ellipse 68% 42% at 50% 0%, rgba(245, 184, 46, 0.08) 0%, transparent 70%);
+  background-image: radial-gradient(ellipse 68% 40% at 50% 0%, rgba(245, 184, 46, 0.06) 0%, transparent 72%);
+}
+
+:is(a, button, summary, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid rgba(245, 184, 46, 0.75);
+  outline-offset: 2px;
+}
+
+@keyframes studio-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.studio-popover {
+  animation: studio-popover-in 140ms ease-out;
+  transform-origin: top center;
 }
 
 @keyframes tick-flash-up {
@@ -185,6 +207,7 @@ body:has(dialog[open]) {
   .animate-pulse-soft,
   .tick-flash-up,
   .tick-flash-down,
+  .studio-popover,
   dialog.status-dialog,
   .ambient-shell {
     animation: none !important;

@@ -31,17 +31,20 @@ import {
   type UTCTimestamp,
 } from 'lightweight-charts';
 import {
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
   Crosshair,
   Expand,
+  Layers,
   Maximize2,
   Minimize2,
   Minus,
   Pause,
   Play,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   ZoomIn,
@@ -329,6 +332,32 @@ export const InteractiveChart = forwardRef<
     () => (persistedCustomLinePrices[symbol] ?? []).length,
   );
   const [fullscreen, setFullscreen] = useState(false);
+  const [openPopover, setOpenPopover] = useState<'layers' | 'tools' | null>(null);
+  const layersPopoverRef = useRef<HTMLDivElement>(null);
+  const toolsPopoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!openPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        layersPopoverRef.current?.contains(target) ||
+        toolsPopoverRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOpenPopover(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenPopover(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openPopover]);
 
   const [hydratedSymbol, setHydratedSymbol] = useState<SymbolId | null>(null);
 
@@ -1494,36 +1523,85 @@ export const InteractiveChart = forwardRef<
   };
 
   const chartHeightClass = fullscreen
-    ? 'h-[calc(100dvh-138px)] sm:h-[calc(100dvh-114px)]'
+    ? 'h-[calc(100dvh-106px)] sm:h-[calc(100dvh-96px)]'
     : isReplay
-      ? 'h-[310px] sm:h-[370px]'
+      ? 'h-[330px] sm:h-[390px]'
       : zenMode
-        ? 'h-[440px] sm:h-[540px] lg:h-[620px] xl:h-[660px]'
-        : 'h-[340px] sm:h-[430px] lg:h-[500px] xl:h-[540px]';
+        ? 'h-[460px] sm:h-[560px] lg:h-[640px] xl:h-[680px]'
+        : 'h-[360px] sm:h-[450px] lg:h-[520px] xl:h-[560px]';
+
+  const layerItems = [
+    { label: 'SMC', active: showMarkers, toggle: () => setShowMarkers((v) => !v), cls: 'border-[#F5B82E]/50 bg-[#F5B82E]/15 text-[#F5B82E]' },
+    { label: 'FVG', active: showFvg, toggle: () => setShowFvg((v) => !v), cls: 'border-sky-400/50 bg-sky-400/15 text-sky-300' },
+    { label: 'TREND', active: showTrend, toggle: () => setShowTrend((v) => !v), cls: 'border-blue-400/50 bg-blue-400/15 text-blue-300' },
+    { label: 'EMA', active: showEma, toggle: () => setShowEma((v) => !v), cls: 'border-amber-300/50 bg-amber-300/15 text-amber-200' },
+    { label: 'VWAP', active: showVwap, toggle: () => setShowVwap((v) => !v), cls: 'border-cyan-400/50 bg-cyan-400/15 text-cyan-300' },
+    { label: 'ASIA', active: showAsian, toggle: () => setShowAsian((v) => !v), cls: 'border-violet-400/50 bg-violet-400/15 text-violet-300' },
+    { label: 'PDH/EQ', active: showKeyLevels, toggle: () => setShowKeyLevels((v) => !v), cls: 'border-sky-300/50 bg-sky-300/15 text-sky-200' },
+    { label: 'VOL', active: showVol, toggle: () => setShowVol((v) => !v), cls: 'border-zinc-400/50 bg-zinc-400/15 text-zinc-200' },
+    { label: 'SL/TP', active: showLevels, toggle: () => setShowLevels((v) => !v), cls: 'border-emerald-400/50 bg-emerald-400/15 text-emerald-300' },
+  ];
+  const activeLayerCount = layerItems.filter((item) => item.active).length;
+
+  const applyLayerPreset = (preset: 'naked' | 'core' | 'full') => {
+    if (preset === 'naked') {
+      setShowEma(false);
+      setShowVwap(false);
+      setShowVol(false);
+    } else if (preset === 'core') {
+      setShowMarkers(true);
+      setShowFvg(true);
+      setShowTrend(true);
+      setShowLevels(true);
+      setShowKeyLevels(true);
+      setShowEma(false);
+      setShowVwap(false);
+      setShowVol(false);
+      setShowAsian(symbol === 'XAUUSD');
+    } else {
+      setShowMarkers(true);
+      setShowFvg(true);
+      setShowTrend(true);
+      setShowEma(true);
+      setShowVwap(true);
+      setShowAsian(true);
+      setShowKeyLevels(true);
+      setShowVol(true);
+      setShowLevels(true);
+    }
+  };
 
   return (
     <div
       className={
         fullscreen
-          ? 'fixed inset-0 z-50 flex flex-col bg-[#060606] p-2 sm:p-3'
-          : 'card-luxury overflow-hidden rounded-2xl'
+          ? 'fixed inset-0 z-50 flex flex-col bg-[#060608] p-2 sm:p-3'
+          : 'card-luxury rounded-2xl'
       }
     >
-      {/* Top Chart Ribbon (Symmetrical 2-row on Mobile, Single row on Desktop) */}
-      <div className="flex flex-col gap-2 rounded-t-2xl border-b border-[#1e1e22] bg-[#0a0a0c] px-2.5 py-2 sm:px-4 lg:flex-row lg:items-center lg:justify-between">
-        {/* Row 1: Timeframes + Mode */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5 sm:justify-start">
-          {/* Timeframes */}
-          <div className="flex flex-1 items-center justify-between gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5 sm:flex-none">
+      {/* Single-Row Obsidian Studio Toolbar */}
+      <div
+        role="toolbar"
+        aria-label={isAr ? 'شريط أدوات الشارت' : 'Chart toolbar'}
+        className="relative z-30 flex min-h-[44px] flex-wrap items-center justify-between gap-2 rounded-t-2xl border-b border-white/[0.07] bg-[#0a0b0f] px-3 py-1.5 sm:px-3.5"
+      >
+        {/* Start Group: Timeframes + Gold Feed + Active Strategy Pill */}
+        <div
+          role="group"
+          aria-label={isAr ? 'الإطارات الزمنية والمصدر' : 'Timeframes and feed'}
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.07] bg-[#060608] p-0.5">
             {TIMEFRAMES.map((tf) => (
               <button
                 key={tf}
                 type="button"
+                aria-pressed={timeframe === tf}
                 onClick={() => onSelectTimeframe(tf)}
-                className={`min-h-[30px] flex-1 rounded-md px-2 py-1 font-mono text-[11px] font-bold uppercase transition cursor-pointer sm:flex-none ${
+                className={`min-h-[30px] rounded-md px-2 py-1 font-mono text-[11px] font-bold uppercase transition cursor-pointer ${
                   timeframe === tf
-                    ? 'bg-[#F5B82E] text-[#060606]'
-                    : 'text-[#a1a1aa] hover:text-white'
+                    ? 'bg-[#F5B82E] text-[#060608]'
+                    : 'text-zinc-400 hover:text-white'
                 }`}
               >
                 {tf === '1m'
@@ -1539,201 +1617,16 @@ export const InteractiveChart = forwardRef<
             ))}
           </div>
 
-          {/* Chart Engine Mode: LOLIA Pro | TradingView | 9:16 */}
-          <div className="flex items-center gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5">
-            {[
-              { id: 'lolia' as ChartMode, label: isAr ? 'LOLIA' : 'LOLIA' },
-              { id: 'tv' as ChartMode, label: 'TV' },
-              { id: 'replay' as ChartMode, label: isAr ? '9:16' : '9:16' },
-            ].map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                onClick={() => onSelectChartMode(m.id)}
-                className={`min-h-[30px] rounded-md px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                  chartMode === m.id
-                    ? 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/40'
-                    : 'text-[#a1a1aa] hover:text-white'
-                }`}
-              >
-                {m.id === 'lolia' && !isAr ? 'LOLIA Pro' : m.id === 'tv' ? 'TradingView' : m.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Row 2: Series Style + Camera & Draw Tools */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5 lg:justify-end">
-          {/* Series Style Switch: Candles | HA | Area */}
-          <div className="flex items-center gap-0.5 rounded-lg border border-[#1e1e22] bg-[#060606] p-0.5 font-mono text-[10px]">
-            {[
-              { id: 'candles' as ChartStyle, label: isAr ? 'شموع' : 'Candles' },
-              { id: 'ha' as ChartStyle, label: 'HA' },
-              { id: 'area' as ChartStyle, label: isAr ? 'منطقة' : 'Area' },
-            ].map((st) => (
-              <button
-                key={st.id}
-                type="button"
-                onClick={() => setChartStyle(st.id)}
-                className={`min-h-[30px] rounded px-2 py-1 font-bold transition cursor-pointer ${
-                  chartStyle === st.id
-                    ? 'bg-[#232329] text-[#F5B82E]'
-                    : 'text-[#71717a] hover:text-white'
-                }`}
-              >
-                {st.label}
-              </button>
-            ))}
-          </div>
-
-          {/* 3-Palette Candle Theme Switcher (Gold | Pro Classic | Ice) */}
-          <div
-            className="flex items-center gap-1 rounded-lg border border-[#1e1e22] bg-[#060606] px-1.5 py-1"
-            role="group"
-            aria-label={isAr ? 'ألوان الشموع' : 'Candle palette'}
-          >
-            {CHART_THEME_LIST.map((pal) => {
-              const active = chartTheme === pal.id;
-              return (
-                <button
-                  key={pal.id}
-                  type="button"
-                  onClick={() => handleChangeTheme(pal.id)}
-                  title={isAr ? pal.labelAr : pal.labelEn}
-                  aria-label={isAr ? pal.labelAr : pal.labelEn}
-                  className={`flex h-6 w-6 items-center justify-center rounded-md transition cursor-pointer ${
-                    active ? 'bg-[#23232b] ring-1 ring-white/40' : 'hover:bg-[#141418]'
-                  }`}
-                >
-                  <span
-                    className="h-3 w-3 rounded-full"
-                    style={{
-                      background: `linear-gradient(135deg, ${pal.swatchPrimary} 50%, ${pal.swatchSecondary} 50%)`,
-                    }}
-                  />
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="flex items-center gap-1">
-            {!isReplay && (
-              <button
-                type="button"
-                onClick={() => setDrawMode((v) => !v)}
-                className={`inline-flex min-h-[32px] items-center gap-1 rounded-lg border px-2 py-1.5 font-mono text-[10px] font-bold transition cursor-pointer ${
-                  drawMode
-                    ? 'border-[#F5B82E] bg-[#F5B82E] text-[#060606]'
-                    : 'border-[#242429] bg-[#111114] text-[#d4d4d8] hover:border-[#F5B82E]/50'
-                }`}
-                title={isAr ? 'رسم خط دعم/مقاومة أفقي' : 'Click chart to draw H-Line'}
-              >
-                <Minus className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">H-Line</span>
-              </button>
-            )}
-            {!isReplay && customLineCount > 0 && (
-              <button
-                type="button"
-                onClick={clearCustomLines}
-                className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-red-500/40 bg-red-500/10 p-1.5 text-red-300 hover:bg-red-500/20 cursor-pointer"
-                title={isAr ? 'مسح الخطوط' : 'Clear H-Lines'}
-                aria-label="Clear H-Lines"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => smoothZoom(0.72)}
-              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-              title={isAr ? 'تكبير' : 'Zoom In'}
-              aria-label="Zoom In"
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => smoothZoom(1.38)}
-              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-              title={isAr ? 'تصغير' : 'Zoom Out'}
-              aria-label="Zoom Out"
-            >
-              <ZoomOut className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={smoothFitAll}
-              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-              title={isAr ? 'عرض الكل' : 'Fit All'}
-              aria-label="Fit All"
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={smoothFollowLive}
-              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#F5B82E] transition hover:border-[#F5B82E]/60 cursor-pointer"
-              title={isAr ? 'متابعة السعر الحي' : 'Follow Live'}
-              aria-label="Follow Live"
-            >
-              <Crosshair className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setFullscreen((v) => !v)}
-              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-[#242429] bg-[#111114] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-white cursor-pointer"
-              title={fullscreen ? (isAr ? 'خروج من ملء الشاشة' : 'Exit Fullscreen') : isAr ? 'ملء الشاشة' : 'Fullscreen'}
-              aria-label="Toggle Fullscreen"
-            >
-              {fullscreen ? (
-                <Minimize2 className="h-3.5 w-3.5" />
-              ) : (
-                <Expand className="h-3.5 w-3.5" />
-              )}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Zero-Re-Render Live OHLCV HUD + Layer Chips */}
-      <div className="flex flex-col gap-1.5 border-b border-[#16161a] bg-[#08080a] px-2.5 py-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4">
-        <div
-          className="no-scrollbar flex items-center gap-2.5 overflow-x-auto whitespace-nowrap font-mono text-[11px] tabular-nums"
-          dir="ltr"
-        >
-          <span className="inline-flex shrink-0 items-center gap-1.5 font-bold text-white">
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                !isReplay &&
-                (wsConnected ||
-                  (symbol === 'XAUUSD' &&
-                    !marketClosed &&
-                    feedLabel.includes('SPOT')))
-                  ? 'bg-emerald-400 animate-pulse-soft'
-                  : 'bg-[#F5B82E]'
-              }`}
-            />
-            {symbol}
-          </span>
-          {!isReplay && (
-            marketClosed && symbol === 'XAUUSD' ? (
-              <span className="inline-flex shrink-0 items-center rounded border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-200">
-                {isAr ? 'سوق مغلق (عطلة)' : 'MARKET CLOSED'}
-              </span>
-            ) : (
-              <CandleCountdown timeframe={timeframe} />
-            )
-          )}
           {!isReplay && symbol === 'XAUUSD' && onChangeGoldSource && (
-            <div className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[#24242b] bg-[#0d0d11] p-0.5 text-[9px] font-bold">
+            <div className="inline-flex items-center gap-0.5 rounded-lg border border-white/[0.07] bg-[#060608] p-0.5 font-mono text-[10px] font-bold">
               <button
                 type="button"
+                aria-pressed={goldSource === 'comex'}
                 onClick={() => onChangeGoldSource('comex')}
-                className={`rounded px-1.5 py-0.5 transition cursor-pointer ${
+                className={`min-h-[28px] rounded-md px-2 py-0.5 transition cursor-pointer ${
                   goldSource === 'comex'
-                    ? 'bg-[#F5B82E] text-[#060606]'
-                    : 'text-[#a1a1aa] hover:text-white'
+                    ? 'bg-[#1a1d26] text-[#F5B82E]'
+                    : 'text-zinc-400 hover:text-white'
                 }`}
                 title={
                   feedLabel.includes('SPOT')
@@ -1749,11 +1642,12 @@ export const InteractiveChart = forwardRef<
               </button>
               <button
                 type="button"
+                aria-pressed={goldSource === 'paxg'}
                 onClick={() => onChangeGoldSource('paxg')}
-                className={`rounded px-1.5 py-0.5 transition cursor-pointer ${
+                className={`min-h-[28px] rounded-md px-2 py-0.5 transition cursor-pointer ${
                   goldSource === 'paxg'
-                    ? 'bg-[#F5B82E] text-[#060606]'
-                    : 'text-[#a1a1aa] hover:text-white'
+                    ? 'bg-[#1a1d26] text-[#F5B82E]'
+                    : 'text-zinc-400 hover:text-white'
                 }`}
                 title={isAr ? 'رمز الذهب الرقمي 24/7 لعطلة نهاية الأسبوع' : 'PAXG 24/7 Crypto Gold'}
               >
@@ -1761,31 +1655,19 @@ export const InteractiveChart = forwardRef<
               </button>
             </div>
           )}
-          <span className="hidden lg:inline text-[10px] text-[#71717a]">{feedLabel}</span>
-          <span className="text-[#a1a1aa]">
-            O <span ref={hudOpenRef} className="text-white">—</span>
-          </span>
-          <span className="text-[#a1a1aa]">
-            H <span ref={hudHighRef} className="text-emerald-400">—</span>
-          </span>
-          <span className="text-[#a1a1aa]">
-            L <span ref={hudLowRef} className="text-red-400">—</span>
-          </span>
-          <span className="text-[#a1a1aa]">
-            C <span ref={hudCloseRef} className="text-[#F5B82E]">—</span>
-          </span>
-          <span ref={hudTimeRef} className="hidden md:inline text-[10px] text-[#71717a]" />
-        </div>
 
-        <div className="no-scrollbar flex items-center gap-1 overflow-x-auto font-mono text-[10px] sm:flex-wrap">
+          {!isReplay && marketClosed && symbol === 'XAUUSD' && (
+            <span className="inline-flex h-7 items-center rounded-md border border-amber-400/35 bg-amber-500/10 px-2 font-mono text-[9px] font-bold text-amber-200">
+              {isAr ? 'سوق مغلق' : 'CLOSED'}
+            </span>
+          )}
+
           {analysis.activeCustomStrategy && (
             <span
-              className={`shrink-0 rounded border px-2 py-0.5 font-sans text-[10px] font-bold ${
+              className={`hidden xl:inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[10px] font-bold ${
                 analysis.activeCustomStrategy.triggered
-                  ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200'
-                  : analysis.activeCustomStrategy.pct >= 50
-                    ? 'border-[#F5B82E]/60 bg-[#F5B82E]/15 text-[#F5B82E]'
-                    : 'border-[#2c2c34] bg-[#141418] text-[#a1a1aa]'
+                  ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
+                  : 'border-white/[0.08] bg-[#14161d] text-zinc-300'
               }`}
               title={
                 isAr
@@ -1793,184 +1675,507 @@ export const InteractiveChart = forwardRef<
                   : analysis.activeCustomStrategy.title
               }
             >
-              {isAr
-                ? analysis.activeCustomStrategy.titleAr.slice(0, 22)
-                : analysis.activeCustomStrategy.title.slice(0, 22)}
-              {' · '}
-              {analysis.activeCustomStrategy.triggered
-                ? '✓'
-                : `${analysis.activeCustomStrategy.matchedCount}/${analysis.activeCustomStrategy.totalChecks}`}
+              <span className="max-w-[140px] truncate">
+                {isAr
+                  ? analysis.activeCustomStrategy.titleAr
+                  : analysis.activeCustomStrategy.title}
+              </span>
+              <span className="font-mono text-[#F5B82E]">
+                {analysis.activeCustomStrategy.triggered
+                  ? '✓'
+                  : `${analysis.activeCustomStrategy.matchedCount}/${analysis.activeCustomStrategy.totalChecks}`}
+              </span>
             </span>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              const isNaked = !showEma && !showVwap;
-              setShowEma(isNaked);
-              setShowVwap(isNaked);
-            }}
-            className={`shrink-0 rounded border px-2 py-0.5 font-semibold transition cursor-pointer ${
-              !showEma && !showVwap
-                ? 'border-[#F5B82E] bg-[#F5B82E]/20 text-[#F5B82E]'
-                : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#3a3a44] hover:text-white'
-            }`}
-            title={
-              isAr
-                ? 'شارت نظيف (إخفاء المؤشرات EMA/VWAP)'
-                : 'Naked chart (hide EMA/VWAP indicators)'
-            }
-          >
-            Naked
-          </button>
-          {[
-            { label: 'SMC', active: showMarkers, toggle: () => setShowMarkers((v) => !v), cls: 'border-[#F5B82E]/50 bg-[#F5B82E]/10 text-[#F5B82E]' },
-            { label: 'FVG', active: showFvg, toggle: () => setShowFvg((v) => !v), cls: 'border-sky-400/50 bg-sky-400/10 text-sky-300' },
-            { label: 'TREND', active: showTrend, toggle: () => setShowTrend((v) => !v), cls: 'border-blue-400/50 bg-blue-400/10 text-blue-300' },
-            { label: 'EMA', active: showEma, toggle: () => setShowEma((v) => !v), cls: 'border-amber-300/50 bg-amber-300/10 text-amber-200' },
-            { label: 'VWAP', active: showVwap, toggle: () => setShowVwap((v) => !v), cls: 'border-cyan-400/50 bg-cyan-400/10 text-cyan-300' },
-            { label: 'ASIA', active: showAsian, toggle: () => setShowAsian((v) => !v), cls: 'border-violet-400/50 bg-violet-400/10 text-violet-300' },
-            { label: 'PDH/EQ', active: showKeyLevels, toggle: () => setShowKeyLevels((v) => !v), cls: 'border-sky-300/50 bg-sky-300/10 text-sky-200' },
-            { label: 'VOL', active: showVol, toggle: () => setShowVol((v) => !v), cls: 'border-zinc-400/50 bg-zinc-400/10 text-zinc-200' },
-            { label: 'SL/TP', active: showLevels, toggle: () => setShowLevels((v) => !v), cls: 'border-emerald-400/50 bg-emerald-400/10 text-emerald-300' },
-          ].map((chip) => (
+        </div>
+
+        {/* End Group: Series Style + Layers Popover + Tools Popover + Camera Controls */}
+        <div
+          role="group"
+          aria-label={isAr ? 'أدوات وطبقات الشارت' : 'Chart style, layers and tools'}
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          {/* Series Style Switch */}
+          <div className="flex items-center gap-0.5 rounded-lg border border-white/[0.07] bg-[#060608] p-0.5 font-mono text-[10px]">
+            {[
+              { id: 'candles' as ChartStyle, label: isAr ? 'شموع' : 'Candles' },
+              { id: 'ha' as ChartStyle, label: 'HA' },
+              { id: 'area' as ChartStyle, label: isAr ? 'منطقة' : 'Area' },
+            ].map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                aria-pressed={chartStyle === st.id}
+                onClick={() => setChartStyle(st.id)}
+                className={`min-h-[28px] rounded-md px-2 py-0.5 font-bold transition cursor-pointer ${
+                  chartStyle === st.id
+                    ? 'bg-[#1a1d26] text-white'
+                    : 'text-zinc-500 hover:text-zinc-200'
+                }`}
+              >
+                {st.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Active H-Line exit chip (visible only while drawing) */}
+          {!isReplay && drawMode && (
             <button
-              key={chip.label}
               type="button"
-              onClick={chip.toggle}
-              className={`shrink-0 rounded border px-2 py-0.5 font-semibold transition cursor-pointer ${
-                chip.active ? chip.cls : 'border-[#242429] text-[#52525b]'
+              onClick={() => setDrawMode(false)}
+              className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-[#F5B82E]/70 bg-[#F5B82E]/15 px-2.5 font-mono text-[10px] font-bold text-[#F5B82E] transition hover:bg-[#F5B82E]/25 cursor-pointer"
+              title={isAr ? 'إنهاء وضع الرسم' : 'Exit draw mode'}
+            >
+              <Minus className="h-3 w-3" />
+              <span>{isAr ? 'إنهاء الرسم' : 'Done'}</span>
+            </button>
+          )}
+
+          {/* Layers Popover */}
+          <div className="relative" ref={layersPopoverRef}>
+            <button
+              type="button"
+              onClick={() => setOpenPopover((cur) => (cur === 'layers' ? null : 'layers'))}
+              aria-expanded={openPopover === 'layers'}
+              aria-haspopup="menu"
+              className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold transition cursor-pointer ${
+                openPopover === 'layers'
+                  ? 'border-[#F5B82E]/50 bg-[#181b24] text-[#F5B82E]'
+                  : 'border-white/[0.08] bg-[#12141a] text-zinc-200 hover:border-white/20 hover:text-white'
               }`}
             >
-              {chip.label}
+              <Layers className="h-3.5 w-3.5 text-zinc-400" />
+              <span className="hidden sm:inline">{isAr ? 'الطبقات' : 'Layers'}</span>
+              <span className="font-mono text-[10px] text-zinc-400" dir="ltr">
+                {activeLayerCount}/{layerItems.length}
+              </span>
+              <ChevronDown
+                className={`h-3 w-3 text-zinc-400 transition-transform duration-150 ${
+                  openPopover === 'layers' ? 'rotate-180' : ''
+                }`}
+              />
             </button>
-          ))}
+
+            {openPopover === 'layers' && (
+              <div
+                role="menu"
+                aria-label={isAr ? 'طبقات ومؤشرات الشارت' : 'Chart layers and indicators'}
+                className="studio-popover absolute end-0 top-full z-40 mt-1.5 w-72 rounded-xl border border-white/[0.1] bg-[#0d0f14]/98 p-3 shadow-2xl backdrop-blur-xl"
+              >
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-white">
+                    {isAr ? 'قوالب سريعة' : 'Quick Presets'}
+                  </span>
+                  <span className="font-mono text-[10px] text-zinc-500" dir="ltr">
+                    {activeLayerCount}/{layerItems.length}
+                  </span>
+                </div>
+                <div className="mb-3 grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => applyLayerPreset('naked')}
+                    className="min-h-[30px] rounded-lg border border-white/[0.08] bg-[#14161d] px-2 text-[10px] font-bold text-zinc-200 transition hover:border-white/25 hover:text-white cursor-pointer"
+                  >
+                    Naked
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyLayerPreset('core')}
+                    className="min-h-[30px] rounded-lg border border-[#F5B82E]/35 bg-[#F5B82E]/10 px-2 text-[10px] font-bold text-[#F5B82E] transition hover:bg-[#F5B82E]/20 cursor-pointer"
+                  >
+                    SMC Core
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyLayerPreset('full')}
+                    className="min-h-[30px] rounded-lg border border-white/[0.08] bg-[#14161d] px-2 text-[10px] font-bold text-zinc-200 transition hover:border-white/25 hover:text-white cursor-pointer"
+                  >
+                    Full
+                  </button>
+                </div>
+
+                <div className="mb-1.5 text-[10px] font-semibold text-zinc-400">
+                  {isAr ? 'التحكم بالطبقات' : 'Individual Layers'}
+                </div>
+                <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]" dir="ltr">
+                  {layerItems.map((chip) => (
+                    <button
+                      key={chip.label}
+                      type="button"
+                      aria-pressed={chip.active}
+                      onClick={chip.toggle}
+                      className={`min-h-[32px] rounded-lg border px-2 font-bold transition cursor-pointer ${
+                        chip.active
+                          ? chip.cls
+                          : 'border-white/[0.07] bg-[#0a0b0f] text-zinc-500 hover:border-white/15 hover:text-zinc-300'
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Tools Popover (Chart Mode, Candle Theme, H-Line, Zoom) */}
+          <div className="relative" ref={toolsPopoverRef}>
+            <button
+              type="button"
+              onClick={() => setOpenPopover((cur) => (cur === 'tools' ? null : 'tools'))}
+              aria-expanded={openPopover === 'tools'}
+              aria-haspopup="menu"
+              className={`inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold transition cursor-pointer ${
+                openPopover === 'tools'
+                  ? 'border-[#F5B82E]/50 bg-[#181b24] text-[#F5B82E]'
+                  : 'border-white/[0.08] bg-[#12141a] text-zinc-200 hover:border-white/20 hover:text-white'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-400" />
+              <span className="hidden sm:inline">{isAr ? 'الأدوات' : 'Tools'}</span>
+              <ChevronDown
+                className={`h-3 w-3 text-zinc-400 transition-transform duration-150 ${
+                  openPopover === 'tools' ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {openPopover === 'tools' && (
+              <div
+                role="menu"
+                aria-label={isAr ? 'أدوات ومظهر الشارت' : 'Chart tools and appearance'}
+                className="studio-popover absolute end-0 top-full z-40 mt-1.5 w-64 space-y-3 rounded-xl border border-white/[0.1] bg-[#0d0f14]/98 p-3 shadow-2xl backdrop-blur-xl"
+              >
+                {/* Engine Mode */}
+                <div>
+                  <div className="mb-1.5 text-[10px] font-semibold text-zinc-400">
+                    {isAr ? 'محرك الشارت' : 'Chart Engine'}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1 rounded-lg border border-white/[0.07] bg-[#060608] p-0.5">
+                    {[
+                      { id: 'lolia' as ChartMode, label: isAr ? 'LOLIA' : 'LOLIA Pro' },
+                      { id: 'tv' as ChartMode, label: 'TradingView' },
+                      { id: 'replay' as ChartMode, label: '9:16' },
+                    ].map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        aria-pressed={chartMode === m.id}
+                        onClick={() => {
+                          onSelectChartMode(m.id);
+                          setOpenPopover(null);
+                        }}
+                        className={`min-h-[30px] rounded-md px-1.5 text-[10px] font-bold transition cursor-pointer ${
+                          chartMode === m.id
+                            ? 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/40'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {m.id === 'tv' ? 'TV' : m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Candle Theme Swatches */}
+                <div>
+                  <div className="mb-1.5 text-[10px] font-semibold text-zinc-400">
+                    {isAr ? 'ألوان الشموع' : 'Candle Theme'}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {CHART_THEME_LIST.map((pal) => {
+                      const active = chartTheme === pal.id;
+                      return (
+                        <button
+                          key={pal.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => handleChangeTheme(pal.id)}
+                          title={isAr ? pal.labelAr : pal.labelEn}
+                          className={`flex min-h-[32px] items-center justify-center gap-1.5 rounded-lg border px-2 text-[10px] font-semibold transition cursor-pointer ${
+                            active
+                              ? 'border-[#F5B82E]/50 bg-[#1a1d26] text-white'
+                              : 'border-white/[0.07] bg-[#0a0b0f] text-zinc-400 hover:border-white/20 hover:text-white'
+                          }`}
+                        >
+                          <span
+                            className="h-3 w-3 shrink-0 rounded-full"
+                            style={{
+                              background: `linear-gradient(135deg, ${pal.swatchPrimary} 50%, ${pal.swatchSecondary} 50%)`,
+                            }}
+                          />
+                          <span className="truncate">{pal.id.toUpperCase()}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Drawing & Zoom Controls */}
+                <div className="space-y-1.5 border-t border-white/[0.06] pt-2.5">
+                  {!isReplay && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-pressed={drawMode}
+                        onClick={() => {
+                          setDrawMode((v) => !v);
+                          setOpenPopover(null);
+                        }}
+                        className={`inline-flex min-h-[32px] flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold transition cursor-pointer ${
+                          drawMode
+                            ? 'border-[#F5B82E] bg-[#F5B82E] text-[#060608]'
+                            : 'border-white/[0.08] bg-[#14161d] text-zinc-200 hover:border-white/20 hover:text-white'
+                        }`}
+                      >
+                        <Minus className="h-3.5 w-3.5" />
+                        <span>{isAr ? 'خط أفقي H-Line' : 'Draw H-Line'}</span>
+                      </button>
+                      {customLineCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={clearCustomLines}
+                          className="flex min-h-[32px] min-w-[34px] items-center justify-center rounded-lg border border-red-500/35 bg-red-500/10 text-red-300 transition hover:bg-red-500/20 cursor-pointer"
+                          title={isAr ? 'مسح الخطوط' : 'Clear H-Lines'}
+                          aria-label={isAr ? 'مسح الخطوط' : 'Clear H-Lines'}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => smoothZoom(0.72)}
+                      className="inline-flex min-h-[32px] items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#14161d] text-[11px] font-semibold text-zinc-200 transition hover:border-white/20 hover:text-white cursor-pointer"
+                    >
+                      <ZoomIn className="h-3.5 w-3.5" />
+                      <span>{isAr ? 'تكبير' : 'Zoom In'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => smoothZoom(1.38)}
+                      className="inline-flex min-h-[32px] items-center justify-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#14161d] text-[11px] font-semibold text-zinc-200 transition hover:border-white/20 hover:text-white cursor-pointer"
+                    >
+                      <ZoomOut className="h-3.5 w-3.5" />
+                      <span>{isAr ? 'تصغير' : 'Zoom Out'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <span role="separator" aria-orientation="vertical" className="mx-0.5 hidden h-5 w-px bg-white/[0.08] sm:block" />
+
+          {/* Quick Camera Controls */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={smoothFitAll}
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-white/[0.08] bg-[#12141a] text-zinc-300 transition hover:border-white/20 hover:text-white cursor-pointer"
+              title={isAr ? 'عرض الكل' : 'Fit All'}
+              aria-label={isAr ? 'عرض الكل' : 'Fit All'}
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={smoothFollowLive}
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-white/[0.08] bg-[#12141a] text-[#F5B82E] transition hover:border-[#F5B82E]/45 cursor-pointer"
+              title={isAr ? 'متابعة السعر الحي' : 'Follow Live'}
+              aria-label={isAr ? 'متابعة السعر الحي' : 'Follow Live'}
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFullscreen((v) => !v)}
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg border border-white/[0.08] bg-[#12141a] text-zinc-300 transition hover:border-white/20 hover:text-white cursor-pointer"
+              title={fullscreen ? (isAr ? 'خروج من ملء الشاشة' : 'Exit Fullscreen') : isAr ? 'ملء الشاشة' : 'Fullscreen'}
+              aria-label={isAr ? 'ملء الشاشة' : 'Toggle Fullscreen'}
+              aria-pressed={fullscreen}
+            >
+              {fullscreen ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Expand className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Chart Canvas with Subtle Institutional Watermark */}
-      <div className={`relative w-full bg-[#070709] ${chartHeightClass}`}>
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center select-none"
-        >
-          <span className="font-mono text-3xl font-extrabold tracking-[0.22em] text-white/[0.03] sm:text-5xl">
-            {symbol} · {timeframe.toUpperCase()}
-          </span>
+      {/* Canvas & Footer Wrapper (overflow-hidden stays here so popovers never clip!) */}
+      <div className="overflow-hidden rounded-b-2xl">
+        {/* Chart Canvas with Translucent Floating OHLCV HUD & Subtle Watermark */}
+        <div className={`relative w-full bg-[#07080b] ${chartHeightClass}`}>
+          {/* Floating Zero-Re-Render Live OHLCV HUD (always mounted, pinned top-left away from price axis) */}
+          <div
+            dir="ltr"
+            className="pointer-events-none absolute left-3 top-2.5 z-20 flex max-w-[calc(100%-86px)] flex-wrap items-center gap-x-2.5 gap-y-0.5 rounded-lg border border-white/[0.06] bg-[#07080b]/78 px-2.5 py-1 font-mono text-[10.5px] tabular-nums backdrop-blur-sm"
+          >
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-bold text-white">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  !isReplay &&
+                  (wsConnected ||
+                    (symbol === 'XAUUSD' &&
+                      !marketClosed &&
+                      feedLabel.includes('SPOT')))
+                    ? 'bg-emerald-400 animate-pulse-soft'
+                    : 'bg-[#F5B82E]'
+                }`}
+              />
+              {symbol}
+            </span>
+            {!isReplay && !marketClosed && (
+              <CandleCountdown timeframe={timeframe} />
+            )}
+            <span className="hidden xl:inline text-[9.5px] text-zinc-500">{feedLabel}</span>
+            <span className="text-zinc-400">
+              O <span ref={hudOpenRef} className="text-zinc-100">—</span>
+            </span>
+            <span className="text-zinc-400">
+              H <span ref={hudHighRef} className="text-emerald-400">—</span>
+            </span>
+            <span className="text-zinc-400">
+              L <span ref={hudLowRef} className="text-red-400">—</span>
+            </span>
+            <span className="text-zinc-400">
+              C <span ref={hudCloseRef} className="text-[#F5B82E]">—</span>
+            </span>
+            <span ref={hudTimeRef} className="hidden md:inline text-[9.5px] text-zinc-500" />
+          </div>
+
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center select-none"
+          >
+            <span className="font-mono text-3xl font-extrabold tracking-[0.22em] text-white/[0.025] sm:text-5xl">
+              {symbol} · {timeframe.toUpperCase()}
+            </span>
+          </div>
+
+          {drawMode && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center">
+              <span className="rounded-full border border-[#F5B82E]/80 bg-[#0a0b0f]/95 px-3 py-1 text-[11px] font-bold text-[#F5B82E] shadow-lg">
+                {isAr ? 'انقر على الشارت لوضع خط دعم/مقاومة أفقي' : 'Click anywhere on chart to place H-Line'}
+              </span>
+            </div>
+          )}
+
+          {loading && candles.length === 0 && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#07080b]/80 backdrop-blur-[2px]">
+              <div className="flex items-center gap-2.5 rounded-full border border-[#F5B82E]/35 bg-[#0d0f14]/95 px-4 py-2 text-xs font-semibold text-[#F5B82E]">
+                <span className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-[#F5B82E] border-t-transparent" />
+                <span>
+                  {isAr
+                    ? `جاري تحميل بيانات ${symbol}...`
+                    : `Loading ${symbol} live feed...`}
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div
+            ref={containerRef}
+            dir="ltr"
+            className={`relative z-10 h-full w-full ${drawMode ? 'cursor-crosshair' : ''}`}
+          />
         </div>
-        {drawMode && (
-          <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center">
-            <span className="rounded-full border border-[#F5B82E] bg-[#0a0a0c]/95 px-3 py-1 text-[11px] font-bold text-[#F5B82E]">
-              {isAr ? 'انقر على الشارت لوضع خط دعم/مقاومة أفقي' : 'Click anywhere on chart to place H-Line'}
+
+        {/* Footer Hint / Replay Controls */}
+        {isReplay ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] bg-[#0a0b0f] px-3.5 py-2.5">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onStepPrev}
+                className="rounded-lg border border-white/[0.08] bg-[#14161d] p-1.5 text-zinc-300 transition hover:border-white/20 hover:text-white cursor-pointer"
+                aria-label="Previous step"
+              >
+                {isAr ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={onTogglePlay}
+                className="flex items-center gap-1.5 rounded-lg bg-[#F5B82E] px-3 py-1.5 text-xs font-bold text-[#060608] transition hover:bg-[#ffd059] cursor-pointer"
+              >
+                {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+                <span>{isPlaying ? (isAr ? 'إيقاف' : 'Pause') : isAr ? 'تشغيل' : 'Play'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onStepNext}
+                className="rounded-lg border border-white/[0.08] bg-[#14161d] p-1.5 text-zinc-300 transition hover:border-white/20 hover:text-white cursor-pointer"
+                aria-label="Next step"
+              >
+                {isAr ? <ChevronLeft className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={onResetReplay}
+                className="rounded-lg border border-white/[0.08] bg-[#14161d] p-1.5 text-zinc-400 transition hover:text-white cursor-pointer"
+                aria-label="Reset replay"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleSpeed}
+                className="rounded-lg border border-white/[0.08] bg-[#14161d] px-2 py-1 font-mono text-[11px] font-bold text-[#F5B82E] cursor-pointer"
+              >
+                {speed}x
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onSwitchReplaySource?.('preset')}
+                className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                  replaySource === 'preset'
+                    ? 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/40'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>{isAr ? 'نموذج الفيديو DB×FVG' : 'Video DB×FVG'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onSwitchReplaySource?.('live')}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
+                  replaySource === 'live'
+                    ? 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/40'
+                    : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                {isAr ? 'إعادة الشموع الحية' : 'Live Candles'}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.06] bg-[#08090c] px-3 py-1.5 text-[10px] text-zinc-500 sm:px-3.5">
+            <span className="hidden sm:inline">
+              {isAr
+                ? 'حركة سلسة 60 FPS · اسحب للتمرير الحر · عجلة الماوس للتكبير · انقر مرتين على محور السعر للضبط'
+                : '60 FPS smooth interpolation · Drag to pan · Wheel/pinch zoom · Double-click price axis to auto-fit'}
+            </span>
+            <span className="sm:hidden">
+              {isAr
+                ? 'اسحب للتمرير · قرص بإصبعين للتكبير'
+                : 'Swipe to pan · Pinch to zoom'}
+            </span>
+            <span className="font-mono text-zinc-400" dir="ltr">
+              {candles.length} bars · {chartStyle.toUpperCase()}
             </span>
           </div>
         )}
-        {loading && candles.length === 0 && (
-          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-[#070709]/80 backdrop-blur-[2px]">
-            <div className="flex items-center gap-2.5 rounded-full border border-[#F5B82E]/40 bg-[#0d0d10]/95 px-4 py-2 text-xs font-semibold text-[#F5B82E] shadow-[0_0_24px_rgba(245,184,46,0.12)]">
-              <span className="h-2.5 w-2.5 animate-spin rounded-full border-2 border-[#F5B82E] border-t-transparent" />
-              <span>
-                {isAr
-                  ? `جاري تحميل بيانات ${symbol}...`
-                  : `Loading ${symbol} live feed...`}
-              </span>
-            </div>
-          </div>
-        )}
-        <div
-          ref={containerRef}
-          dir="ltr"
-          className={`relative z-10 h-full w-full ${drawMode ? 'cursor-crosshair' : ''}`}
-        />
       </div>
-
-      {/* Footer Hint / Replay Controls */}
-      {isReplay ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1e1e22] bg-[#0b0b0d] px-3.5 py-2.5">
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={onStepPrev}
-              className="rounded-lg border border-[#26262b] bg-[#121215] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-              aria-label="Previous step"
-            >
-              {isAr ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={onTogglePlay}
-              className="flex items-center gap-1.5 rounded-lg bg-[#F5B82E] px-3 py-1.5 text-xs font-bold text-[#060606] transition hover:bg-[#ffd059] cursor-pointer"
-            >
-              {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-              <span>{isPlaying ? (isAr ? 'إيقاف' : 'Pause') : isAr ? 'تشغيل' : 'Play'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={onStepNext}
-              className="rounded-lg border border-[#26262b] bg-[#121215] p-1.5 text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-              aria-label="Next step"
-            >
-              {isAr ? <ChevronLeft className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-            </button>
-            <button
-              type="button"
-              onClick={onResetReplay}
-              className="rounded-lg border border-[#26262b] bg-[#121215] p-1.5 text-[#a1a1aa] transition hover:text-white cursor-pointer"
-              aria-label="Reset replay"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={onToggleSpeed}
-              className="rounded-lg border border-[#26262b] bg-[#121215] px-2 py-1 font-mono text-[11px] font-bold text-[#F5B82E] cursor-pointer"
-            >
-              {speed}x
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => onSwitchReplaySource?.('preset')}
-              className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                replaySource === 'preset'
-                  ? 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/40'
-                  : 'text-[#a1a1aa] hover:text-white'
-              }`}
-            >
-              <Sparkles className="h-3 w-3" />
-              <span>{isAr ? 'نموذج الفيديو DB×FVG' : 'Video DB×FVG'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onSwitchReplaySource?.('live')}
-              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer ${
-                replaySource === 'live'
-                  ? 'bg-[#F5B82E]/15 text-[#F5B82E] ring-1 ring-[#F5B82E]/40'
-                  : 'text-[#a1a1aa] hover:text-white'
-              }`}
-            >
-              {isAr ? 'إعادة الشموع الحية' : 'Live Candles'}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#16161a] bg-[#08080a] px-3 py-1.5 text-[10px] text-[#71717a] sm:px-3.5">
-          <span className="hidden sm:inline">
-            {isAr
-              ? 'حركة سلسة 60 FPS · اسحب للتمرير الحر · عجلة الماوس للتكبير · انقر مرتين على محور السعر للضبط'
-              : '60 FPS smooth interpolation · Kinetic drag-pan · Wheel/pinch zoom · Double-click price axis to auto-fit'}
-          </span>
-          <span className="sm:hidden">
-            {isAr
-              ? 'اسحب للتمرير · قرص بإصبعين للتكبير'
-              : 'Swipe to pan · Pinch to zoom'}
-          </span>
-          <span className="font-mono text-[#a1a1aa]" dir="ltr">
-            {candles.length} bars · {chartStyle.toUpperCase()}
-          </span>
-        </div>
-      )}
     </div>
   );
 });

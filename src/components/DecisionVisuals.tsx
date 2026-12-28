@@ -472,9 +472,11 @@ export function VisualPriceLadder({
 export function KillzoneTimelineBar({
   lang,
   session,
+  embedded = false,
 }: {
   lang: Lang;
   session: SessionSnapshot;
+  embedded?: boolean;
 }) {
   const isAr = lang === 'ar';
   const [nowMs, setNowMs] = React.useState<number | null>(null);
@@ -488,7 +490,10 @@ export function KillzoneTimelineBar({
   const info = nowMs !== null ? computeKillzoneTimeline(nowMs) : null;
 
   return (
-    <div className="card-luxury rounded-xl px-3 py-2" dir="ltr">
+    <div
+      className={embedded ? 'px-3 py-2' : 'card-luxury rounded-xl px-3 py-2'}
+      dir="ltr"
+    >
       <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[10px]">
         <div className="flex items-center gap-2">
           <span

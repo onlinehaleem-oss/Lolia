@@ -27,6 +27,13 @@ export interface RadarScanResponse {
   updatedAt: number;
   cells: RadarCell[];
   bestOpportunity: RadarCell | null;
+  loggedCount?: number;
+}
+
+export interface ScanMarketOptions {
+  forceFresh?: boolean;
+  awaitLog?: boolean;
+  logSource?: string;
 }
 
 let cachedRadar: { data: RadarScanResponse; expiresAt: number } | null = null;
@@ -43,10 +50,18 @@ export function pickBestOpportunity(cells: RadarCell[]): RadarCell | null {
   return [...cells].sort((a, b) => rank(b) - rank(a))[0] ?? null;
 }
 
-export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
-  if (cachedRadar && Date.now() < cachedRadar.expiresAt) {
+export async function scanMarketOpportunities(
+  options?: ScanMarketOptions,
+): Promise<RadarScanResponse> {
+  const forceFresh = Boolean(options?.forceFresh);
+  const awaitLog = Boolean(options?.awaitLog);
+  const logSource = options?.logSource ?? 'radar-live-smc';
+
+  if (!forceFresh && cachedRadar && Date.now() < cachedRadar.expiresAt) {
     return cachedRadar.data;
   }
+
+  let loggedCount = 0;
 
   const symbols: SymbolId[] = ['XAUUSD', 'BTCUSDT'];
   const timeframes: Array<'5m' | '15m' | '1h'> = ['5m', '15m', '1h'];
@@ -87,15 +102,21 @@ export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
         (smc.verdict === 'ENTER_BUY' || smc.verdict === 'ENTER_SELL') &&
         smc.setup
       ) {
-        void logVerifiedSignalSnapshot({
+        const logPromise = logVerifiedSignalSnapshot({
           symbol,
           timeframe,
           analysis: smc,
-          source: 'radar-live-smc',
+          source: logSource,
           provider: 'deterministic',
           model: 'smc-v2',
           sourceFeed: feed.provider,
         });
+        if (awaitLog) {
+          const ok = await logPromise;
+          if (ok) loggedCount += 1;
+        } else {
+          void logPromise;
+        }
       }
       return {
         symbol,
@@ -125,6 +146,7 @@ export async function scanMarketOpportunities(): Promise<RadarScanResponse> {
     updatedAt: Date.now(),
     cells,
     bestOpportunity: pickBestOpportunity(cells),
+    ...(awaitLog ? { loggedCount } : {}),
   };
 
   if (cells.length > 0) {

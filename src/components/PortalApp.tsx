@@ -2077,7 +2077,7 @@ export function PortalApp({
         </div>
       )}
 
-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 sm:px-5">
+      <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-3.5 sm:px-5">
         {!isReplay && !zenMode && (
           <OpportunityRadarBar
             lang={lang}
@@ -2284,7 +2284,7 @@ export function PortalApp({
       {/* Mobile & Tablet Sticky Bottom Navigation Bar (5 Equal Touch Targets) */}
       <nav
         aria-label={lang === 'ar' ? 'التنقل السريع' : 'Quick Navigation'}
-        className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-[#1e1e22] bg-[#08080b]/95 backdrop-blur-md lg:hidden"
+        className="safe-bottom fixed inset-x-0 bottom-0 z-40 border-t border-white/[0.08] bg-[#08090c]/95 backdrop-blur-xl lg:hidden"
       >
         <div className="grid grid-cols-5 gap-1 px-1.5 pt-1.5">
           <button
@@ -2292,9 +2292,9 @@ export function PortalApp({
             onClick={() => {
               document.getElementById('section-chart')?.scrollIntoView({ behavior: 'smooth' });
             }}
-            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-[#d4d4d8] hover:text-[#F5B82E] cursor-pointer"
+            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-semibold text-zinc-300 transition hover:text-white cursor-pointer"
           >
-            <CandlestickChart className="h-4 w-4 text-[#F5B82E]" />
+            <CandlestickChart className="h-4 w-4 text-zinc-300" />
             <span>{lang === 'ar' ? 'الشارت' : 'Chart'}</span>
           </button>
           <button
@@ -2302,9 +2302,9 @@ export function PortalApp({
             onClick={() => {
               document.getElementById('section-decision')?.scrollIntoView({ behavior: 'smooth' });
             }}
-            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-[#d4d4d8] hover:text-[#F5B82E] cursor-pointer"
+            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-semibold text-zinc-300 transition hover:text-white cursor-pointer"
           >
-            <Compass className="h-4 w-4 text-emerald-300" />
+            <Compass className="h-4 w-4 text-zinc-300" />
             <span>{lang === 'ar' ? 'القرار' : 'Decision'}</span>
           </button>
           <button
@@ -2313,17 +2313,17 @@ export function PortalApp({
               setBacktestStrategyId(null);
               setBacktestOpen(true);
             }}
-            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-emerald-300 cursor-pointer"
+            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-semibold text-zinc-300 transition hover:text-white cursor-pointer"
           >
-            <FlaskConical className="h-4 w-4" />
+            <FlaskConical className="h-4 w-4 text-zinc-300" />
             <span>{lang === 'ar' ? 'المختبر' : 'Studio'}</span>
           </button>
           <button
             type="button"
             onClick={() => setCopilotOpen(true)}
-            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-bold text-sky-300 cursor-pointer"
+            className="flex min-h-[44px] flex-col items-center justify-center gap-0.5 rounded-lg text-[10px] font-semibold text-zinc-300 transition hover:text-white cursor-pointer"
           >
-            <MessageSquareText className="h-4 w-4" />
+            <MessageSquareText className="h-4 w-4 text-zinc-300" />
             <span>{lang === 'ar' ? 'اسأل AI' : 'Ask AI'}</span>
           </button>
           <button
@@ -2333,7 +2333,7 @@ export function PortalApp({
           >
             <Brain className="h-4 w-4" />
             <span>{lang === 'ar' ? 'العقل' : 'Brain'}</span>
-            <span className="absolute end-2 top-1 rounded-full bg-[#F5B82E] px-1 font-mono text-[8px] font-extrabold leading-tight text-[#060606]">
+            <span className="absolute end-2 top-1 rounded-full bg-[#F5B82E] px-1 font-mono text-[8px] font-extrabold leading-tight text-[#060608]">
               {allStrategies.filter((s) => s.enabled).length}
             </span>
           </button>

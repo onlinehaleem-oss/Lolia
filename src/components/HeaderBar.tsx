@@ -11,6 +11,7 @@ import {
   Globe,
   LogOut,
   MessageSquareText,
+  MoreVertical,
   Scan,
   ShieldCheck,
 } from 'lucide-react';
@@ -86,7 +87,10 @@ export function HeaderBar({
   const isAr = lang === 'ar';
   const prevPricesRef = useRef<Partial<Record<SymbolId, number>>>({});
   const flashTimersRef = useRef<Partial<Record<SymbolId, number>>>({});
+  const menuContainerRef = useRef<HTMLDivElement>(null);
+  const mobileMenuContainerRef = useRef<HTMLDivElement>(null);
   const [flashDir, setFlashDir] = useState<Partial<Record<SymbolId, 'up' | 'down'>>>({});
+  const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
     for (const id of ['XAUUSD', 'BTCUSDT'] as SymbolId[]) {
@@ -121,147 +125,273 @@ export function HeaderBar({
     };
   }, []);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        menuContainerRef.current?.contains(target) ||
+        mobileMenuContainerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menuOpen]);
+
+  const renderSettingsMenu = () => (
+    <div
+      role="menu"
+      aria-label={isAr ? 'الإعدادات والمزيد' : 'Settings and more'}
+      className="studio-popover absolute end-0 top-full z-50 mt-2 w-64 rounded-xl border border-white/[0.1] bg-[#0d0f14]/98 p-1.5 shadow-2xl backdrop-blur-xl"
+    >
+      {onOpenJournal && (
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            setMenuOpen(false);
+            onOpenJournal();
+          }}
+          className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.06] hover:text-white cursor-pointer"
+        >
+          <span className="flex items-center gap-2">
+            <BarChart3 className="h-4 w-4 text-zinc-400" />
+            <span>{isAr ? 'سجل الصفقات' : 'Trade Journal'}</span>
+          </span>
+          {dailyLossLocked ? (
+            <span className="rounded bg-red-500/20 px-1.5 py-0.5 font-mono text-[9px] font-bold text-red-300">
+              {isAr ? 'مقفول' : 'LOCKED'}
+            </span>
+          ) : (
+            <span className="font-mono text-[10px] text-zinc-500">J</span>
+          )}
+        </button>
+      )}
+
+      {onToggleAlerts && (
+        <div className="space-y-1">
+          <button
+            type="button"
+            role="menuitem"
+            aria-pressed={alertsEnabled}
+            onClick={onToggleAlerts}
+            className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.06] hover:text-white cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              {alertsEnabled ? (
+                <Bell className="h-4 w-4 text-[#F5B82E]" />
+              ) : (
+                <BellOff className="h-4 w-4 text-zinc-400" />
+              )}
+              <span>{isAr ? 'تنبيهات الإشارات' : 'Signal Alerts'}</span>
+            </span>
+            <span
+              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                alertsEnabled
+                  ? 'bg-[#F5B82E]/15 text-[#F5B82E]'
+                  : 'bg-white/[0.06] text-zinc-400'
+              }`}
+            >
+              {alertsEnabled ? (isAr ? 'مفعّل' : 'ON') : isAr ? 'إيقاف' : 'OFF'}
+            </span>
+          </button>
+
+          {alertsEnabled && onToggleSniperAlerts && (
+            <div className="flex items-center justify-between rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-[11px] text-zinc-300">
+              <span>{isAr ? 'نطاق التنبيه' : 'Alert Filter'}</span>
+              <button
+                type="button"
+                aria-pressed={sniperAlertsOnly}
+                onClick={onToggleSniperAlerts}
+                className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-bold transition cursor-pointer ${
+                  sniperAlertsOnly
+                    ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-300'
+                    : 'border-white/[0.1] bg-[#14161d] text-zinc-300 hover:text-white'
+                }`}
+              >
+                {sniperAlertsOnly ? (isAr ? 'A+ / A فقط' : 'A+/A Only') : isAr ? 'الكل' : 'ALL'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {onToggleZenMode && (
+        <button
+          type="button"
+          role="menuitem"
+          aria-pressed={zenMode}
+          onClick={() => {
+            setMenuOpen(false);
+            onToggleZenMode();
+          }}
+          className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.06] hover:text-white cursor-pointer"
+        >
+          <span className="flex items-center gap-2">
+            <Scan className={`h-4 w-4 ${zenMode ? 'text-[#F5B82E]' : 'text-zinc-400'}`} />
+            <span>{isAr ? 'وضع التركيز (Zen)' : 'Zen Focus Mode'}</span>
+          </span>
+          <span className="font-mono text-[10px] text-zinc-500">
+            {zenMode ? (isAr ? 'مفعّل' : 'ON') : 'Z'}
+          </span>
+        </button>
+      )}
+
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          setMenuOpen(false);
+          onOpenStatus();
+        }}
+        className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.06] hover:text-white cursor-pointer"
+      >
+        <span className="flex items-center gap-2">
+          <ShieldCheck className="h-4 w-4 text-zinc-400" />
+          <span>{isAr ? 'حالة النظام' : 'System Status'}</span>
+        </span>
+        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-zinc-400">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              wsConnected ? 'bg-emerald-400' : 'bg-[#F5B82E]'
+            }`}
+          />
+          {wsConnected ? 'LIVE' : 'SYNC'}
+        </span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          setMenuOpen(false);
+          onToggleLang();
+        }}
+        className="flex min-h-[38px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-white/[0.06] hover:text-white cursor-pointer"
+      >
+        <span className="flex items-center gap-2">
+          <Globe className="h-4 w-4 text-zinc-400" />
+          <span>{isAr ? 'اللغة' : 'Language'}</span>
+        </span>
+        <span className="font-mono text-[10px] font-bold text-[#F5B82E]">
+          {isAr ? 'English' : 'العربية'}
+        </span>
+      </button>
+
+      <div className="my-1 h-px bg-white/[0.07]" role="separator" />
+
+      <button
+        type="button"
+        role="menuitem"
+        onClick={() => {
+          setMenuOpen(false);
+          onLogout();
+        }}
+        className="flex min-h-[38px] w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/10 hover:text-red-200 cursor-pointer"
+      >
+        <LogOut className="h-4 w-4" />
+        <span>{isAr ? 'تسجيل الخروج' : 'Sign Out'}</span>
+      </button>
+    </div>
+  );
+
   return (
-    <header className="sticky top-0 z-30 border-b border-[#1c1c21] bg-[#060606]/95 backdrop-blur-md">
-      <div className="h-[2px] w-full bg-gradient-to-l from-[#ffd059] via-[#f5b82e] to-[#c9921c]" />
-      <div className="mx-auto max-w-[1440px] px-3 py-2 sm:px-5 lg:py-2.5">
-        {/* Desktop: symmetrical 3-column grid | Mobile/Tablet: 2 clean balanced rows */}
-        <div className="flex flex-col gap-2 lg:grid lg:grid-cols-[1fr_auto_1fr] lg:items-center lg:gap-3">
-          {/* Row 1 (Mobile) / Start Column (Desktop): Brand + Compact Mobile Utility Cluster */}
+    <header className="sticky top-0 z-30 border-b border-white/[0.07] bg-[#060608]/92 backdrop-blur-xl">
+      <div className="h-px w-full bg-gradient-to-l from-transparent via-[#F5B82E]/55 to-transparent" />
+      <div className="mx-auto max-w-[1440px] px-3 py-2 sm:px-5 lg:py-0">
+        <div className="flex flex-col gap-2 lg:grid lg:h-[56px] lg:grid-cols-[1fr_auto_1fr] lg:items-center lg:gap-3">
+          {/* Start Column: Brand + Live Status Pill + Killzone Clock (2xl) */}
           <div className="flex items-center justify-between gap-2 lg:justify-start">
             <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#F5B82E] text-[#060606] shadow-[0_0_20px_rgba(245,184,46,0.3)]">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#F5B82E] text-[#060608]">
                 <svg viewBox="0 0 24 24" className="h-4 w-4 fill-current" aria-hidden="true">
                   <path d="M12 2L20.5 12L12 22L3.5 12L12 2ZM12 6.6L7.4 12L12 17.4L16.6 12L12 6.6Z" />
                 </svg>
               </div>
-              <div className="flex min-w-0 flex-col leading-none">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-mono text-sm font-bold tracking-[0.14em] text-white">
-                    {BRAND.name}
-                  </span>
-                  <span className="hidden rounded border border-[#2c2c32] bg-[#141416] px-1.5 py-0.5 font-mono text-[10px] tracking-wider text-[#F5B82E] sm:inline">
-                    {BRAND.modelTag}
-                  </span>
-                </div>
-                <span className="mt-1 hidden truncate text-[10px] text-[#71717a] sm:inline">
-                  {isAr ? BRAND.taglineAr : BRAND.taglineEn}
+              <span className="font-mono text-sm font-bold tracking-[0.14em] text-white">
+                {BRAND.name}
+              </span>
+              <button
+                type="button"
+                onClick={onOpenStatus}
+                className="inline-flex h-7 items-center gap-1.5 rounded-full border border-white/[0.08] bg-[#0c0d11] px-2 font-mono text-[10px] font-bold text-zinc-300 transition hover:border-white/20 hover:text-white cursor-pointer"
+                title={isAr ? 'حالة النظام' : 'System Status'}
+                aria-label={isAr ? 'حالة النظام' : 'System Status'}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    wsConnected ? 'bg-emerald-400 animate-pulse-soft' : 'bg-[#F5B82E]'
+                  }`}
+                />
+                <span>{wsConnected ? 'LIVE' : 'SYNC'}</span>
+              </button>
+
+              <div
+                className={`hidden 2xl:flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[10px] font-semibold ${
+                  session.isKillzone
+                    ? 'border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-300'
+                    : 'border-white/[0.07] bg-[#0c0d11] text-zinc-400'
+                }`}
+                title={isAr ? session.noteAr : session.noteEn}
+              >
+                <Clock className="h-3 w-3" />
+                <span className="whitespace-nowrap">{isAr ? session.labelAr : session.labelEn}</span>
+                <span className="font-mono text-[10px] opacity-80" dir="ltr">
+                  {session.cairoTime}
                 </span>
               </div>
             </div>
 
-            {/* Mobile-only utility icons */}
+            {/* Mobile-only compact utility cluster: Language + More Menu */}
             <div className="flex items-center gap-1.5 lg:hidden">
-              {onToggleZenMode && (
-              <button
-                type="button"
-                onClick={onToggleZenMode}
-                className={`flex h-9 w-9 items-center justify-center rounded-lg border text-xs transition cursor-pointer ${
-                  zenMode
-                    ? 'border-[#F5B82E]/60 bg-[#F5B82E]/15 text-[#F5B82E]'
-                    : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
-                }`}
-                title={isAr ? 'وضع التركيز الخالص (Z)' : 'Zen Focus Mode (Z)'}
-                aria-label={isAr ? 'وضع التركيز الخالص' : 'Toggle Zen Focus Mode'}
-                aria-pressed={zenMode}
-              >
-                <Scan className="h-4 w-4" />
-              </button>
-            )}
-
-            {onToggleAlerts && (
-                <button
-                  type="button"
-                  onClick={onToggleAlerts}
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg border text-xs transition cursor-pointer ${
-                    alertsEnabled
-                      ? 'border-[#F5B82E]/50 bg-[#F5B82E]/15 text-[#F5B82E]'
-                      : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa]'
-                  }`}
-                  aria-label={isAr ? 'تبديل التنبيهات' : 'Toggle Alerts'}
-                  aria-pressed={alertsEnabled}
-                >
-                  {alertsEnabled ? (
-                    <Bell className="h-4 w-4" />
-                  ) : (
-                    <BellOff className="h-4 w-4" />
-                  )}
-                </button>
-              )}
-              {alertsEnabled && onToggleSniperAlerts && (
-                <button
-                  type="button"
-                  onClick={onToggleSniperAlerts}
-                  className={`flex h-9 items-center justify-center rounded-lg border px-1.5 font-mono text-[10px] font-extrabold transition cursor-pointer ${
-                    sniperAlertsOnly
-                      ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-300'
-                      : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa]'
-                  }`}
-                  title={
-                    sniperAlertsOnly
-                      ? isAr ? 'تنبيهات A+/A فقط' : 'Alerts: A+/A Sniper Only'
-                      : isAr ? 'كل التنبيهات' : 'Alerts: All Signals'
-                  }
-                  aria-label={
-                    sniperAlertsOnly
-                      ? isAr ? 'تنبيهات A+/A فقط' : 'Sniper A+/A Alerts Only'
-                      : isAr ? 'كل التنبيهات' : 'All Signal Alerts'
-                  }
-                  aria-pressed={sniperAlertsOnly}
-                >
-                  {sniperAlertsOnly ? 'A+' : 'ALL'}
-                </button>
-              )}
-
-              {onOpenJournal && (
-                <button
-                  type="button"
-                  onClick={onOpenJournal}
-                  className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-[#242429] bg-[#0e0e11] text-[#d4d4d8] transition cursor-pointer"
-                  aria-label={isAr ? 'سجل الصفقات' : 'Trade Journal'}
-                >
-                  <BarChart3 className="h-4 w-4" />
-                  {dailyLossLocked && (
-                    <span className="absolute -end-0.5 -top-0.5 h-2 w-2 rounded-full bg-red-500 ring-2 ring-[#060606]" />
-                  )}
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={onOpenStatus}
-                className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#242429] bg-[#0e0e11] text-[#d4d4d8] transition cursor-pointer"
-                aria-label={isAr ? 'حالة النظام' : 'System Status'}
-              >
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    wsConnected ? 'bg-emerald-400 animate-pulse-soft' : 'bg-[#F5B82E]'
-                  }`}
-                />
-              </button>
-
               <button
                 type="button"
                 onClick={onToggleLang}
-                className="flex h-9 min-w-[40px] items-center justify-center rounded-lg border border-[#242429] bg-[#0e0e11] px-2 font-mono text-[11px] font-bold text-[#F5B82E] cursor-pointer"
-                aria-label="Toggle Language"
+                className="flex min-h-[40px] min-w-[44px] items-center justify-center rounded-lg border border-white/[0.08] bg-[#0e1015] px-2 font-mono text-[11px] font-bold text-zinc-200 transition hover:border-white/20 cursor-pointer"
+                aria-label={isAr ? 'Switch to English' : 'التبديل للعربية'}
               >
                 {isAr ? 'EN' : 'AR'}
               </button>
 
-              <button
-                type="button"
-                onClick={onLogout}
-                className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#242429] bg-[#0e0e11] text-[#d4d4d8] cursor-pointer"
-                aria-label={isAr ? 'تسجيل الخروج' : 'Sign Out'}
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
+              <div className="relative" ref={mobileMenuContainerRef}>
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((v) => !v)}
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  aria-label={isAr ? 'المزيد والإعدادات' : 'Settings and more'}
+                  className="relative flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border border-white/[0.08] bg-[#0e1015] text-zinc-200 transition hover:border-white/20 hover:text-white cursor-pointer"
+                >
+                  <MoreVertical className="h-4 w-4" />
+                  {(dailyLossLocked || alertsEnabled) && (
+                    <span
+                      className={`absolute end-1.5 top-1.5 h-1.5 w-1.5 rounded-full ${
+                        dailyLossLocked ? 'bg-red-500' : 'bg-[#F5B82E]'
+                      }`}
+                    />
+                  )}
+                </button>
+                {menuOpen && renderSettingsMenu()}
+              </div>
             </div>
           </div>
 
-          {/* Center Column (Desktop) / Symmetrical 50/50 Twin Cards (Mobile): GOLD & BTC */}
-          <div className="grid grid-cols-2 gap-2 lg:flex lg:items-center lg:justify-center">
+          {/* Center Column: Unified Segmented Twin Asset Switcher */}
+          <div
+            className="grid grid-cols-2 gap-1 rounded-xl border border-white/[0.08] bg-[#0c0d11] p-1 lg:flex lg:items-center"
+            role="tablist"
+            aria-label={isAr ? 'اختيار الأصل' : 'Select asset'}
+          >
             {(['XAUUSD', 'BTCUSDT'] as SymbolId[]).map((id) => {
               const t = tickers[id];
               const active = symbol === id;
@@ -271,8 +401,10 @@ export function HeaderBar({
                 <button
                   key={id}
                   type="button"
+                  role="tab"
+                  aria-selected={active}
                   onClick={() => onSelectSymbol(id)}
-                  className={`flex min-w-0 items-center justify-between gap-2 rounded-xl border px-3 py-1.5 text-start transition cursor-pointer lg:min-w-[168px] ${
+                  className={`flex min-h-[40px] min-w-0 items-center justify-between gap-2 rounded-lg px-3 py-1 text-start transition cursor-pointer lg:min-h-[36px] lg:w-[172px] ${
                     flash === 'up'
                       ? 'tick-flash-up'
                       : flash === 'down'
@@ -280,27 +412,27 @@ export function HeaderBar({
                         : ''
                   } ${
                     active
-                      ? 'border-[#F5B82E]/70 bg-[#F5B82E]/[0.09] shadow-[0_0_20px_rgba(245,184,46,0.12)]'
-                      : 'border-[#1e1e22] bg-[#0d0d10] hover:border-[#2e2e35]'
+                      ? 'bg-[#161922] ring-1 ring-[#F5B82E]/45 shadow-sm'
+                      : 'bg-transparent hover:bg-white/[0.04]'
                   }`}
                 >
                   <div className="min-w-0 leading-tight">
                     <div className="flex items-center gap-1">
-                      <span className="font-mono text-[11px] font-bold text-white sm:text-xs">
+                      <span className="font-mono text-[11px] font-bold text-white">
                         {id === 'XAUUSD' ? 'GOLD' : 'BTC'}
                       </span>
-                      <span className="hidden truncate text-[10px] text-[#a1a1aa] sm:inline">
+                      <span className="hidden truncate text-[10px] text-zinc-400 sm:inline">
                         {id === 'XAUUSD' ? (isAr ? 'الذهب' : 'XAU') : isAr ? 'بيتكوين' : 'USDT'}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1 font-mono text-[9px] text-[#71717a]">
-                      <span>
+                    <div className="flex items-center gap-1 font-mono text-[9px] text-zinc-500">
+                      <span className="truncate">
                         {id === 'XAUUSD'
                           ? goldSource === 'paxg'
                             ? 'PAXG 24/7'
                             : t?.feedLabel?.includes('SPOT')
                               ? 'XAU/USD SPOT'
-                              : 'COMEX GC=F'
+                              : 'COMEX'
                           : 'BINANCE'}
                       </span>
                       {id === 'XAUUSD' && goldSource === 'comex' && goldMarketClosed && (
@@ -311,7 +443,11 @@ export function HeaderBar({
                     </div>
                   </div>
                   <div className="shrink-0 text-end font-mono leading-tight tabular-nums" dir="ltr">
-                    <div className="text-xs font-bold text-[#F5B82E] sm:text-sm">
+                    <div
+                      className={`text-xs font-bold sm:text-[13px] ${
+                        active ? 'text-[#F5B82E]' : 'text-zinc-200'
+                      }`}
+                    >
                       {formatTickerPrice(id, t?.price)}
                     </div>
                     <div
@@ -327,114 +463,18 @@ export function HeaderBar({
             })}
           </div>
 
-          {/* Desktop End Column: Killzone + All Tool Controls */}
+          {/* Desktop End Column: 3 Unified Workspace Controls + 1 Settings Menu */}
           <div className="hidden lg:flex lg:items-center lg:justify-end lg:gap-1.5">
-            <div
-              className={`hidden 2xl:flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold ${
-                session.isKillzone
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                  : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa]'
-              }`}
-              title={isAr ? session.noteAr : session.noteEn}
-            >
-              <Clock className="h-3.5 w-3.5" />
-              <span className="whitespace-nowrap">{isAr ? session.labelAr : session.labelEn}</span>
-              <span className="font-mono text-[10px] opacity-80" dir="ltr">
-                {session.cairoTime}
-              </span>
-            </div>
-
-            {onToggleZenMode && (
-              <button
-                type="button"
-                onClick={onToggleZenMode}
-                className={`flex h-8 w-8 items-center justify-center rounded-lg border text-xs transition cursor-pointer ${
-                  zenMode
-                    ? 'border-[#F5B82E]/60 bg-[#F5B82E]/15 text-[#F5B82E]'
-                    : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
-                }`}
-                title={isAr ? 'وضع التركيز الخالص (Z)' : 'Zen Focus Mode (Z)'}
-                aria-label={isAr ? 'وضع التركيز الخالص' : 'Toggle Zen Focus Mode'}
-                aria-pressed={zenMode}
-              >
-                <Scan className="h-3.5 w-3.5" />
-              </button>
-            )}
-
-            {onToggleAlerts && (
-              <button
-                type="button"
-                onClick={onToggleAlerts}
-                className={`flex h-8 w-8 items-center justify-center rounded-lg border text-xs transition cursor-pointer ${
-                  alertsEnabled
-                    ? 'border-[#F5B82E]/50 bg-[#F5B82E]/15 text-[#F5B82E]'
-                    : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
-                }`}
-                title={
-                  alertsEnabled
-                    ? isAr
-                      ? 'إيقاف التنبيهات الصوتية'
-                      : 'Mute Signal Alerts'
-                    : isAr
-                      ? 'تفعيل تنبيهات الدخول والخروج'
-                      : 'Enable Signal Alerts'
-                }
-                aria-label={isAr ? 'تبديل التنبيهات' : 'Toggle Alerts'}
-                aria-pressed={alertsEnabled}
-              >
-                {alertsEnabled ? (
-                  <Bell className="h-3.5 w-3.5" />
-                ) : (
-                  <BellOff className="h-3.5 w-3.5" />
-                )}
-              </button>
-            )}
-            {alertsEnabled && onToggleSniperAlerts && (
-              <button
-                type="button"
-                onClick={onToggleSniperAlerts}
-                className={`flex h-8 items-center justify-center rounded-lg border px-1.5 font-mono text-[10px] font-extrabold transition cursor-pointer ${
-                  sniperAlertsOnly
-                    ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-300'
-                    : 'border-[#242429] bg-[#0e0e11] text-[#a1a1aa] hover:border-[#F5B82E]/50 hover:text-white'
-                }`}
-                title={
-                  sniperAlertsOnly
-                    ? isAr ? 'تنبيهات A+/A فقط (اضغط لتفعيل الكل)' : 'Sniper A+/A alerts only'
-                    : isAr ? 'كل التنبيهات مفعّلة' : 'All signal alerts active'
-                }
-                aria-label={isAr ? 'تبديل تصفية تنبيهات القناص' : 'Toggle Sniper Alerts Filter'}
-                aria-pressed={sniperAlertsOnly}
-              >
-                {sniperAlertsOnly ? 'A+' : 'ALL'}
-              </button>
-            )}
-
             {onOpenBacktest && (
               <button
                 type="button"
                 onClick={onOpenBacktest}
-                className="flex h-8 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2 text-xs font-bold text-emerald-300 transition hover:bg-emerald-500/20 cursor-pointer"
+                className="flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#0e1015] px-2.5 text-xs font-semibold text-zinc-200 transition hover:border-white/20 hover:text-white cursor-pointer"
                 title={isAr ? 'مختبر الاختبار المتقدّم (T)' : 'Backtest Studio (T)'}
-                aria-label="Backtest Studio"
+                aria-label={isAr ? 'المختبر' : 'Backtest Studio'}
               >
-                <FlaskConical className="h-3.5 w-3.5" />
+                <FlaskConical className="h-3.5 w-3.5 text-zinc-400" />
                 <span className="hidden xl:inline">{isAr ? 'المختبر' : 'Studio'}</span>
-              </button>
-            )}
-
-            {onOpenJournal && (
-              <button
-                type="button"
-                onClick={onOpenJournal}
-                className="relative flex h-8 w-8 items-center justify-center rounded-lg border border-[#242429] bg-[#0e0e11] text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-[#F5B82E] cursor-pointer"
-                title={isAr ? 'سجل الصفقات واختبار الاستراتيجية (J)' : 'Trade Journal (J)'}
-                aria-label="Trade Journal"
-              >
-                <BarChart3 className="h-3.5 w-3.5" />
-                {dailyLossLocked && (
-                  <span className="absolute -end-1 -top-1 h-2 w-2 rounded-full bg-red-500 ring-2 ring-[#060606]" />
-                )}
               </button>
             )}
 
@@ -442,10 +482,11 @@ export function HeaderBar({
               <button
                 type="button"
                 onClick={onOpenCopilot}
-                className="flex h-8 items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-400/10 px-2 text-xs font-bold text-sky-300 transition hover:bg-sky-400/20 cursor-pointer"
+                className="flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#0e1015] px-2.5 text-xs font-semibold text-zinc-200 transition hover:border-white/20 hover:text-white cursor-pointer"
                 title={isAr ? 'اسأل الذكاء + تحليل صور الشارت (C)' : 'Ask AI + Chart Vision (C)'}
+                aria-label={isAr ? 'اسأل AI' : 'Ask AI'}
               >
-                <MessageSquareText className="h-3.5 w-3.5" />
+                <MessageSquareText className="h-3.5 w-3.5 text-zinc-400" />
                 <span className="hidden xl:inline">{isAr ? 'اسأل AI' : 'Ask AI'}</span>
               </button>
             )}
@@ -453,49 +494,37 @@ export function HeaderBar({
             <button
               type="button"
               onClick={onOpenBrain}
-              className="flex h-8 items-center gap-1.5 rounded-lg border border-[#F5B82E]/40 bg-[#F5B82E]/10 px-2.5 text-xs font-bold text-[#F5B82E] transition hover:bg-[#F5B82E]/20 cursor-pointer"
+              className="flex h-9 items-center gap-1.5 rounded-lg border border-[#F5B82E]/30 bg-[#F5B82E]/[0.08] px-2.5 text-xs font-bold text-[#F5B82E] transition hover:border-[#F5B82E]/50 hover:bg-[#F5B82E]/[0.14] cursor-pointer"
               title={isAr ? 'مكتبة الاستراتيجيات وتدريب الذكاء (K)' : 'Strategy Knowledge Brain (K)'}
             >
               <Brain className="h-3.5 w-3.5" />
               <span className="hidden xl:inline">{isAr ? 'عقل الذكاء' : 'Brain'}</span>
-              <span className="rounded bg-[#F5B82E] px-1.5 font-mono text-[10px] font-extrabold text-[#060606]">
+              <span className="rounded bg-[#F5B82E] px-1.5 font-mono text-[10px] font-extrabold text-[#060608]">
                 {activeStrategyCount}
               </span>
             </button>
 
-            <button
-              type="button"
-              onClick={onOpenStatus}
-              className="flex h-8 items-center gap-1.5 rounded-lg border border-[#242429] bg-[#0e0e11] px-2 text-xs font-medium text-[#d4d4d8] transition hover:border-[#F5B82E]/50 hover:text-white cursor-pointer"
-              title={isAr ? 'حالة النظام' : 'System Status'}
-              aria-label={isAr ? 'حالة النظام' : 'System Status'}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  wsConnected ? 'bg-emerald-400 animate-pulse-soft' : 'bg-[#F5B82E]'
-                }`}
-              />
-              <ShieldCheck className="h-3.5 w-3.5 text-[#F5B82E]" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onToggleLang}
-              className="flex h-8 items-center gap-1 rounded-lg border border-[#242429] bg-[#0e0e11] px-2 font-mono text-xs font-bold text-[#F5B82E] transition hover:border-[#F5B82E]/50 cursor-pointer"
-            >
-              <Globe className="h-3.5 w-3.5" />
-              <span>{isAr ? 'EN' : 'AR'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onLogout}
-              className="flex h-8 w-8 items-center justify-center rounded-lg border border-[#242429] bg-[#0e0e11] text-[#d4d4d8] transition hover:border-red-500/50 hover:text-red-300 cursor-pointer"
-              title={isAr ? 'تسجيل الخروج' : 'Sign Out'}
-              aria-label={isAr ? 'تسجيل الخروج' : 'Sign Out'}
-            >
-              <LogOut className="h-3.5 w-3.5" />
-            </button>
+            <div className="relative" ref={menuContainerRef}>
+              <button
+                type="button"
+                onClick={() => setMenuOpen((v) => !v)}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-label={isAr ? 'المزيد والإعدادات' : 'Settings and more'}
+                title={isAr ? 'المزيد والإعدادات' : 'Settings & More'}
+                className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-white/[0.08] bg-[#0e1015] text-zinc-300 transition hover:border-white/20 hover:text-white cursor-pointer"
+              >
+                <MoreVertical className="h-4 w-4" />
+                {(dailyLossLocked || alertsEnabled) && (
+                  <span
+                    className={`absolute end-1.5 top-1.5 h-1.5 w-1.5 rounded-full ${
+                      dailyLossLocked ? 'bg-red-500' : 'bg-[#F5B82E]'
+                    }`}
+                  />
+                )}
+              </button>
+              {menuOpen && renderSettingsMenu()}
+            </div>
           </div>
         </div>
       </div>
