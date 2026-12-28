@@ -17,6 +17,37 @@ export interface ExtractedVideoInfo {
   thumbnailUrl: string | null;
   wordCount: number;
   quality: ExtractionQuality;
+  mediaVideoUrl?: string | null;
+  mediaAudioUrl?: string | null;
+  mediaAudioIsOriginal?: boolean;
+  mediaSizeBytes?: number | null;
+}
+
+const TIKTOK_MEDIA_HOST_SUFFIXES = [
+  '.tiktokcdn.com',
+  '.tiktokcdn-us.com',
+  '.tiktokcdn-eu.com',
+  '.tiktokcdn-in.com',
+  '.tiktokcdn-ap.com',
+  '.tiktokv.com',
+  '.tiktokv.us',
+  '.byteoversea.com',
+  '.ibytedtos.com',
+  '.tikwm.com',
+];
+
+export function isAllowedTikTokMediaUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' || parsed.port !== '') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === 'localhost') return false;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) return false;
+    if (host === 'www.tikwm.com' || host === 'tikwm.com') return true;
+    return TIKTOK_MEDIA_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix));
+  } catch {
+    return false;
+  }
 }
 
 const YOUTUBE_HOSTS = new Set([
@@ -348,9 +379,13 @@ async function extractTikTok(rawUrl: string): Promise<ExtractedVideoInfo> {
 
   const idMatch = canonicalUrl.match(/\/@([^/]+)\/(?:video|photo)\/(\d+)/);
   let author = idMatch ? `@${idMatch[1]}` : '';
-  const videoId = idMatch ? idMatch[2] : null;
+  let videoId = idMatch ? idMatch[2] : null;
   let title = '';
   let thumbnailUrl: string | null = null;
+  let mediaVideoUrl: string | null = null;
+  let mediaAudioUrl: string | null = null;
+  let mediaAudioIsOriginal = false;
+  let mediaSizeBytes: number | null = null;
 
   // Official TikTok oEmbed API
   try {
@@ -383,7 +418,52 @@ async function extractTikTok(rawUrl: string): Promise<ExtractedVideoInfo> {
       }
     }
   } catch {
-    // Minimal fallback
+    // Continue to public TikWM media fallback
+  }
+
+  // Public TikWM metadata & direct media lookup (enables automatic Whisper transcription)
+  try {
+    const lookupUrl = `https://www.tikwm.com/api/?url=${encodeURIComponent(canonicalUrl)}`;
+    const twRes = await fetch(lookupUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(8_000),
+      cache: 'no-store',
+    });
+    if (twRes.ok) {
+      const tw = (await twRes.json()) as {
+        code?: number;
+        data?: {
+          id?: string;
+          title?: string;
+          cover?: string;
+          size?: number;
+          play?: string;
+          music?: string;
+          author?: { unique_id?: string };
+          music_info?: { original?: boolean };
+        };
+      };
+      const d = tw.code === 0 ? tw.data : undefined;
+      if (d) {
+        if (!title && d.title?.trim()) title = d.title.trim().slice(0, MAX_DESC_CHARS);
+        if (!author && d.author?.unique_id?.trim()) author = `@${d.author.unique_id.trim()}`;
+        if (!videoId && d.id) videoId = String(d.id);
+        if (!thumbnailUrl && d.cover) thumbnailUrl = d.cover;
+        if (typeof d.play === 'string' && isAllowedTikTokMediaUrl(d.play)) {
+          mediaVideoUrl = d.play;
+        }
+        if (typeof d.music === 'string' && isAllowedTikTokMediaUrl(d.music)) {
+          mediaAudioUrl = d.music;
+        }
+        mediaAudioIsOriginal = Boolean(d.music_info?.original);
+        mediaSizeBytes =
+          typeof d.size === 'number' && Number.isFinite(d.size) && d.size > 0
+            ? d.size
+            : null;
+      }
+    }
+  } catch {
+    // Keep oEmbed-only fallback
   }
 
   const combined = `${title} ${author}`.trim();
@@ -405,6 +485,10 @@ async function extractTikTok(rawUrl: string): Promise<ExtractedVideoInfo> {
     thumbnailUrl,
     wordCount: countWords(combined),
     quality,
+    mediaVideoUrl,
+    mediaAudioUrl,
+    mediaAudioIsOriginal,
+    mediaSizeBytes,
   };
 }
 

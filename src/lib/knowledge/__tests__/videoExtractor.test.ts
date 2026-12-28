@@ -4,6 +4,7 @@ import type { StrategyModule } from '../types';
 import {
   detectVideoPlatform,
   extractYouTubeVideoId,
+  isAllowedTikTokMediaUrl,
   parseTranscriptXml,
 } from '../videoExtractor';
 
@@ -36,6 +37,20 @@ describe('videoExtractor helpers', () => {
     const xml =
       '<transcript><text start="0" dur="2">Wait for &amp; confirm &#39;CHoCH&#39;</text><text start="2">then &quot;enter&quot; FVG</text></transcript>';
     expect(parseTranscriptXml(xml)).toBe("Wait for & confirm 'CHoCH' then \"enter\" FVG");
+  });
+
+  it('isAllowedTikTokMediaUrl strictly allows official TikTok CDN HTTPS hosts only', () => {
+    expect(isAllowedTikTokMediaUrl('https://v16m.tiktokcdn-us.com/abc/video.mp4')).toBe(true);
+    expect(isAllowedTikTokMediaUrl('https://v16-ies-music.tiktokcdn-us.com/abc/audio.mp3')).toBe(true);
+    expect(isAllowedTikTokMediaUrl('https://sf16-ies-music-va.tiktokcdn.com/obj/test.mp3')).toBe(true);
+    expect(isAllowedTikTokMediaUrl('https://www.tikwm.com/video/media/play/123.mp4')).toBe(true);
+
+    expect(isAllowedTikTokMediaUrl('http://v16m.tiktokcdn-us.com/abc/video.mp4')).toBe(false);
+    expect(isAllowedTikTokMediaUrl('https://127.0.0.1/video.mp4')).toBe(false);
+    expect(isAllowedTikTokMediaUrl('https://169.254.169.254/latest/meta-data/')).toBe(false);
+    expect(isAllowedTikTokMediaUrl('https://evil.com/tiktokcdn.com/video.mp4')).toBe(false);
+    expect(isAllowedTikTokMediaUrl('https://v16m.tiktokcdn-us.com:8443/abc/video.mp4')).toBe(false);
+    expect(isAllowedTikTokMediaUrl('https://localhost/video.mp4')).toBe(false);
   });
 });
 

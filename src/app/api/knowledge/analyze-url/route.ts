@@ -12,7 +12,152 @@ import {
   detectPlaceholderRules,
   detectVideoPlatform,
   extractVideoContent,
+  isAllowedTikTokMediaUrl,
+  type ExtractedVideoInfo,
 } from '@/lib/knowledge/videoExtractor';
+
+export const maxDuration = 60;
+
+const MAX_TIKTOK_MEDIA_BYTES = 12 * 1024 * 1024;
+const MAX_GEMINI_INLINE_VIDEO_BYTES = 6 * 1024 * 1024;
+
+function sanitizeVideoForResponse(
+  video: ExtractedVideoInfo,
+): Omit<
+  ExtractedVideoInfo,
+  'mediaVideoUrl' | 'mediaAudioUrl' | 'mediaAudioIsOriginal' | 'mediaSizeBytes'
+> {
+  const {
+    mediaVideoUrl: _v,
+    mediaAudioUrl: _a,
+    mediaAudioIsOriginal: _o,
+    mediaSizeBytes: _s,
+    ...publicVideo
+  } = video;
+  void _v;
+  void _a;
+  void _o;
+  void _s;
+  return publicVideo;
+}
+
+async function downloadCappedTikTokMedia(
+  startUrl: string,
+  maxBytes: number,
+  timeoutMs = 12_000,
+): Promise<{ buffer: Uint8Array; contentType: string } | null> {
+  let current = startUrl;
+  let res: Response | null = null;
+
+  for (let hop = 0; hop < 3; hop++) {
+    if (!isAllowedTikTokMediaUrl(current)) return null;
+    res = await fetch(current, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        Accept: 'video/mp4,audio/mpeg,audio/*;q=0.9,*/*;q=0.5',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+      cache: 'no-store',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) return null;
+      const nextUrl = new URL(loc, current).toString();
+      if (!isAllowedTikTokMediaUrl(nextUrl)) return null;
+      current = nextUrl;
+      continue;
+    }
+    break;
+  }
+
+  if (!res || !res.ok) return null;
+  const contentLength = Number(res.headers.get('content-length') ?? 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return null;
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) return null;
+
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return null;
+  }
+
+  if (total === 0) return null;
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    merged.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  const contentType = res.headers.get('content-type') ?? 'application/octet-stream';
+  return { buffer: merged, contentType };
+}
+
+async function transcribeUrlWithGroqWhisper(
+  mediaUrl: string,
+  groqKey: string,
+): Promise<string> {
+  if (!isAllowedTikTokMediaUrl(mediaUrl)) return '';
+  const wForm = new FormData();
+  wForm.append('url', mediaUrl);
+  wForm.append('model', 'whisper-large-v3-turbo');
+  wForm.append('response_format', 'json');
+
+  const wRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${groqKey}` },
+    body: wForm,
+    signal: AbortSignal.timeout(22_000),
+    cache: 'no-store',
+  });
+  if (!wRes.ok) return '';
+  const wJson = (await wRes.json()) as { text?: string };
+  return String(wJson.text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+async function transcribeBufferWithGroqWhisper(
+  buffer: Uint8Array,
+  filename: string,
+  mimeType: string,
+  groqKey: string,
+): Promise<string> {
+  const safeArrayBuf = buffer.buffer.slice(
+    buffer.byteOffset,
+    buffer.byteOffset + buffer.byteLength,
+  ) as ArrayBuffer;
+  const wForm = new FormData();
+  wForm.append('file', new Blob([safeArrayBuf], { type: mimeType }), filename);
+  wForm.append('model', 'whisper-large-v3-turbo');
+  wForm.append('response_format', 'json');
+
+  const wRes = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${groqKey}` },
+    body: wForm,
+    signal: AbortSignal.timeout(22_000),
+    cache: 'no-store',
+  });
+  if (!wRes.ok) return '';
+  const wJson = (await wRes.json()) as { text?: string };
+  return String(wJson.text ?? '').replace(/\s+/g, ' ').trim();
+}
 
 const requestSchema = z.object({
   url: z.string().url().max(600),
@@ -169,6 +314,183 @@ export async function POST(request: Request) {
     const video = await extractVideoContent(url);
     const notesClean = extraNotes?.trim() ?? '';
 
+    // 0. Automatic TikTok Audio/Video Transcription (Groq Whisper direct URL fast path -> buffer fallback -> Gemini inline video)
+    if (
+      platform === 'tiktok' &&
+      video.transcript.length < 120 &&
+      (video.mediaVideoUrl || video.mediaAudioUrl)
+    ) {
+      const preferAudioFirst = Boolean(
+        video.mediaAudioIsOriginal ||
+          (video.mediaSizeBytes && video.mediaSizeBytes > MAX_TIKTOK_MEDIA_BYTES),
+      );
+      const mediaCandidates: Array<{
+        url: string;
+        kind: 'mp4' | 'mp3';
+        filename: string;
+        mime: string;
+      }> = [];
+      const pushVideo = () => {
+        if (video.mediaVideoUrl) {
+          mediaCandidates.push({
+            url: video.mediaVideoUrl,
+            kind: 'mp4',
+            filename: 'tiktok.mp4',
+            mime: 'video/mp4',
+          });
+        }
+      };
+      const pushAudio = () => {
+        if (video.mediaAudioUrl) {
+          mediaCandidates.push({
+            url: video.mediaAudioUrl,
+            kind: 'mp3',
+            filename: 'tiktok.mp3',
+            mime: 'audio/mpeg',
+          });
+        }
+      };
+      if (preferAudioFirst) {
+        pushAudio();
+        pushVideo();
+      } else {
+        pushVideo();
+        pushAudio();
+      }
+
+      const groqKey = process.env.GROQ_API_KEY;
+
+      // 0a. Fast path: let Groq's US servers fetch & transcribe the allowlisted TikTok CDN URL directly
+      if (groqKey) {
+        for (const cand of mediaCandidates) {
+          try {
+            const tx = await transcribeUrlWithGroqWhisper(cand.url, groqKey);
+            if (tx.length >= 40) {
+              video.transcript = tx.slice(0, 12_000);
+              video.wordCount = `${video.title} ${video.description} ${video.transcript}`
+                .trim()
+                .split(/\s+/)
+                .filter(Boolean).length;
+              video.quality = 'full_transcript';
+              break;
+            }
+          } catch {
+            // Try next candidate or buffer fallback below
+          }
+        }
+      }
+
+      // 0b. Fallback: download capped media & upload buffer to Whisper / Gemini inline video
+      let downloadedMp4: Uint8Array | null = null;
+      if (video.transcript.length < 40) {
+        for (const cand of mediaCandidates) {
+          try {
+            const dl = await downloadCappedTikTokMedia(
+              cand.url,
+              MAX_TIKTOK_MEDIA_BYTES,
+              12_000,
+            );
+            if (!dl) continue;
+            if (cand.kind === 'mp4' && dl.buffer.byteLength <= MAX_GEMINI_INLINE_VIDEO_BYTES) {
+              downloadedMp4 = dl.buffer;
+            }
+            if (groqKey) {
+              const tx = await transcribeBufferWithGroqWhisper(
+                dl.buffer,
+                cand.filename,
+                cand.mime,
+                groqKey,
+              );
+              if (tx.length >= 40) {
+                video.transcript = tx.slice(0, 12_000);
+                video.wordCount = `${video.title} ${video.description} ${video.transcript}`
+                  .trim()
+                  .split(/\s+/)
+                  .filter(Boolean).length;
+                video.quality = 'full_transcript';
+                break;
+              }
+            }
+          } catch {
+            // Try next media candidate
+          }
+        }
+      }
+
+      // If silent/text-only chart clip (or Whisper unavailable), try Gemini Helium inline MP4
+      if (
+        video.transcript.length < 40 &&
+        downloadedMp4 &&
+        process.env.GEMINI_API_KEY
+      ) {
+        const gemStart = Date.now();
+        try {
+          const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+          const promptParts = [
+            DISTILL_SYSTEM_PROMPT,
+            'Watch and listen to this FULL TikTok trading clip (spoken audio and on-screen chart drawings/text).',
+            video.title ? `VIDEO_TITLE: ${video.title}` : null,
+            video.author ? `AUTHOR: ${video.author}` : null,
+            notesClean ? `USER_ADDITIONAL_NOTES:\n${notesClean}` : null,
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+
+          const interaction = await Promise.race([
+            ai.interactions.create({
+              model: 'gemini-helium',
+              input: [
+                { type: 'text', text: promptParts },
+                {
+                  type: 'video',
+                  data: Buffer.from(downloadedMp4).toString('base64'),
+                  mime_type: 'video/mp4',
+                },
+              ],
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error('Gemini TikTok video timeout')), 25_000),
+            ),
+          ]);
+          const rawText = interaction.output_text ?? '';
+          if (rawText.trim()) {
+            const obj = JSON.parse(extractJsonObject(rawText));
+            const validated = distilledStrategySchema.safeParse(obj);
+            if (validated.success && !detectPlaceholderRules(validated.data.rules)) {
+              return NextResponse.json({
+                ok: true,
+                needsNotes: false,
+                provider: 'gemini',
+                model: 'gemini-helium',
+                latencyMs: Date.now() - gemStart,
+                video: sanitizeVideoForResponse({
+                  ...video,
+                  quality: 'full_video_multimodal' as const,
+                }),
+                strategy: {
+                  title: validated.data.title.trim().slice(0, 160),
+                  titleAr: validated.data.titleAr.trim().slice(0, 160),
+                  sourceType: 'video' as const,
+                  sourceRef: video.canonicalUrl.slice(0, 600),
+                  assetScope: validated.data.assetScope,
+                  regimeScope: validated.data.regimeScope,
+                  priority: Math.round(
+                    Math.min(100, Math.max(1, validated.data.priority)),
+                  ),
+                  rules: validated.data.rules.trim().slice(0, 3800),
+                  summaryAr: validated.data.summaryAr.trim(),
+                  summaryEn: validated.data.summaryEn.trim(),
+                  keyConcepts: validated.data.keyConcepts ?? [],
+                },
+              });
+            }
+          }
+        } catch {
+          // Fall through cleanly to normal gate below
+        }
+      }
+    }
+
     // 1. Primary YouTube Path: Native Multimodal Video Watching via Gemini Helium (Audio + Visual Charts)
     // Runs on Google servers directly -> immune to Vercel cloud IP caption blocks!
     if (platform === 'youtube' && process.env.GEMINI_API_KEY) {
@@ -208,7 +530,10 @@ export async function POST(request: Request) {
               provider: 'gemini',
               model: 'gemini-helium',
               latencyMs: Date.now() - gemStart,
-              video: { ...video, quality: 'full_video_multimodal' as const },
+              video: sanitizeVideoForResponse({
+                ...video,
+                quality: 'full_video_multimodal' as const,
+              }),
               strategy: {
                 title: validated.data.title.trim().slice(0, 160),
                 titleAr: validated.data.titleAr.trim().slice(0, 160),
@@ -233,7 +558,8 @@ export async function POST(request: Request) {
     }
 
     // 2. Anti-Hallucination Gate: NEVER run text LLM on a bare title with no real transcript/notes!
-    const hasRealTranscript = video.transcript.length >= 250;
+    const minTranscriptLen = platform === 'tiktok' ? 80 : 250;
+    const hasRealTranscript = video.transcript.length >= minTranscriptLen;
     const hasRealNotes = notesClean.length >= 60;
     const hasSubstantiveDesc =
       video.description.length >= 300 &&
@@ -245,7 +571,7 @@ export async function POST(request: Request) {
       return NextResponse.json({
         ok: false,
         needsNotes: true,
-        video,
+        video: sanitizeVideoForResponse(video),
         errorAr:
           platform === 'tiktok'
             ? 'تم التعرف على رابط TikTok، لكن المنصة لم تعرض النص المنطوق لهذا الفيديو. حمّل المقطع/الصوت في تبويب (فيديو · صوت) لتفريغه عبر Whisper، أو الصق ملخص الاستراتيجية في الملاحظات (60+ حرف).'
@@ -262,7 +588,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           ok: false,
-          video,
+          video: sanitizeVideoForResponse(video),
           errorAr: 'لا يوجد مزود ذكاء اصطناعي مفعل (GROQ_API_KEY أو NVIDIA_API_KEY).',
           errorEn: 'No live AI provider configured (GROQ_API_KEY or NVIDIA_API_KEY).',
         },
@@ -321,7 +647,7 @@ export async function POST(request: Request) {
           provider: c.provider,
           model: c.model,
           latencyMs: res.latencyMs,
-          video,
+          video: sanitizeVideoForResponse(video),
           strategy: {
             title: validated.data.title.trim().slice(0, 160),
             titleAr: validated.data.titleAr.trim().slice(0, 160),
@@ -346,7 +672,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         ok: false,
-        video,
+        video: sanitizeVideoForResponse(video),
         errorAr: `تعذر تحليل الفيديو بالذكاء حالياً (${lastError}).`,
         errorEn: `Failed to distill strategy from video (${lastError}).`,
       },
