@@ -42,3 +42,6 @@ next-env.d.ts
 
 .vercel
 .env*
+
+!.env.example
+!templates/lolia-ai-kit/.env.example
